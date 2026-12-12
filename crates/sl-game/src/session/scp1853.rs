@@ -5,7 +5,7 @@
 use sl_net::world::HOST_CONNECTION;
 use sl_net::{ConnectionId, MirrorServer, world::World};
 
-use super::Session;
+use super::{LineOfSightBatch, Session};
 use crate::damage::{DamageHandler, Kind, translation};
 use crate::effects::Effect;
 use crate::geometry::{Camera, Vec3, angle_2d, dot, length, move_towards, normalized, sub};
@@ -14,6 +14,7 @@ use crate::players::Players;
 use crate::roles::{is_enemy, is_fpc, is_human, role};
 use crate::scp1853::{self, PlayerDanger};
 use crate::zones::zone;
+use sl_physics::query_batch::{IndexedQuery, Query, QueryOwner, QueryResult, QueryView};
 
 /// `VisionInformation.TargetOnTheSameFloor`'s threshold.
 const SAME_FLOOR: f32 = 50.0;
@@ -83,6 +84,18 @@ fn is_in_view(
         Some(physics) => !physics.linecast(camera.position, target, vision_mask),
         None => true,
     }
+}
+
+/// One effect owner's captured view for the visibility pass.
+struct VisionOwner {
+    conn: ConnectionId,
+    camera: Camera,
+    team: i32,
+    owner: Option<QueryOwner>,
+    /// Indices into the target list that passed the camera/range/fog filter, in order.
+    candidates: Vec<usize>,
+    /// Per-candidate line-of-sight flags when the combined batch succeeded.
+    visible: Option<Vec<bool>>,
 }
 
 impl Session {
@@ -189,8 +202,17 @@ impl Session {
     }
 
     /// Every player with a first person role, as `VisionInformation.IsInView` needs them.
-    fn vision_targets(&self) -> Vec<VisionTarget> {
+    ///
+    /// `on_surface` is the expensive part (`TryRaycastRoom`'s vertical probes) and is prepared
+    /// as one tagged batch. Positions already registered in the room grid skip the probes; any
+    /// rejected batch falls back to the sequential `zone_at` path for the affected positions.
+    fn vision_targets(
+        &self,
+        players: &Players,
+        executor: Option<&mut dyn LineOfSightBatch>,
+    ) -> Vec<VisionTarget> {
         let mut out = Vec::new();
+        let mut unresolved = Vec::new();
         for &conn in &self.order {
             if conn == HOST_CONNECTION {
                 continue;
@@ -204,17 +226,136 @@ impl Session {
             let Some(stats) = self.spawnpoints.stats(state.role as i32) else {
                 continue;
             };
+            let on_surface = match self.rooms.grid_zone(state.position) {
+                Some(zone) => zone == zone::SURFACE,
+                None => {
+                    unresolved.push((out.len(), state.position, self.query_owner(conn, players)));
+                    false
+                }
+            };
             out.push(VisionTarget {
                 conn,
                 role: state.role,
                 team: self.spawnpoints.team(state.role as i32).unwrap_or(6),
                 position: state.position,
                 radius: stats.radius,
-                on_surface: self.rooms.zone_at(state.position, self.physics.as_ref())
-                    == zone::SURFACE,
+                on_surface,
             });
         }
+        if unresolved.is_empty() {
+            return out;
+        }
+        let Some(physics) = self.physics.as_ref() else {
+            return out;
+        };
+        let mut zones: Vec<Option<i32>> = vec![None; unresolved.len()];
+        let mut prepared = vec![false; unresolved.len()];
+        if let Some(executor) = executor {
+            let filter = crate::zones::Rooms::detection_mask(physics);
+            let mut queries = Vec::with_capacity(unresolved.len() * 2);
+            let mut owners = Vec::with_capacity(unresolved.len() * 2);
+            let mut requests = Vec::with_capacity(unresolved.len());
+            for (index, (_, position, owner)) in unresolved.iter().enumerate() {
+                let Some(owner) = *owner else {
+                    continue;
+                };
+                for dir in [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]] {
+                    queries.push(IndexedQuery {
+                        owner,
+                        query: Query::Ray {
+                            origin: *position,
+                            dir,
+                            max: crate::zones::Rooms::RAY_DISTANCE,
+                            filter,
+                        },
+                    });
+                    owners.push(owner);
+                }
+                requests.push(index);
+            }
+            // Small jobs keep the direct probe path: a scope and its bookkeeping cost more.
+            let parallel = queries.len() >= sl_physics::query_batch::DEFAULT_PARALLEL_THRESHOLD
+                && executor.parallel_visibility(queries.len());
+            let mut start = 0;
+            while start < queries.len() && parallel {
+                let end = (start + sl_physics::query_batch::MAX_BATCH_QUERIES).min(queries.len());
+                let query_chunk = &queries[start..end];
+                let owner_chunk = &owners[start..end];
+                let request_chunk = &requests[start / 2..end / 2];
+                let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    executor.run_for(
+                        super::PhysicsQueryPhase::VisionZone,
+                        QueryView::new(physics),
+                        query_chunk,
+                    )
+                }))
+                .ok()
+                .and_then(Result::ok);
+                let Some(batch) = batch else {
+                    break;
+                };
+                let mut expected = owner_chunk.iter();
+                let committed = batch.commit_indexed(
+                    physics,
+                    |owner| expected.next() == Some(&owner),
+                    |results| results,
+                );
+                let Ok(results) = committed else {
+                    break;
+                };
+                if results.len() != query_chunk.len() {
+                    break;
+                }
+                let mut chunk_zones = Vec::with_capacity(request_chunk.len());
+                let mut valid = true;
+                for (pair, &index) in request_chunk.iter().enumerate() {
+                    let (target, _, owner) = unresolved[index];
+                    if self.query_owner(out[target].conn, players) != owner {
+                        valid = false;
+                        break;
+                    }
+                    match (&results[pair * 2].result, &results[pair * 2 + 1].result) {
+                        (QueryResult::Hit(up), QueryResult::Hit(down)) => {
+                            let zone = up
+                                .as_ref()
+                                .and_then(|hit| self.rooms.zone_from_hit(hit))
+                                .or_else(|| {
+                                    down.as_ref().and_then(|hit| self.rooms.zone_from_hit(hit))
+                                });
+                            chunk_zones.push((index, zone));
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid {
+                    break;
+                }
+                for (index, zone) in chunk_zones {
+                    zones[index] = zone;
+                    prepared[index] = true;
+                }
+                start = end;
+            }
+        }
+        for (index, (target, position, _)) in unresolved.iter().enumerate() {
+            if prepared[index] {
+                out[*target].on_surface = zones[index] == Some(zone::SURFACE);
+            } else {
+                out[*target].on_surface =
+                    self.rooms.zone_at(*position, Some(physics)) == zone::SURFACE;
+            }
+        }
         out
+    }
+
+    /// The generation-tagged owner of a player query.
+    fn query_owner(&self, conn: ConnectionId, players: &Players) -> Option<QueryOwner> {
+        let id = players.get(conn)?.net_id;
+        let generation = u32::try_from(self.player_meta.incarnation(conn)?).ok()?;
+        Some(QueryOwner::new(id, generation))
     }
 
     /// `ArmedEnemyDanger.IsArmed`: whether the inventory holds a firearm or the jailbird.
@@ -234,7 +375,10 @@ impl Session {
         world: &mut World,
         now: f64,
         _dt: f32,
+        mut los: Option<&mut dyn LineOfSightBatch>,
     ) {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::SCP1853_VISION);
         let enabled = self.effects.owners(Effect::Scp1853, now);
         self.scp1853.retain_enabled(&enabled);
         if enabled.is_empty() {
@@ -248,9 +392,19 @@ impl Session {
         let vision_mask = self
             .physics
             .as_ref()
-            .map_or(0, |physics| physics.layers.mask(&["Door", "Default"]));
-        let targets = self.vision_targets();
-        let mut updates = Vec::with_capacity(enabled.len());
+            .map_or(0, |physics| physics.layers().mask(&["Door", "Default"]));
+        #[cfg(feature = "profiling")]
+        let targets_span = sl_profiling::begin(sl_profiling::scopes::SCP1853_TARGETS);
+        let targets = self.vision_targets(
+            players,
+            los.as_mut()
+                .map(|executor| &mut **executor as &mut dyn LineOfSightBatch),
+        );
+        #[cfg(feature = "profiling")]
+        drop(targets_span);
+        // `ArmedEnemyDanger` reads the same inventory for every observer; resolve it once.
+        let armed_targets: Vec<bool> = targets.iter().map(|t| self.is_armed(t.conn)).collect();
+        let mut views: Vec<VisionOwner> = Vec::with_capacity(enabled.len());
         for &conn in &enabled {
             let Some(state) = self.roles.get(&conn).filter(|r| r.is_alive()) else {
                 continue;
@@ -262,23 +416,61 @@ impl Session {
                 .copied()
                 .unwrap_or(crate::scp173::DEFAULT_X_SCREEN_EDGE);
             let team = self.spawnpoints.team(state.role as i32).unwrap_or(6);
+            let candidates = targets
+                .iter()
+                .enumerate()
+                .filter(|(_, target)| {
+                    target.conn != conn
+                        && is_in_view(
+                            &camera,
+                            x_screen_edge,
+                            target.position,
+                            target.radius,
+                            target.on_surface,
+                            None,
+                            vision_mask,
+                            self.searches
+                                .fog_blocks_sight(camera.position, target.position, world),
+                        )
+                })
+                .map(|(index, _)| index)
+                .collect();
+            views.push(VisionOwner {
+                conn,
+                camera,
+                team,
+                owner: self.query_owner(conn, players),
+                candidates,
+                visible: None,
+            });
+        }
+        if let (Some(physics), Some(executor)) = (
+            self.physics.as_ref(),
+            los.as_mut()
+                .map(|executor| &mut **executor as &mut dyn LineOfSightBatch),
+        ) && let Some(flags) =
+            self.batch_visibility(players, executor, physics, &views, &targets, vision_mask)
+        {
+            for (view, flags) in views.iter_mut().zip(flags) {
+                view.visible = Some(flags);
+            }
+        }
+        let mut updates = Vec::with_capacity(views.len());
+        for view in views {
             let mut scp_encounters = Vec::new();
             let mut zombies = Vec::new();
             let mut armed = Vec::new();
-            for target in &targets {
-                if target.conn == conn
-                    || !is_in_view(
-                        &camera,
-                        x_screen_edge,
-                        target.position,
-                        target.radius,
-                        target.on_surface,
-                        self.physics.as_ref(),
-                        vision_mask,
-                        self.searches
-                            .fog_blocks_sight(camera.position, target.position, world),
-                    )
-                {
+            for (index, &target_index) in view.candidates.iter().enumerate() {
+                let target = &targets[target_index];
+                let is_visible = view.visible.as_ref().map_or_else(
+                    || {
+                        self.physics.as_ref().is_none_or(|physics| {
+                            !physics.linecast(view.camera.position, target.position, vision_mask)
+                        })
+                    },
+                    |flags| flags[index],
+                );
+                if !is_visible {
                     continue;
                 }
                 if target.role == role::SCP_049_2 {
@@ -287,21 +479,24 @@ impl Session {
                     // `Team.SCPs` without the zombies.
                     scp_encounters.push(target.conn);
                 } else if is_human(target.role)
-                    && is_enemy(team, target.team)
-                    && self.is_armed(target.conn)
+                    && is_enemy(view.team, target.team)
+                    && armed_targets[target_index]
                 {
                     armed.push(target.conn);
                 }
             }
             // `CorrodingDanger` watches `Corroding` and `PocketCorroding`; only the pocket
             // dimension's effect is ported.
-            let corroding = self.effects.active(conn, Effect::PocketCorroding, now);
+            let corroding = self.effects.active(view.conn, Effect::PocketCorroding, now);
             // `CardiacArrestDanger` follows the effect; `RageTargetDanger` follows any living
             // SCP-096's `Scp096TargetsTracker`.
-            let cardiac_arrest = self.effects.active(conn, Effect::CardiacArrest, now);
-            let rage_target = self.scp096.values().any(|scp| scp.targets.contains(&conn));
+            let cardiac_arrest = self.effects.active(view.conn, Effect::CardiacArrest, now);
+            let rage_target = self
+                .scp096
+                .values()
+                .any(|scp| scp.targets.contains(&view.conn));
             updates.push((
-                conn,
+                view.conn,
                 warhead,
                 corroding,
                 cardiac_arrest,
@@ -342,6 +537,102 @@ impl Session {
         }
     }
 
+    /// One tagged line-of-sight batch for every observer's candidate list. Inputs are
+    /// read-only and results keep the request order; any rejected batch makes the caller use
+    /// direct linecasts, like the previous per-chunk path.
+    fn batch_visibility(
+        &self,
+        players: &Players,
+        executor: &mut dyn LineOfSightBatch,
+        physics: &sl_physics::PhysicsWorld,
+        views: &[VisionOwner],
+        targets: &[VisionTarget],
+        mask: u32,
+    ) -> Option<Vec<Vec<bool>>> {
+        let mut requests = Vec::new();
+        for (view_index, view) in views.iter().enumerate() {
+            view.owner?;
+            for &target_index in &view.candidates {
+                requests.push((view_index, target_index));
+            }
+        }
+        if requests.is_empty() {
+            return Some(vec![Vec::new(); views.len()]);
+        }
+        // Small jobs keep the direct linecast path, as the previous per-chunk code did.
+        if requests.len() < sl_physics::query_batch::DEFAULT_PARALLEL_THRESHOLD
+            || !executor.parallel_visibility(requests.len())
+        {
+            return None;
+        }
+        let mut queries = Vec::with_capacity(requests.len());
+        let mut owners = Vec::with_capacity(requests.len());
+        for &(view_index, target_index) in &requests {
+            let owner = self.query_owner(targets[target_index].conn, players)?;
+            queries.push(IndexedQuery {
+                owner,
+                query: Query::Line {
+                    from: views[view_index].camera.position,
+                    to: targets[target_index].position,
+                    filter: mask.into(),
+                },
+            });
+            owners.push(owner);
+        }
+        let mut visible = Vec::with_capacity(requests.len());
+        let mut start = 0;
+        while start < queries.len() {
+            let end = (start + sl_physics::query_batch::MAX_BATCH_QUERIES).min(queries.len());
+            let query_chunk = &queries[start..end];
+            let owner_chunk = &owners[start..end];
+            let request_chunk = &requests[start..end];
+            let batch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                executor.run_for(
+                    super::PhysicsQueryPhase::VisionLine,
+                    QueryView::new(physics),
+                    query_chunk,
+                )
+            }))
+            .ok()?
+            .ok()?;
+            let mut expected = owner_chunk.iter();
+            let results = batch
+                .commit_indexed(
+                    physics,
+                    |owner| expected.next() == Some(&owner),
+                    |results| results,
+                )
+                .ok()?;
+            if results.len() != query_chunk.len() {
+                return None;
+            }
+            for ((result, &owner), &(view_index, target_index)) in
+                results.iter().zip(owner_chunk).zip(request_chunk)
+            {
+                if self.query_owner(targets[target_index].conn, players) != Some(owner)
+                    || self.query_owner(views[view_index].conn, players) != views[view_index].owner
+                {
+                    return None;
+                }
+                match result.result {
+                    QueryResult::Flag(blocked) => visible.push(!blocked),
+                    _ => return None,
+                }
+            }
+            start = end;
+        }
+        let mut out: Vec<Vec<bool>> = views
+            .iter()
+            .map(|view| Vec::with_capacity(view.candidates.len()))
+            .collect();
+        let mut flags = visible.into_iter();
+        for (view, owner) in views.iter().zip(&mut out) {
+            for _ in &view.candidates {
+                owner.push(flags.next()?);
+            }
+        }
+        Some(out)
+    }
     /// RemoteAdmin `danger` command report (`None` when `Scp1853` is not active on `target`).
     pub fn danger_info(
         &self,
@@ -369,5 +660,267 @@ impl Session {
             }
         }
         Some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::inventory::Inventories;
+    use crate::player::{PlayerConfig, PlayerFactory};
+    use crate::spawnpoints::{HumanRoleData, RoleSpawnpoints};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use sl_mapgen::{MapGenData, MapGenerator};
+    use sl_net::ServerConfig;
+    use sl_physics::PhysicsWorld;
+    use sl_physics::query_batch::{
+        Batch, BatchConfig, IndexedQuery, IndexedResult, QueryBatch, QueryBatchError, QueryView,
+        SequentialExecutor,
+    };
+    use sl_proto::{Schema, Templates};
+
+    /// Runs the prepared queries on the caller's thread, so the test compares the batched
+    /// decision path with the direct one without a worker pool.
+    struct InlineBatch {
+        fail: bool,
+        calls: usize,
+        queries: usize,
+        zone_calls: usize,
+        line_calls: usize,
+    }
+
+    impl LineOfSightBatch for InlineBatch {
+        fn parallel_physics_queries(&self, _candidates: usize) -> bool {
+            true
+        }
+
+        fn parallel_visibility(&self, _queries: usize) -> bool {
+            true
+        }
+
+        fn run(
+            &mut self,
+            view: QueryView<'_>,
+            queries: &[IndexedQuery],
+        ) -> Result<Batch<Vec<IndexedResult>>, QueryBatchError> {
+            self.run_for(super::super::PhysicsQueryPhase::VisionLine, view, queries)
+        }
+
+        fn run_for(
+            &mut self,
+            phase: super::super::PhysicsQueryPhase,
+            view: QueryView<'_>,
+            queries: &[IndexedQuery],
+        ) -> Result<Batch<Vec<IndexedResult>>, QueryBatchError> {
+            self.calls += 1;
+            self.queries += queries.len();
+            match phase {
+                super::super::PhysicsQueryPhase::VisionZone => self.zone_calls += 1,
+                super::super::PhysicsQueryPhase::VisionLine => self.line_calls += 1,
+                _ => {}
+            }
+            if self.fail {
+                return Err(QueryBatchError::ExecutorPanic);
+            }
+            let executor = SequentialExecutor;
+            QueryBatch::with_config(
+                view,
+                &executor,
+                BatchConfig {
+                    parallel_at: 2,
+                    ..Default::default()
+                },
+            )
+            .run_indexed_sequential(queries)
+        }
+    }
+
+    fn empty_physics() -> PhysicsWorld {
+        let mut names = vec![String::new(); 32];
+        names[0] = "Default".into();
+        names[14] = "Glass".into();
+        names[15] = "Door".into();
+        PhysicsWorld::new(
+            sl_physics::Layers {
+                names,
+                collision_matrix: vec![u32::MAX; 32],
+            },
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    struct Fixture {
+        schema: Arc<Schema>,
+        templates: Templates,
+        facility: sl_mapgen::Facility,
+        roles: Vec<HumanRoleData>,
+        items: crate::inventory::ItemData,
+    }
+
+    impl Fixture {
+        fn load() -> Option<Self> {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+            if !root.join("world/items.json").exists() {
+                return None;
+            }
+            let schema = Arc::new(Schema::load(&root.join("schema/schema.json")).unwrap());
+            let templates = Templates::load(&schema, &root.join("world/identities.json")).unwrap();
+            let items = crate::inventory::ItemData::parse(
+                &std::fs::read_to_string(root.join("world/items.json")).unwrap(),
+            )
+            .unwrap();
+            let map_data = MapGenData::load(root.join("world/mapgen.json")).unwrap();
+            let facility = MapGenerator::new(&map_data).unwrap().generate(12345);
+            let roles: Vec<HumanRoleData> = serde_json::from_str(
+                &std::fs::read_to_string(root.join("world/roles.json")).unwrap(),
+            )
+            .unwrap();
+            Some(Self {
+                schema,
+                templates,
+                facility,
+                roles,
+                items,
+            })
+        }
+
+        fn session(&self, seed: u64) -> Session {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut session = Session::new(
+                super::super::SessionConfig::default(),
+                self.schema.clone(),
+                RoleSpawnpoints::new(&self.roles, &self.facility, &mut rng),
+                crate::waypoints::Waypoints::from_net_ids(vec![]),
+                None,
+                20,
+            );
+            session.set_inventories(Inventories::new(self.items.clone()));
+            session
+        }
+    }
+
+    fn snapshot(session: &Session, now: f64) -> (u8, String) {
+        (
+            session
+                .scp1853
+                .get(1)
+                .map_or(0, |state| state.intensity(now)),
+            session.danger_info(1, "unit", now).unwrap_or_default(),
+        )
+    }
+
+    fn prepare(f: &Fixture, seed: u64) -> (Session, Players, World, MirrorServer) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let schema = f.schema.clone();
+        let mut session = f.session(seed);
+        let mut world = World::new();
+        let mut server = MirrorServer::new(ServerConfig::default());
+        let mut players = Players::new(
+            PlayerFactory::new(schema, &f.templates, PlayerConfig::default(), 0).unwrap(),
+            "salt".into(),
+        );
+        players.spawn_host(&mut world, &mut server, 0.0).unwrap();
+        for conn in 1..=21 {
+            server.on_connected(conn, 0.0);
+            players
+                .on_add_player(&mut world, &mut server, conn, 0.0)
+                .unwrap()
+                .unwrap();
+            session.on_player_added(conn);
+            let role = match conn {
+                1 => role::FACILITY_GUARD,
+                conn if conn % 2 == 0 => role::CLASS_D,
+                _ => role::SCIENTIST,
+            };
+            session.set_role(conn, role, &players, &mut world, &mut server, 0.0, &mut rng);
+        }
+        for conn in 1..=21 {
+            if let Some(fpc) = session.fpc.get_mut(&conn) {
+                // Level view along +Z: the default vertical angle is -88 degrees.
+                fpc.rot_h = 0;
+                fpc.rot_v = 32768;
+            }
+        }
+        session.set_physics(empty_physics(), &world);
+        for conn in 1..=21 {
+            let position = if conn == 1 {
+                [777.0, 1.0, 777.0]
+            } else {
+                [777.0, 1.0, 783.0]
+            };
+            session.roles.get_mut(&conn).unwrap().position = position;
+        }
+        session
+            .effects
+            .set_state(1, Effect::Scp1853, 1, 0.0, 1.0, &players, &mut world);
+        (session, players, world, server)
+    }
+
+    #[test]
+    fn batched_visibility_matches_the_direct_path() {
+        let Some(f) = Fixture::load() else {
+            return;
+        };
+        let (mut prepared, players, mut world, _server) = prepare(&f, 7);
+        let (mut direct, _, mut direct_world, _) = prepare(&f, 7);
+        let mut executor = InlineBatch {
+            fail: false,
+            calls: 0,
+            queries: 0,
+            zone_calls: 0,
+            line_calls: 0,
+        };
+        for tick in 0..4 {
+            let now = 1.0 + tick as f64;
+            prepared.update_scp1853(&players, &mut world, now, 0.0, Some(&mut executor));
+            direct.update_scp1853(&players, &mut direct_world, now, 0.0, None);
+            assert_eq!(
+                snapshot(&prepared, now),
+                snapshot(&direct, now),
+                "tick {tick}"
+            );
+        }
+        assert!(executor.calls > 0, "the prepared path must run");
+        assert!(
+            executor.queries >= 4,
+            "zone probes and line-of-sight queries must reach the executor"
+        );
+        assert!(executor.zone_calls > 0, "zone probes must be batched");
+        assert!(
+            executor.line_calls > 0,
+            "the direct path must not be used when the batch succeeds"
+        );
+    }
+
+    #[test]
+    fn a_rejected_batch_falls_back_to_the_direct_path() {
+        let Some(f) = Fixture::load() else {
+            return;
+        };
+        let (mut fallback, players, mut world, _server) = prepare(&f, 9);
+        let (mut reference, _, mut reference_world, _) = prepare(&f, 9);
+        let mut rejected = InlineBatch {
+            fail: true,
+            calls: 0,
+            queries: 0,
+            zone_calls: 0,
+            line_calls: 0,
+        };
+        for tick in 0..3 {
+            let now = 1.0 + tick as f64;
+            fallback.update_scp1853(&players, &mut world, now, 0.0, Some(&mut rejected));
+            reference.update_scp1853(&players, &mut reference_world, now, 0.0, None);
+            assert_eq!(
+                snapshot(&fallback, now),
+                snapshot(&reference, now),
+                "rejected batch tick {tick}"
+            );
+        }
+        assert!(rejected.calls > 0);
     }
 }

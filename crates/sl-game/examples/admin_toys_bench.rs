@@ -200,7 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         physics,
         rooms,
     };
-    let natural = Filter::solid(bench.physics.layers.mask(&["Default", "Door", "Glass"]));
+    let natural = Filter::solid(bench.physics.layers().mask(&["Default", "Door", "Glass"]));
 
     // ---- Mass spawn ---------------------------------------------------------------------------
     let plan: [(ToyKind, &[&str], usize); 4] = [

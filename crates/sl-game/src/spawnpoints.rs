@@ -69,6 +69,12 @@ pub struct HumanRoleData {
     /// `Scp096CharacterModel.Head` in the model root's space (the face point).
     #[serde(default)]
     pub head_point: Option<[f32; 3]>,
+    /// `Scp953Role.RegularDisguisedDamageScale`.
+    #[serde(default)]
+    pub disguised_damage_scale: Option<f32>,
+    /// `Scp953Role.RoundStartDisguiseDamageScale`.
+    #[serde(default)]
+    pub round_start_disguised_damage_scale: Option<f32>,
 }
 
 /// A `FirstPersonMovementModule` and its `CharacterControllerSettingsPreset`.
@@ -107,9 +113,67 @@ pub struct MovementData {
     /// The model's hitbox colliders.
     #[serde(default)]
     pub model: Option<crate::hitboxes::ModelData>,
+    #[serde(default)]
+    pub footsteps: Option<FootstepData>,
+    #[serde(default)]
+    pub flamingo_relocation: Option<FlamingoRelocationData>,
     /// `Scp106MovementModule._stalkSpeed`: the speed while submerged.
     #[serde(default)]
     pub stalk_speed: Option<f32>,
+}
+
+/// Serialized `Scp1507Model` relocation thresholds.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FlamingoRelocationData {
+    pub(crate) min_position: f32,
+    pub(crate) min_angle: f32,
+    pub(crate) speed: f32,
+}
+
+/// `AnimatedCharacterModel` phase markers and the walk layer's forward blend samples.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FootstepData {
+    pub(crate) phases: Vec<f64>,
+    pub(crate) range: f32,
+    cycles: Vec<FootstepCycle>,
+    #[serde(default)]
+    speed_scale: Option<sl_mapgen::data::AnimationCurveData>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct FootstepCycle {
+    speed: f32,
+    seconds: f32,
+}
+
+impl FootstepData {
+    /// Approximate walk-layer duration from the forward clips and its `Speed` multiplier.
+    pub(crate) fn cycle_seconds(&self, normalized_speed: f32) -> Option<f64> {
+        let first = self.cycles.first()?;
+        let last = self.cycles.last()?;
+        let seconds = self
+            .cycles
+            .windows(2)
+            .find(|pair| normalized_speed > pair[0].speed && normalized_speed <= pair[1].speed)
+            .map_or_else(
+                || {
+                    if normalized_speed <= first.speed {
+                        first.seconds
+                    } else {
+                        last.seconds
+                    }
+                },
+                |pair| {
+                    let t = (normalized_speed - pair[0].speed) / (pair[1].speed - pair[0].speed);
+                    pair[0].seconds + (pair[1].seconds - pair[0].seconds) * t
+                },
+            );
+        let speed_scale = sl_mapgen::curve::AnimationCurve::new(self.speed_scale.as_ref()?)
+            .ok()?
+            .evaluate(normalized_speed);
+        let duration = seconds / speed_scale;
+        (duration.is_finite() && duration > 0.0).then_some(f64::from(duration))
+    }
 }
 
 fn default_radius() -> f32 {
@@ -174,6 +238,53 @@ pub fn base_role(roles: &[HumanRoleData], role: i32) -> Option<&HumanRoleData> {
             && !r.object.contains("Halloween")
             && !r.object.contains("Christmas")
     })
+}
+
+/// Whether every base `Scp1507Role` has its model relocation thresholds.
+pub fn has_flamingo_relocation_metadata(roles: &[HumanRoleData]) -> bool {
+    use crate::roles::role;
+    [
+        role::FLAMINGO,
+        role::ALPHA_FLAMINGO,
+        role::ZOMBIE_FLAMINGO,
+        role::NTF_FLAMINGO,
+        role::CHAOS_FLAMINGO,
+    ]
+    .iter()
+    .all(|&id| {
+        base_role(roles, i32::from(id))
+            .and_then(|r| r.movement.as_ref())
+            .and_then(|m| m.flamingo_relocation.as_ref())
+            .is_some()
+    })
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn old_role_exports_report_missing_flamingo_relocation() {
+        let ids = [
+            crate::roles::role::FLAMINGO,
+            crate::roles::role::ALPHA_FLAMINGO,
+            crate::roles::role::ZOMBIE_FLAMINGO,
+            crate::roles::role::NTF_FLAMINGO,
+            crate::roles::role::CHAOS_FLAMINGO,
+        ];
+        let make = |with_metadata: bool| {
+            ids.iter().map(|id| {
+                let mut movement = serde_json::json!({"script":"movement", "walk_speed":1.0, "sprint_speed":1.0});
+                if with_metadata { movement["flamingo_relocation"] = serde_json::json!({"min_position":0.5,"min_angle":15.0,"speed":5.0}); }
+                serde_json::from_value::<HumanRoleData>(serde_json::json!({"role":id,"team":0,"object":"Flamingo","active":true,"spawnpoint_handler":null,"movement":movement})).unwrap()
+            }).collect::<Vec<_>>()
+        };
+        assert!(!has_flamingo_relocation_metadata(&make(false)));
+        let mut current = make(true);
+        assert!(has_flamingo_relocation_metadata(&current));
+        current.pop();
+        assert!(!has_flamingo_relocation_metadata(&current));
+    }
 }
 
 /// A `DynamicHumeShieldController`.
@@ -492,6 +603,8 @@ pub struct RoleSpawnpoints {
     stats: HashMap<i32, RoleStats>,
     shields: HashMap<i32, HumeShieldData>,
     models: HashMap<i32, std::sync::Arc<crate::hitboxes::ModelHitboxes>>,
+    footsteps: HashMap<i32, FootstepData>,
+    flamingo_relocations: HashMap<i32, FlamingoRelocationData>,
     heads: HashMap<i32, [f32; 3]>,
 }
 
@@ -501,6 +614,8 @@ impl RoleSpawnpoints {
         let mut teams = HashMap::new();
         let mut stats = HashMap::new();
         let mut models = HashMap::new();
+        let mut footsteps = HashMap::new();
+        let mut flamingo_relocations = HashMap::new();
         let mut shields = HashMap::new();
         let mut heads = HashMap::new();
         for r in roles.iter().filter(|r| {
@@ -518,6 +633,16 @@ impl RoleSpawnpoints {
                 .and_then(crate::hitboxes::ModelHitboxes::new)
             {
                 models.insert(r.role, std::sync::Arc::new(m));
+            }
+            if let Some(data) = r.movement.as_ref().and_then(|m| m.footsteps.as_ref()) {
+                footsteps.insert(r.role, data.clone());
+            }
+            if let Some(data) = r
+                .movement
+                .as_ref()
+                .and_then(|m| m.flamingo_relocation.as_ref())
+            {
+                flamingo_relocations.insert(r.role, data.clone());
             }
             let hume_shield = r.hume_shield.as_ref().and_then(|shield| {
                 shields.insert(r.role, shield.clone());
@@ -575,6 +700,8 @@ impl RoleSpawnpoints {
             stats,
             shields,
             models,
+            footsteps,
+            flamingo_relocations,
             heads,
         }
     }
@@ -582,6 +709,14 @@ impl RoleSpawnpoints {
     /// The role's model hitboxes, when extracted.
     pub fn model(&self, role: i32) -> Option<&crate::hitboxes::ModelHitboxes> {
         self.models.get(&role).map(|m| m.as_ref())
+    }
+
+    pub(crate) fn footsteps(&self, role: i8) -> Option<&FootstepData> {
+        self.footsteps.get(&i32::from(role))
+    }
+
+    pub(crate) fn flamingo_relocation(&self, role: i8) -> Option<&FlamingoRelocationData> {
+        self.flamingo_relocations.get(&i32::from(role))
     }
 
     /// `Scp096CharacterModel.Head` in the model root's space, when extracted.

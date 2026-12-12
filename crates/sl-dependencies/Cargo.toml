@@ -1,0 +1,7 @@
+[package]
+name = "sl-dependencies"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Stable resource/system ids, declared access, DAG validation and deterministic parallel stages"

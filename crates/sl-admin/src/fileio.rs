@@ -23,7 +23,7 @@ pub fn read_text(path: &Path) -> io::Result<String> {
 
 /// Decodes bytes like `StreamReader` with BOM detection (UTF-8 by default, UTF-16 when the file
 /// starts with a UTF-16 BOM). Invalid UTF-8 becomes U+FFFD, as in .NET.
-fn decode(bytes: &[u8]) -> String {
+pub fn decode(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(rest).into_owned();
     }
@@ -94,6 +94,19 @@ where
         text.push_str(NEWLINE);
     }
     fs::write(path, text)
+}
+
+/// Installs defaults without truncating an existing file, including when two ports
+/// initialize the same path concurrently. The caller creates the parent directory.
+pub fn create_file(path: &Path, contents: &[u8]) -> io::Result<bool> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            file.write_all(contents)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_file() => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// `FileManager.WriteStringToFile` / `File.WriteAllText`.

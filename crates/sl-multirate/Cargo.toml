@@ -1,0 +1,9 @@
+[package]
+name = "sl-multirate"
+description = "Experimental independent clocks, fixed timesteps and ordered due-work for game subsystems."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -99,7 +99,12 @@ impl Session {
             // `Hitmarker.SendHitmarkerDirectly(owner, 1f)`.
             let mut w = NetworkWriter::new();
             write_hitmarker(&mut w, 1.0);
-            server.send_packed(owner, &pack(self.hitmarker_id, w.as_bytes()), RELIABLE, now);
+            server.send_packed(
+                owner,
+                &pack(self.network.hitmarker_id, w.as_bytes()),
+                RELIABLE,
+                now,
+            );
             logs.push(format!(
                 "connection {owner} jailbirded{} (serial {serial})",
                 if charge { " with a charge" } else { "" }
@@ -168,11 +173,11 @@ impl Session {
         let center = add(camera, scale(forward, tmpl.hitreg_offset));
         let radius = tmpl.hitreg_radius;
         let linecast_mask = self.physics.as_ref().map(|p| {
-            p.layers
+            p.layers()
                 .mask(&["Default", "InvisibleCollider", "Fence", "Door", "Glass"])
         });
         let breakable_mask = self.physics.as_ref().map(|p| {
-            p.layers
+            p.layers()
                 .mask(&["Default", "InvisibleCollider", "Fence", "Door"])
         });
         let ff_on = self.config.friendly_fire;

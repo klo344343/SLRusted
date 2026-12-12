@@ -59,6 +59,7 @@ struct Fixture {
     blasts: Vec<(u8, RelativePosition)>,
     /// Pickup physics RPCs decoded off the wire: `(net id, position)`.
     physics_rpcs: Vec<(u32, RelativePosition)>,
+    squish_rpcs: Vec<mirror_proto::RemoteCall>,
     /// Height of the player above the chamber origin: 1 m in the cabin, 25 m while a fuse runs.
     stand: f32,
     t: f64,
@@ -81,6 +82,11 @@ impl Fixture {
             root.join("world/roles.json"),
         ];
         if paths.iter().any(|p| !p.exists()) {
+            assert_ne!(
+                std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+                Ok("1"),
+                "missing elevator fixtures"
+            );
             eprintln!("skipped: extracted data missing");
             return None;
         }
@@ -228,7 +234,7 @@ impl Fixture {
         assert_ne!(chamber_waypoint, 0);
         assert!(session.waypoints.is_movable(chamber_waypoint));
         let physics = session.physics().unwrap();
-        let solid = Filter::solid(physics.layers.mask(&["Default"]));
+        let solid = Filter::solid(physics.layers().mask(&["Default"]));
         let floor = *physics
             .raycast_all(inside, [0.0, -1.0, 0.0], 1.5, solid)
             .first()
@@ -250,6 +256,7 @@ impl Fixture {
             weights,
             blasts: Vec::new(),
             physics_rpcs: Vec::new(),
+            squish_rpcs: Vec::new(),
             stand: 1.0,
             t: 0.0,
         })
@@ -279,8 +286,8 @@ impl Fixture {
     fn door_blocks(&self, door: u32, chamber_position: [f32; 3], rotation: [f32; 4]) -> bool {
         let physics = self.session.physics().unwrap();
         let mask = physics
-            .layers
-            .colliding_with(physics.layers.index("Player").unwrap());
+            .layers()
+            .colliding_with(physics.layers().index("Player").unwrap());
         let origin = add(chamber_position, rotate(rotation, [0.0, 1.0, 0.0]));
         let direction = rotate(rotation, [0.0, 0.0, 1.0]);
         physics
@@ -296,8 +303,8 @@ impl Fixture {
         let net_id = self.chamber_net_id();
         let physics = self.session.physics().unwrap();
         let mask = physics
-            .layers
-            .colliding_with(physics.layers.index("Player").unwrap());
+            .layers()
+            .colliding_with(physics.layers().index("Player").unwrap());
         // The leaves sit below the player's eye height: aim at their extracted centre, not at the
         // camera, or the ray passes over the closed door.
         let inverse = sl_game::geometry::conjugate(self.chamber_rotation());
@@ -384,6 +391,14 @@ impl Fixture {
         let mut messages = Vec::new();
         while let Some(tx) = self.server.poll_transmit() {
             for packet in unbatch(&tx.data).unwrap().1 {
+                if let Ok(Some(Message::Rpc(call))) = Message::decode(packet)
+                    && call.function_hash
+                        == function_hash(
+                            "System.Void Interactables.Interobjects.ElevatorSquish::PlaySquishSound(UnityEngine.Vector3)",
+                        )
+                {
+                    self.squish_rpcs.push(call);
+                }
                 if let Ok((id, _)) = unpack(packet) {
                     messages.push((tx.conn, id));
                 }
@@ -750,20 +765,22 @@ fn surface_elevator_door_and_cabin_colliders_follow_the_trip() {
         physics.group_panel_count(starting_door) > 0,
         "regenerate identities.json with elevator door animation metadata"
     );
-    // The Gates cabin's animated `MovingPart` has no collider, so it must not become a phantom
-    // inner door. Its floor door keeps the animated panels asserted above.
+    // The 15.0 Gate A cabin's inner double doors (`Internal_EvelDoorDouble`) carry box
+    // colliders animated by the chamber's inner-door progress (extracted through the
+    // AnimatorOverrideController). Standing open at the floor door, the slid-apart
+    // leaves must not block the cabin center.
     assert_eq!(
         physics.group_panel_count(f.chamber_net_id()),
-        0,
-        "the Gate A cabin must not gain an animated body panel"
+        2,
+        "the Gate A cabin inner leaves must be animated body panels"
     );
     assert!(
         !f.inner_door_blocks(),
-        "the Gate A cabin has no inner-door collider"
+        "the open Gate A inner leaves obstruct the cabin center"
     );
     let mask = physics
-        .layers
-        .colliding_with(physics.layers.index("Player").unwrap());
+        .layers()
+        .colliding_with(physics.layers().index("Player").unwrap());
     for direction in [
         [-1.0, 0.0, 0.0],
         [1.0, 0.0, 0.0],
@@ -1041,10 +1058,75 @@ fn passenger_enters_after_the_door_opens_and_exits_at_surface() {
         local[2] > 1.95,
         "the closed floor door let the passenger through: {local:?}"
     );
-    f.doors.set_open(&mut f.world, door, true);
-    for _ in 0..180 {
+    // The same closed door from inside, with the inner door open: the passenger must
+    // travel from the cabin centre to the floor panel and stop there. A follow/waypoint
+    // rejection would leave him at the start and override him instead; getting through
+    // would leave the cabin waypoint.
+    assert!(
+        !f.inner_door_blocks(),
+        "the inner door must be open so only the floor door can block"
+    );
+    assert!(f.session.teleport(
+        THROWER,
+        f.chamber_point([0.0, 1.0, 0.0]),
+        &mut f.server,
+        f.t
+    ));
+    for _ in 0..30 {
         f.passenger_step(dt, &[]);
     }
+    let start = f.session.role(THROWER).unwrap().position;
+    let start_local = rotate(
+        sl_game::geometry::conjugate(f.chamber_rotation()),
+        sub(start, f.chamber()),
+    );
+    assert!(
+        start_local[2].abs() < 0.35
+            && f.session.waypoints.relative(start).waypoint == f.chamber_waypoint,
+        "passenger did not start at the cabin centre: {start_local:?} at {start:?}"
+    );
+    let outside_target = f
+        .session
+        .waypoints
+        .relative(f.chamber_point([0.0, 1.0, 2.7]));
+    let mut overrides = 0;
+    for _ in 0..90 {
+        let messages = f.passenger_step(dt, &[(THROWER, outside_target, false)]);
+        overrides += messages
+            .iter()
+            .filter(|&&(conn, id)| {
+                conn == THROWER
+                    && id == message_id(
+                        "PlayerRoles.FirstPersonControl.NetworkMessages.FpcPositionOverrideMessage",
+                    )
+            })
+            .count();
+    }
+    let pressed = f.session.role(THROWER).unwrap().position;
+    let local = rotate(
+        sl_game::geometry::conjugate(f.chamber_rotation()),
+        sub(pressed, f.chamber()),
+    );
+    assert!(
+        (1.0..2.2).contains(&local[2])
+            && f.session.waypoints.relative(pressed).waypoint == f.chamber_waypoint
+            && overrides == 0,
+        "not blocked at the closed floor door from inside: start={start_local:?} local={local:?} overrides={overrides}"
+    );
+    // Same input from the same pressed pose, only the door state changes.
+    f.doors.set_open(&mut f.world, door, true);
+    for _ in 0..180 {
+        f.passenger_step(dt, &[(THROWER, outside_target, false)]);
+    }
+    let exited = f.session.role(THROWER).unwrap().position;
+    let local = rotate(
+        sl_game::geometry::conjugate(f.chamber_rotation()),
+        sub(exited, f.chamber()),
+    );
+    assert!(
+        local[2] > 2.2 && f.session.waypoints.relative(exited).waypoint != f.chamber_waypoint,
+        "the same input did not exit once the floor door opened: {local:?} at {exited:?}"
+    );
     for _ in 0..90 {
         f.passenger_step(dt, &[(THROWER, inside, false)]);
     }
@@ -1089,6 +1171,74 @@ fn passenger_enters_after_the_door_opens_and_exits_at_surface() {
     assert_ne!(
         f.session.waypoints.relative(passenger).waypoint,
         f.chamber_waypoint
+    );
+
+    // The last update leaving the rotated chamber can still name the old frame.
+    // Send it once, stop sending positions, and call the lift back to the other
+    // floor. Do not teleport the passenger or feed corrective updates afterwards.
+    let cabin_angle = f.session.waypoints.world_yaw(f.chamber_waypoint, 0.0);
+    let backwards = cabin_angle.to_radians().cos();
+    assert!(
+        backwards < 0.99,
+        "test requires a rotated destination: {cabin_angle}"
+    );
+    let out_local = rotate(
+        sl_game::geometry::conjugate(f.chamber_rotation()),
+        sub(passenger, f.chamber()),
+    );
+    let old_frame = RelativePosition {
+        waypoint: f.chamber_waypoint,
+        x: (out_local[0] * 256.0).round() as i16,
+        y: (out_local[1] * 256.0).round() as i16,
+        z: (out_local[2] * 256.0).round() as i16,
+        out_of_range: false,
+    };
+    let mut packet = NetworkWriter::new();
+    SyncData {
+        movement_state: state::WALKING,
+        position: Some(old_frame),
+        rotation: Some((8192, 32768)),
+        custom: false,
+    }
+    .write(&mut packet);
+    let expected_yaw = f
+        .session
+        .waypoints
+        .world_yaw(f.chamber_waypoint, 8192.0 / 65535.0 * 360.0);
+    assert!(f.session.on_fpc_from_client(THROWER, packet.as_bytes()));
+    for _ in 0..15 {
+        f.passenger_step(dt, &[]);
+    }
+    let stopped = f.session.role(THROWER).unwrap().position;
+    let target_level = 1 - f.level();
+    let at_surface = f.chamber();
+    f.session
+        .set_elevator_destination(group::GATE_A01, target_level, false, &mut f.world);
+    let mut changed_shaft = false;
+    let mut returned = false;
+    for _ in 0..1200 {
+        f.passenger_step(dt, &[]);
+        let pos = f.session.role(THROWER).unwrap().position;
+        let delta = length(sub(pos, stopped));
+        assert!(
+            delta < 0.06,
+            "stationary passenger moved with the departing cabin: drift={delta} stopped={stopped:?} now={pos:?}"
+        );
+        let yaw = f.session.view_yaw(THROWER, f32::NAN);
+        let turn = (yaw - expected_yaw + 180.0).rem_euclid(360.0) - 180.0;
+        assert!(
+            turn.abs() < 0.02,
+            "stationary passenger's world yaw changed: {expected_yaw} -> {yaw}"
+        );
+        changed_shaft |= length(sub(f.chamber(), at_surface)) > 20.0;
+        if changed_shaft && f.sequence() == Sequence::Ready && f.level() == target_level {
+            returned = true;
+            break;
+        }
+    }
+    assert!(
+        returned,
+        "the cabin must actually leave and finish the return trip"
     );
 }
 
@@ -1569,10 +1719,16 @@ fn panel_samples(f: &Fixture) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
         .into_iter()
         .map(|(_, position, _, _)| rotate(inverse, sub(position, center)))
         .collect();
-    let rapier = physics
-        .dynamics()
-        .expect("dynamic world missing")
-        .group_panel_positions(net_id);
+    let dynamics = physics.dynamics().expect("dynamic world missing");
+    let chamber = dynamics
+        .chamber_motion(net_id)
+        .expect("missing Rapier chamber");
+    let inverse = sl_game::geometry::conjugate(chamber.rotation);
+    let rapier = dynamics
+        .group_panel_positions(net_id)
+        .into_iter()
+        .map(|position| rotate(inverse, sub(position, chamber.position)))
+        .collect();
     (query, rapier)
 }
 
@@ -1642,6 +1798,76 @@ fn nuke_chamber_inner_door_closes_for_travel_and_opens_at_the_stop() {
     assert!((f.inner_door_progress() - 1.0).abs() < 1e-4);
 }
 
+#[test]
+fn nuke_chamber_squishes_only_while_arriving_at_level_zero() {
+    let Some(mut f) = Fixture::new_for_group(&[], group::NUKE_01) else {
+        return;
+    };
+    let dt = 1.0 / 60.0;
+    for _ in 0..180 {
+        f.passenger_step(dt, &[]);
+    }
+    let physics = f.session.physics().unwrap();
+    let mask = physics
+        .layers()
+        .colliding_with(physics.layers().index("Player").unwrap());
+    let center = f.chamber();
+    let (index, id, point) = (physics.instances().len()
+        ..physics.instances().len() + physics.dynamic_count())
+        .filter_map(|index| {
+            Some((
+                index,
+                physics.instance(index)?.pit_killer?,
+                physics.instance_interior_point(index)?,
+            ))
+        })
+        .min_by(|a, b| {
+            sl_game::geometry::length(sub(a.2, center))
+                .total_cmp(&sl_game::geometry::length(sub(b.2, center)))
+        })
+        .expect("regenerate colliders.json with the elevator's PitKiller");
+    let starts_on = f.level();
+    let mut activated = false;
+    let mut moved = false;
+    for destination in [1 - starts_on, starts_on] {
+        f.session
+            .set_elevator_destination(group::NUKE_01, destination, false, &mut f.world);
+        let mut started = false;
+        for _ in 0..2400 {
+            f.passenger_step(dt, &[]);
+            let physics = f.session.physics().unwrap();
+            let current = physics.instance_interior_point(index).unwrap();
+            moved |= sl_game::geometry::length(sub(point, current)) > 1.0;
+            let active = f.sequence() == Sequence::Arriving && f.level() == 0;
+            assert_eq!(
+                physics
+                    .pit_killer_contacts(current, 0.25, 1.0, mask)
+                    .contains(&id),
+                active
+            );
+            if active && !activated {
+                assert!(f.session.teleport(THROWER, current, &mut f.server, f.t));
+                f.passenger_step(dt, &[]);
+                activated = true;
+                assert!(
+                    f.session.effect_intensity(THROWER, "PitDeath") > 0
+                        || f.session.role(THROWER).unwrap().role == role::SPECTATOR
+                );
+            }
+            started |= f.sequence() != Sequence::Ready;
+            if started && f.sequence() == Sequence::Ready {
+                break;
+            }
+        }
+        assert!(started && f.sequence() == Sequence::Ready);
+    }
+    assert!(moved && activated);
+    assert_eq!(f.session.role(THROWER).unwrap().role, role::SPECTATOR);
+    assert_eq!(f.squish_rpcs.len(), 1);
+    assert_eq!(f.squish_rpcs[0].net_id, f.chamber_net_id());
+    assert_eq!(f.squish_rpcs[0].payload.len(), 12);
+}
+
 /// Repeated rides must not bake a leaf's open pose twice or leave a collider behind at the old
 /// stop. Covers both custom cabin prefabs, separately from the unchanged Gates cabin.
 #[test]
@@ -1666,10 +1892,12 @@ fn custom_chamber_door_cycles_do_not_leave_phantom_colliders() {
                 "group {group} ride {ride} started with a blocked inner door"
             );
             let start_level = f.level();
-            let (door, _) = f.session.elevators().chamber(f.chamber_index).unwrap();
+            // A passenger uses the cabin panel, whose target is the chamber. The floor-door
+            // panel can be out of reach from inside some custom cabins.
+            let chamber = f.chamber_net_id();
             assert!(
                 f.session
-                    .elevator_interact(THROWER, door, &mut f.world, &f.doors)
+                    .elevator_interact(THROWER, chamber, &mut f.world, &f.doors)
             );
             let mut saw_closed = false;
             let mut finished = false;

@@ -163,6 +163,7 @@ fn hurt(
             player_id: 0,
             nickname: "test".into(),
             role: 0,
+            unit_name_id: 0,
         }),
         damage,
         kind: Kind::Scp { translation: 16 },
@@ -228,6 +229,38 @@ fn worn_hat_sets_the_scp268_wearable_bit() {
         0,
         "the effect and the wearable end together"
     );
+}
+
+/// A role change while the hat is worn goes through the same synchronous
+/// reset as a disconnect (`Scp268.OnHolstered`): the effect drops at once
+/// and the personal cooldown is cleared, so after changing back the hat can
+/// be worn again immediately instead of after the remaining ~120 s. The
+/// cooldown half is what distinguishes this path: expiry/holster cleanups
+/// in `advance` leave the cooldown running.
+#[test]
+fn role_change_while_worn_clears_the_hat_cooldown() {
+    let Some(mut s) = setup() else {
+        return;
+    };
+    let mut rng = rand::thread_rng();
+    assert!(s.use_item(item::SCP268, 0.0));
+    s.step(1.5);
+    assert_eq!(s.intensity("CustomPlayerEffects.Invisible"), 1);
+
+    // 2 = Spectator. No step/update between the role change and the read:
+    // the reset runs synchronously inside `set_role`.
+    s.session
+        .set_role(1, 2, &s.players, &mut s.world, &mut s.server, 1.5, &mut rng);
+    assert_eq!(s.intensity("CustomPlayerEffects.Invisible"), 0);
+
+    // 1 = Class-D again, at the same moment. A cleared cooldown lets the
+    // fresh hat complete its use; a surviving one would refuse the start
+    // until ~121 s and the intensity would stay 0 here.
+    s.session
+        .set_role(1, 1, &s.players, &mut s.world, &mut s.server, 1.5, &mut rng);
+    assert!(s.use_item(item::SCP268, 1.5));
+    s.step(3.0);
+    assert_eq!(s.intensity("CustomPlayerEffects.Invisible"), 1);
 }
 
 #[test]

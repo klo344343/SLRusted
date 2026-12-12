@@ -1,126 +1,88 @@
-//! Microbenchmark of the per-tick replication path: World::entity_states over N objects with
-//! O observers, nothing dirty (the steady state) and with a fraction dirty. Isolates the
-//! serialization/cache cost from gameplay. Both the legacy owned-Message path and the packed
-//! emit path used by the server are measured. Run in release:
+//! Microbenchmark of the per-tick replication path with real observers: every observer is a
+//! ready player with a player object, so `World::entity_states` has non-empty observer sets.
+//! Both the legacy owned-Message path and the packed path used by `broadcast_packed` are measured.
 //!
 //! ```sh
 //! cargo run --release -p sl-net --example replication_bench
 //! ```
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use mirror_proto::component::{ComponentState, SyncVars};
-use sl_net::world::{NetObject, World};
-use sl_net::{ConnectionId, MirrorServer, ServerConfig};
+#[path = "common/replication_workload.rs"]
+mod workload;
 
-const TICKS: u32 = 2000;
+use workload::Workload;
 
-fn object() -> NetObject {
-    // A typical facility object: a few components, a handful of SyncVars each.
-    let components = (0..3)
-        .map(|c| {
-            Box::new(ComponentState::new(
-                SyncVars::new(vec![4], (0..4u8).map(|i| vec![c, i]).collect()),
-                1,
-            )) as Box<dyn mirror_proto::component::Component>
-        })
-        .collect();
-    NetObject::new(0, 7, components)
-}
+const TICKS: usize = 2000;
 
-fn measure_owned(
-    world: &mut World,
-    observers: ConnectionId,
-    base: f64,
-    dirty: bool,
-    ids: &[u32],
-) -> f64 {
-    let mut total = std::time::Duration::ZERO;
+fn measure(
+    objects: usize,
+    observers: i32,
+    dirty_percent: usize,
+    packed: bool,
+) -> (f64, usize, usize) {
+    let mut workload = Workload::new(objects, observers, 0);
+    workload.preflight(1.0, 2.0);
+    let mut total = Duration::ZERO;
+    let mut messages = 0;
+    let mut bytes = 0;
     for tick in 0..TICKS {
-        let now = base + tick as f64 / 60.0;
-        if dirty {
-            mark_dirty(world, ids, tick);
-        }
+        let now = 3.0 + tick as f64;
+        let dirty = workload.mark_dirty(dirty_percent, tick);
         let start = Instant::now();
-        for c in 1..=observers {
-            let msgs = world.entity_states(c, now);
-            std::hint::black_box(msgs);
-        }
-        total += start.elapsed();
-    }
-    total.as_secs_f64() * 1e6 / TICKS as f64
-}
-
-fn measure_packed(
-    world: &mut World,
-    observers: ConnectionId,
-    base: f64,
-    dirty: bool,
-    ids: &[u32],
-) -> f64 {
-    let mut total = std::time::Duration::ZERO;
-    for tick in 0..TICKS {
-        let now = base + tick as f64 / 60.0;
-        if dirty {
-            mark_dirty(world, ids, tick);
-        }
-        let start = Instant::now();
-        let mut emit = |bytes: &[u8]| {
-            std::hint::black_box(bytes);
+        let metrics = if packed {
+            workload.collect_broadcast(now)
+        } else {
+            workload.collect(now)
         };
-        for c in 1..=observers {
-            world.entity_states_packed(c, now, &mut emit);
-        }
         total += start.elapsed();
+        assert_eq!(
+            metrics.messages,
+            dirty * observers as usize,
+            "one state per dirty object per observer"
+        );
+        messages += metrics.messages;
+        bytes += metrics.bytes;
     }
-    total.as_secs_f64() * 1e6 / TICKS as f64
-}
-
-fn mark_dirty(world: &mut World, ids: &[u32], tick: u32) {
-    for (i, &id) in ids.iter().enumerate() {
-        if i % 10 == tick as usize % 10 {
-            let o = world.get_mut(id).unwrap();
-            o.components[0]
-                .state_mut()
-                .sync_vars
-                .set(0, vec![(tick % 256) as u8]);
-        }
-    }
+    (
+        total.as_secs_f64() * 1e6 / TICKS as f64,
+        messages / TICKS,
+        bytes / TICKS,
+    )
 }
 
 fn main() {
+    // Optional single-scenario form: replication_bench <objects> <observers> <dirty%>
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        assert!(
+            args.len() == 3,
+            "expected objects, observers and dirty percent"
+        );
+        let objects = args[0].parse().expect("objects");
+        let observers = args[1].parse().expect("observers");
+        let dirty = args[2].parse().expect("dirty percent");
+        let (owned, owned_messages, owned_bytes) = measure(objects, observers, dirty, false);
+        println!(
+            "objects={objects} observers={observers} dirty={dirty}% path=owned {owned:.1} us/tick messages={owned_messages} bytes={owned_bytes}"
+        );
+        let (packed, packed_messages, packed_bytes) = measure(objects, observers, dirty, true);
+        println!(
+            "objects={objects} observers={observers} dirty={dirty}% path=packed {packed:.1} us/tick messages={packed_messages} bytes={packed_bytes}"
+        );
+        return;
+    }
+
     for &(objects, observers) in &[(450, 1), (450, 20), (450, 40), (950, 40)] {
-        let mut server = MirrorServer::new(ServerConfig::default());
-        let mut world = World::new();
-        let mut ids = Vec::new();
-        for _ in 0..objects {
-            ids.push(world.spawn(&mut server, object(), None, 0.0));
+        for dirty in [0, 1, 10, 50, 100] {
+            let (owned, owned_messages, owned_bytes) = measure(objects, observers, dirty, false);
+            println!(
+                "objects={objects} observers={observers} dirty={dirty}% path=owned {owned:.1} us/tick messages={owned_messages} bytes={owned_bytes}"
+            );
+            let (packed, packed_messages, packed_bytes) = measure(objects, observers, dirty, true);
+            println!(
+                "objects={objects} observers={observers} dirty={dirty}% path=packed {packed:.1} us/tick messages={packed_messages} bytes={packed_bytes}"
+            );
         }
-        for c in 1..=observers {
-            server.on_connected(c, 0.0);
-            server.set_ready(c);
-            world.on_ready(&mut server, c, 0.0);
-        }
-        // Drain the spawn burst.
-        server.flush(0.0);
-        while server.poll_transmit().is_some() {}
-
-        let clean = measure_owned(&mut world, observers, 1.0, false, &ids);
-        println!(
-            "objects={objects} observers={observers} clean: {clean:.1} us/tick (all observers, owned messages)"
-        );
-        let clean_packed = measure_packed(&mut world, observers, 200.0, false, &ids);
-        println!(
-            "objects={objects} observers={observers} clean: {clean_packed:.1} us/tick (all observers, packed emit)"
-        );
-
-        let dirty = measure_owned(&mut world, observers, 100.0, true, &ids);
-        println!(
-            "objects={objects} observers={observers} 10% dirty: {dirty:.1} us/tick (all observers, owned messages)"
-        );
-        let dirty_packed = measure_packed(&mut world, observers, 300.0, true, &ids);
-        println!(
-            "objects={objects} observers={observers} 10% dirty: {dirty_packed:.1} us/tick (all observers, packed emit)"
-        );
     }
 }

@@ -387,6 +387,15 @@ pub fn q_from_affine(m: &Affine) -> [f32; 4] {
 
 /// The point of triangle `a b c` closest to `p` (Ericson, Real-Time Collision Detection 5.1.5).
 pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    closest_on_triangle_ordered::<false>(p, a, b, c)
+}
+
+pub(crate) fn closest_on_triangle_ordered<const LEFT_ASSOC: bool>(
+    p: Vec3,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+) -> Vec3 {
     let ab = sub(b, a);
     let ac = sub(c, a);
     let ap = sub(p, a);
@@ -420,7 +429,11 @@ pub fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
         return add(b, scale(sub(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6))));
     }
     let denom = 1.0 / (va + vb + vc);
-    add(a, add(scale(ab, vb * denom), scale(ac, vc * denom)))
+    if LEFT_ASSOC {
+        add(add(a, scale(ab, vb * denom)), scale(ac, vc * denom))
+    } else {
+        add(a, add(scale(ab, vb * denom), scale(ac, vc * denom)))
+    }
 }
 
 /// Möller–Trumbore: the distance along the ray and whether the front face was hit.

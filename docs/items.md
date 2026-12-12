@@ -83,7 +83,7 @@ additional detailed display message is not sent for those interactions yet.
   the effect-driven item removal lifecycle, friendly-fire modifier, cackle audio and exact collider
   order are still open.
 - The effects the stock server never enables (`Asphyxiated`, `Ensnared`, `Exhausted`,
-  `SilentWalk`), `PitDeath` (its `PitKiller` scene triggers are not extracted), the Halloween
+  `SilentWalk`), the Halloween
   SCP-330 candies and the remaining Marshmallow Man effects (`Metal`, `SugarHigh`,
   `SugarRush`, `Spicy`, `OrangeCandy`, `WhiteCandy`, `SlowMetabolism`, `Prismatic` and
   `SugarCrave`), the cackle audio/visual playback, remaining cures, and wearable combinations

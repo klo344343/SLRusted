@@ -1,7 +1,7 @@
 //! SCP-2176 Ghostlight projectile config and shatter state (`Scp2176Projectile`).
 //!
-//! The grenade starts its ten second fuse only after a hard enough impact: its collision handler
-//! calls `ServerActivate` (which sets `TimeGrenade.TargetTime`) whenever the incoming speed
+//! An inventory throw starts the fuse immediately. Its collision handler restarts the fuse
+//! through `ServerActivate` whenever the incoming speed
 //! squared reaches `6.5²`, plays the drop sound once, and shatters at once past `8.5²`. The
 //! shatter is handled by the session: room light flicker, `HczTesla` overload and the
 //! `Lockdown2176` door pass.
@@ -36,12 +36,6 @@ impl Config {
             lockdown_duration: value,
         })
     }
-
-    /// `TimeGrenade.TargetTime` is zero until `ServerActivate`, so a thrown Ghostlight does not
-    /// tick down on its own.
-    pub(crate) fn initial_end(&self, _now: f64, _fuse: f64) -> f64 {
-        f64::INFINITY
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -50,7 +44,6 @@ pub(crate) struct ProjectileState {
     pub(crate) played_drop_sound: bool,
     /// `_hasTriggered` was reached by a `ServerFuseEnd` in this step.
     pub(crate) shatter_now: bool,
-    locked: bool,
     sound_sent: bool,
 }
 
@@ -85,7 +78,7 @@ pub(crate) fn on_bounce(
     false
 }
 
-/// Replicates `ServerActivate`'s `Info.Locked = true` and the `_playedDropSound` SyncVar + RPC.
+/// Replicates the `_playedDropSound` SyncVar and RPC for an already locked thrown Ghostlight.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_after_step(
     _cfg: &Config,
@@ -101,19 +94,6 @@ pub(crate) fn sync_after_step(
     let Some(behaviour) = template.behaviours.get(component as usize) else {
         return;
     };
-    if state.activated
-        && !state.locked
-        && let Some(info) = behaviour.sync_var_index("Info")
-        && let Some(object) = world.get_mut(net_id)
-    {
-        let vars = &mut object.components[component as usize].state_mut().sync_vars;
-        let mut data = vars.get(info).to_vec();
-        if data.len() > 7 {
-            data[7] |= 1;
-            vars.set(info, data);
-            state.locked = true;
-        }
-    }
     if state.played_drop_sound && !state.sound_sent {
         state.sound_sent = true;
         if let Some(object) = world.get_mut(net_id) {
@@ -166,6 +146,8 @@ mod tests {
             dynamic_friction: 0.5,
             linear_damping: 0.0,
             angular_damping: 0.0,
+            layer: None,
+            root_layer: None,
         }
     }
 
@@ -207,12 +189,11 @@ mod tests {
     }
 
     #[test]
-    fn the_fuse_only_starts_after_a_hard_enough_impact() {
+    fn impacts_below_the_threshold_leave_the_fuse_alone() {
         let mut state = ProjectileState::default();
         let (exploded, end, _) = collide(&mut state, [0.0, -6.0, 0.0], 1.0);
         assert!(!exploded);
         assert!(!state.activated);
-        assert_eq!(cfg().initial_end(1.0, 10.0), f64::INFINITY);
         assert_eq!(end, f64::INFINITY);
 
         let (exploded, end, _) = collide(&mut state, [0.0, -7.0, 0.0], 2.0);

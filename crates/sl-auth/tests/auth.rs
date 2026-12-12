@@ -66,7 +66,7 @@ fn token_json(
         "PublicKey": client.public_key_hash(),
         "Challenge": "challenge-abc",
         "PlayerId": 7,
-        "GameVersion": "14.2.9",
+        "GameVersion": "15.0.0",
         "UserId": "76561198000000000@steam$salty",
         "Nickname": B64.encode("Zażółć"),
         "IssuanceTime": (now - Duration::minutes(1)).to_rfc3339(),
@@ -128,16 +128,26 @@ impl Setup {
         edit_token: impl FnOnce(&mut serde_json::Value),
         edit_ctx: impl FnOnce(&mut AuthContext<'s>),
     ) -> Result<sl_auth::auth::Authenticated, AuthError> {
+        self.run_with_response(edit_token, edit_ctx, |_| {})
+    }
+
+    fn run_with_response<'s>(
+        &'s self,
+        edit_token: impl FnOnce(&mut serde_json::Value),
+        edit_ctx: impl FnOnce(&mut AuthContext<'s>),
+        edit_response: impl FnOnce(&mut AuthResponse),
+    ) -> Result<sl_auth::auth::Authenticated, AuthError> {
         let signed = sign_token(
             &self.central,
             &token_json(&self.client, self.now, edit_token),
         );
-        let response = response(&self.client, signed);
+        let mut response = response(&self.client, signed);
+        edit_response(&mut response);
         let key = &self.central_key;
         let mut ctx: AuthContext<'s> = AuthContext {
             challenge: "challenge-abc",
             player_id: 7,
-            server_version: (14, 2, 9),
+            server_version: (15, 0, 0),
             preauth_user_id: Some("76561198000000000@steam"),
             fast_reload: false,
             token_key: key,
@@ -145,6 +155,8 @@ impl Setup {
             test_server: false,
             verified: false,
             use_global_bans: true,
+            global_mutes_voicechat: true,
+            global_mutes_intercom: true,
             client_address: "203.0.113.5",
             enforce_same_ip: true,
             skip_enforcement_for_local: true,
@@ -176,6 +188,58 @@ fn successful_authentication_sets_up_the_encrypted_channel() {
 }
 
 #[test]
+fn configured_encryption_requires_a_usable_peer_key() {
+    let s = Setup::new();
+    let result = s.run_with_response(
+        |_| {},
+        |_| {},
+        |response| {
+            let invalid = "invalid key".to_owned();
+            response.ecdh_public_key_signature = Some(s.client.key.sign(&invalid));
+            response.ecdh_public_key = Some(invalid);
+        },
+    );
+    assert_eq!(
+        result.expect_err("incomplete key exchange was accepted"),
+        AuthError::EcdhKey
+    );
+}
+
+#[test]
+fn global_mutes_are_independent_of_global_ban_enforcement() {
+    let setup = Setup::new();
+    for kind in ["M1", "M2"] {
+        let auth = setup
+            .run(
+                |token| token["GlobalBan"] = kind.into(),
+                |ctx| ctx.use_global_bans = false,
+            )
+            .unwrap();
+        assert_eq!(auth.global_mute.as_deref(), Some(kind));
+    }
+}
+
+#[test]
+fn global_mute_channels_follow_their_own_policy() {
+    let setup = Setup::new();
+    for (kind, voicechat, intercom) in [("M1", false, true), ("M2", true, false)] {
+        for verified in [false, true] {
+            let auth = setup
+                .run(
+                    |token| token["GlobalBan"] = kind.into(),
+                    |ctx| {
+                        ctx.global_mutes_voicechat = voicechat;
+                        ctx.global_mutes_intercom = intercom;
+                        ctx.verified = verified;
+                    },
+                )
+                .unwrap();
+            assert_eq!(auth.global_mute.as_deref(), verified.then_some(kind));
+        }
+    }
+}
+
+#[test]
 fn token_validation() {
     let s = Setup::new();
     let err = |e: Result<sl_auth::auth::Authenticated, AuthError>| e.expect_err("rejected");
@@ -190,7 +254,7 @@ fn token_validation() {
     let ctx = AuthContext {
         challenge: "challenge-abc",
         player_id: 7,
-        server_version: (14, 2, 9),
+        server_version: (15, 0, 0),
         preauth_user_id: Some("76561198000000000@steam"),
         fast_reload: false,
         token_key: &key,
@@ -198,6 +262,8 @@ fn token_validation() {
         test_server: false,
         verified: false,
         use_global_bans: true,
+        global_mutes_voicechat: true,
+        global_mutes_intercom: true,
         client_address: "203.0.113.5",
         enforce_same_ip: true,
         skip_enforcement_for_local: true,
@@ -259,10 +325,10 @@ fn response_checks() {
         AuthError::PlayerId { ours: 8, theirs: 7 }
     );
     assert!(matches!(
-        err(s.run(|t| t["GameVersion"] = "14.2.8".into(), |_| {})),
+        err(s.run(|t| t["GameVersion"] = "14.9.9".into(), |_| {})),
         AuthError::Version { .. }
     ));
-    assert!(s.run(|t| t["GameVersion"] = "14.3".into(), |_| {}).is_ok());
+    assert!(s.run(|t| t["GameVersion"] = "15.1".into(), |_| {}).is_ok());
     assert!(
         s.run(|t| t["GameVersion"] = serde_json::Value::Null, |_| {})
             .is_ok()
@@ -296,7 +362,7 @@ fn response_checks() {
     let ctx = AuthContext {
         challenge: "challenge-abc",
         player_id: 7,
-        server_version: (14, 2, 9),
+        server_version: (15, 0, 0),
         preauth_user_id: Some("76561198000000000@steam"),
         fast_reload: false,
         token_key: &key,
@@ -304,6 +370,8 @@ fn response_checks() {
         test_server: false,
         verified: false,
         use_global_bans: true,
+        global_mutes_voicechat: true,
+        global_mutes_intercom: true,
         client_address: "203.0.113.5",
         enforce_same_ip: true,
         skip_enforcement_for_local: true,

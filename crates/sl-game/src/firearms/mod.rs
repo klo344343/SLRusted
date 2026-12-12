@@ -590,6 +590,11 @@ impl Firearms {
                     .new_player_sync(&tmpl.attachment_table, *serial, item_type, &mut out);
                 f.inaccuracy
                     .new_player_sync(&tmpl.inaccuracy_tmpl, *serial, item_type, &mut out);
+                if f.inspecting
+                    && let Some(inspector) = &tmpl.inspector
+                {
+                    out.push((*serial, item_type, vec![inspector.sync_id, 1]));
+                }
             }
         }
         out
@@ -1174,7 +1179,11 @@ impl Firearms {
             if r.remaining() != 0 {
                 return Err(ReadError::InvalidData("trailing firearm inspect"));
             }
-            if !f.busy() && f.inaccuracy.ads_amount() == 0.0 && !ctx.item_usage_blocked {
+            if !f.inspecting
+                && !f.busy()
+                && f.inaccuracy.ads_amount() == 0.0
+                && !ctx.item_usage_blocked
+            {
                 let inputs = DrawInputs {
                     table: &tmpl.attachment_table,
                     code: f.code,
@@ -1335,18 +1344,33 @@ impl Firearms {
         now: f64,
     ) -> Vec<Effect> {
         let mut out = Vec::new();
+        self.update_with_context_into(serial, bank, ctx, now, &mut out);
+        out
+    }
+
+    /// `EquipUpdate`, appending to a caller-owned scratch instead of allocating a `Vec` per call.
+    /// `out` must be empty; it is appended to. `f.equipped == false` appends nothing.
+    pub fn update_with_context_into(
+        &mut self,
+        serial: u16,
+        bank: &mut dyn AmmoBank,
+        ctx: &OwnerContext,
+        now: f64,
+        out: &mut Vec<Effect>,
+    ) {
         let Some(f) = self.instances.get_mut(&serial) else {
-            return out;
+            return;
         };
         let Some(tmpl) = self.templates.get(f.item_type) else {
-            return out;
+            return;
         };
         if !f.equipped {
-            return out;
+            return;
         }
         if f.inspecting
             && (f.busy()
                 || f.inaccuracy.ads_amount() > 0.0
+                || ctx.item_usage_blocked
                 || f.inspect_deadline.is_some_and(|deadline| now >= deadline))
         {
             f.inspecting = false;
@@ -1370,7 +1394,7 @@ impl Firearms {
                     .value_for_owner(f.code, param::ADS_SPEED_MULTIPLIER, ctx),
                 ready,
                 now,
-                &mut out,
+                out,
             );
         }
         match (&tmpl.archetype, &mut f.state) {
@@ -1387,7 +1411,7 @@ impl Firearms {
                 bank,
                 ctx,
                 now,
-                &mut out,
+                out,
             ),
             (ArchetypeTemplate::Revolver(t), ArchetypeState::Revolver(s)) => s.equip_update(
                 t,
@@ -1402,7 +1426,7 @@ impl Firearms {
                 bank,
                 ctx,
                 now,
-                &mut out,
+                out,
             ),
             (ArchetypeTemplate::Shotgun(t), ArchetypeState::Shotgun(s)) => s.equip_update(
                 t,
@@ -1417,7 +1441,7 @@ impl Firearms {
                 bank,
                 ctx,
                 now,
-                &mut out,
+                out,
             ),
             (ArchetypeTemplate::Disruptor(t), ArchetypeState::Disruptor(s)) => s.equip_update(
                 t,
@@ -1432,7 +1456,7 @@ impl Firearms {
                 bank,
                 ctx,
                 now,
-                &mut out,
+                out,
             ),
             (ArchetypeTemplate::Scp127(t), ArchetypeState::Scp127(s)) => s.equip_update(
                 t,
@@ -1447,11 +1471,10 @@ impl Firearms {
                 bank,
                 ctx,
                 now,
-                &mut out,
+                out,
             ),
             _ => {}
         }
-        out
     }
 
     /// `AlwaysUpdate` across all firearm instances (including holstered and world pickups, e.g.
@@ -1464,11 +1487,53 @@ impl Firearms {
         now: f64,
     ) -> Vec<Effect> {
         let mut out = Vec::new();
-        let Some(f) = self.instances.get_mut(&serial) else {
-            return out;
+        self.always_update_into(serial, ctx, dt, now, &mut out);
+        out
+    }
+
+    /// Whether [`Self::always_update_instance`] can produce effects or mutate state for `serial`.
+    /// `AlwaysUpdate` is a no-op for every archetype except SCP-127, plus `SubsequentShots`
+    /// inaccuracy decay on burst-capable weapons; serials without a template do nothing. Lets the
+    /// per-tick caller skip no-op serials without changing emission order or output.
+    pub fn always_update_needed(&self, serial: u16) -> bool {
+        let Some(f) = self.instances.get(&serial) else {
+            return false;
         };
         let Some(tmpl) = self.templates.get(f.item_type) else {
-            return out;
+            return false;
+        };
+        matches!(tmpl.archetype, ArchetypeTemplate::Scp127(_))
+            || inaccuracy::State::has_burst(&tmpl.inaccuracy_tmpl)
+    }
+
+    /// Fills `out` with the sorted serials for which [`Self::always_update_needed`] holds,
+    /// reusing its capacity. Ordering matches [`Self::serials_into`] restricted to working serials.
+    pub fn always_update_serials_into(&self, out: &mut Vec<u16>) {
+        out.clear();
+        out.extend(
+            self.instances
+                .keys()
+                .copied()
+                .filter(|&serial| self.always_update_needed(serial)),
+        );
+        out.sort_unstable();
+    }
+
+    /// `AlwaysUpdate`, appending to a caller-owned scratch instead of allocating a `Vec` per call.
+    /// Emits nothing and mutates nothing for serials where [`Self::always_update_needed`] is false.
+    pub fn always_update_into(
+        &mut self,
+        serial: u16,
+        ctx: &OwnerContext,
+        dt: f32,
+        now: f64,
+        out: &mut Vec<Effect>,
+    ) {
+        let Some(f) = self.instances.get_mut(&serial) else {
+            return;
+        };
+        let Some(tmpl) = self.templates.get(f.item_type) else {
+            return;
         };
         f.inaccuracy.update_burst(&tmpl.inaccuracy_tmpl, dt);
         match (&tmpl.archetype, &mut f.state) {
@@ -1482,7 +1547,7 @@ impl Firearms {
                 ctx,
                 dt,
                 now,
-                &mut out,
+                out,
             ),
             (ArchetypeTemplate::Revolver(t), ArchetypeState::Revolver(s)) => s.always_update(
                 t,
@@ -1494,7 +1559,7 @@ impl Firearms {
                 ctx,
                 dt,
                 now,
-                &mut out,
+                out,
             ),
             (ArchetypeTemplate::Shotgun(t), ArchetypeState::Shotgun(s)) => s.always_update(
                 t,
@@ -1506,7 +1571,7 @@ impl Firearms {
                 ctx,
                 dt,
                 now,
-                &mut out,
+                out,
             ),
             (ArchetypeTemplate::Disruptor(t), ArchetypeState::Disruptor(s)) => s.always_update(
                 t,
@@ -1518,7 +1583,7 @@ impl Firearms {
                 ctx,
                 dt,
                 now,
-                &mut out,
+                out,
             ),
             (ArchetypeTemplate::Scp127(t), ArchetypeState::Scp127(s)) => s.always_update(
                 t,
@@ -1530,11 +1595,10 @@ impl Firearms {
                 ctx,
                 dt,
                 now,
-                &mut out,
+                out,
             ),
             _ => {}
         }
-        out
     }
 
     pub fn on_owner_dying(&mut self, serial: u16, ctx: &OwnerContext, now: f64) -> Vec<Effect> {
@@ -1549,6 +1613,32 @@ impl Firearms {
             (&tmpl.archetype, &mut f.state)
         {
             s.on_owner_dying(t, serial, ctx, now, &mut out);
+        }
+        out
+    }
+
+    /// `Scp127TierManagerModule.OnAnyPlayerDied`: remove the victim's record from every
+    /// instance, including guns they owned earlier but do not have in their hands now, and
+    /// send the Tier1/0 stats RPC for each record that existed.
+    pub fn scp127_on_player_died(&mut self, net_id: u32) -> Vec<(u16, i32, Effect)> {
+        let mut out = Vec::new();
+        for (&serial, f) in &mut self.instances {
+            let ArchetypeState::Scp127(s) = &mut f.state else {
+                continue;
+            };
+            if !s.forget_owner(net_id) {
+                continue;
+            }
+            let Some(ArchetypeTemplate::Scp127(t)) =
+                self.templates.get(f.item_type).map(|t| &t.archetype)
+            else {
+                continue;
+            };
+            out.push((
+                serial,
+                f.item_type,
+                t.stats_rpc(serial, net_id, scp127::tier::TIER1, 0.0),
+            ));
         }
         out
     }
@@ -1668,11 +1758,14 @@ impl Firearms {
         }
     }
 
-    /// `ReferenceHub.OnBeforePlayerDestroyed`: forget a departing friend.
+    /// `ReferenceHub.OnBeforePlayerDestroyed` and `Scp127TierManagerModule.OnPlayerRemoved`:
+    /// forget a departing friend and drop their tier record from every instance. The original
+    /// does not send a stats RPC on disconnect, so this only mutates server state.
     pub fn scp127_clear_player(&mut self, net_id: u32) {
         for f in self.instances.values_mut() {
             if let ArchetypeState::Scp127(s) = &mut f.state {
                 s.voice_clear_player(net_id);
+                s.forget_owner(net_id);
             }
         }
     }
@@ -1860,6 +1953,7 @@ mod tests {
                     loop_clip: false,
                 }),
                 reload_selector: None,
+                charge_after_uncocked_reload: false,
                 unload: Some(Sequence {
                     events: vec![ev(0.5, Op::RemoveMagazine), ev(1.0, Op::UnloadChambered)],
                     length: 2.0,
@@ -1964,6 +2058,33 @@ mod tests {
         assert_eq!(fa.apply_attachment_code(5, 0b011), Some((23, 0b101)));
         assert_eq!(fa.get(5).unwrap().code, 0b101);
         assert_eq!(fa.apply_attachment_code(99, 0b110), None);
+    }
+
+    #[test]
+    fn open_bolt_shot_sends_the_updated_magazine_to_all_clients() {
+        let mut template = template();
+        let ArchetypeTemplate::Automatic(ref mut automatic) = template.archetype else {
+            panic!("expected automatic firearm");
+        };
+        automatic.open_bolt = true;
+        let mut firearms = Firearms::new(FirearmTemplates {
+            templates: [(23, template)].into(),
+        });
+        let mut bank = Bank(HashMap::new());
+        firearms.on_added(5, 23, AddReason::AdminCommand, 0b110, &mut bank);
+        firearms.on_equipped(5, 0.0);
+        firearms.update(5, &mut bank, 1.0);
+        assert!(firearms.get(5).unwrap().cocked());
+        let before = firearms.get(5).unwrap().magazine_ammo();
+        firearms
+            .on_command(5, &shoot_cmd(), &mut bank, 2.0)
+            .unwrap();
+        let effects = firearms.update(5, &mut bank, 2.0);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Shot(_))));
+        assert_eq!(firearms.get(5).unwrap().magazine_ammo(), before - 1);
+        let mut expected = NetworkWriter::new();
+        expected.write_u8(1).write_u16(5).write_i32(before);
+        assert!(effects.iter().any(|e| matches!(e, Effect::Rpc { to: To::All, payload } if payload == expected.as_bytes())), "missing magazine update: {effects:?}");
     }
 
     #[test]
@@ -2100,5 +2221,104 @@ mod tests {
             before,
             "late join and owner transfer see identical state"
         );
+    }
+
+    /// `always_update_into` appending to scratch is byte-for-byte identical to the
+    /// `Vec`-returning `always_update_instance`, including emitted order and post-call state.
+    #[test]
+    fn always_update_into_matches_always_update_instance() {
+        fn build() -> Firearms {
+            let mut firearms = Firearms::new(FirearmTemplates {
+                templates: HashMap::new(),
+            });
+            firearms.templates.templates.insert(23, template());
+            firearms.on_added(23, 23, AddReason::MapPickup, 0, &mut Bank(HashMap::new()));
+            firearms
+        }
+        let ctx = OwnerContext::default();
+        let mut a = build();
+        let mut b = build();
+        let returned = a.always_update_instance(23, &ctx, 0.016, 1.0);
+        let mut scratch = vec![Effect::AmmoChanged]; // proves append, not replace
+        b.always_update_into(23, &ctx, 0.016, 1.0, &mut scratch);
+        assert_eq!(format!("{returned:?}"), format!("{:?}", &scratch[1..]));
+        assert!(matches!(scratch[0], Effect::AmmoChanged));
+        assert_eq!(a.new_player_sync(), b.new_player_sync());
+    }
+
+    /// A no-op `AlwaysUpdate` serial is filtered out of the per-tick work list and produces no
+    /// effects or state change when called directly; ordering of working serials stays sorted.
+    #[test]
+    fn always_update_serials_skip_no_op_archetypes() {
+        let mut firearms = Firearms::new(FirearmTemplates {
+            templates: HashMap::new(),
+        });
+        firearms.templates.templates.insert(23, template());
+        // Automatic without `SubsequentShotsInaccuracyModule`: `AlwaysUpdate` is a no-op.
+        firearms.on_added(5, 23, AddReason::MapPickup, 0, &mut Bank(HashMap::new()));
+        firearms.on_added(9, 23, AddReason::MapPickup, 0, &mut Bank(HashMap::new()));
+        assert!(!firearms.always_update_needed(5));
+        assert!(!firearms.always_update_needed(9));
+        assert!(!firearms.always_update_needed(u16::MAX)); // unknown serial
+        let mut work = vec![1, 2, 3];
+        firearms.always_update_serials_into(&mut work);
+        assert!(
+            work.is_empty(),
+            "no working serials, scratch reused/cleared"
+        );
+        // Calling it directly on a no-op serial emits nothing and mutates nothing.
+        let before = firearms.new_player_sync();
+        let mut out = Vec::new();
+        firearms.always_update_into(5, &OwnerContext::default(), 0.016, 1.0, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(firearms.new_player_sync(), before);
+    }
+
+    /// `update_with_context_into` appending to scratch is identical to `update_with_context`.
+    #[test]
+    fn update_with_context_into_matches_update_with_context() {
+        fn build() -> Firearms {
+            let mut firearms = Firearms::new(FirearmTemplates {
+                templates: HashMap::new(),
+            });
+            firearms.templates.templates.insert(23, template());
+            firearms.on_added(7, 23, AddReason::MapPickup, 0, &mut Bank(HashMap::new()));
+            firearms.on_equipped(7, 0.0);
+            firearms
+        }
+        let ctx = OwnerContext::default();
+        let mut a = build();
+        let mut b = build();
+        let mut bank_a = Bank(HashMap::new());
+        let mut bank_b = Bank(HashMap::new());
+        let returned = a.update_with_context(7, &mut bank_a, &ctx, 1.0);
+        let mut scratch = Vec::new();
+        b.update_with_context_into(7, &mut bank_b, &ctx, 1.0, &mut scratch);
+        assert_eq!(format!("{returned:?}"), format!("{scratch:?}"));
+        assert_eq!(a.new_player_sync(), b.new_player_sync());
+    }
+
+    /// `on_removed` clears serial state so `always_update` stops touching the serial entirely
+    /// (no retained work / no stale retained state after destroy).
+    #[test]
+    fn on_removed_drops_serial_from_always_update() {
+        let mut firearms = Firearms::new(FirearmTemplates {
+            templates: HashMap::new(),
+        });
+        firearms.templates.templates.insert(23, template());
+        firearms.on_added(5, 23, AddReason::MapPickup, 0, &mut Bank(HashMap::new()));
+        firearms.on_removed(5);
+        assert!(firearms.get(5).is_none());
+        assert!(!firearms.always_update_needed(5));
+        let mut work = Vec::new();
+        firearms.always_update_serials_into(&mut work);
+        assert!(work.is_empty());
+        let before = firearms.new_player_sync();
+        assert!(
+            firearms
+                .always_update_instance(5, &OwnerContext::default(), 0.016, 1.0)
+                .is_empty()
+        );
+        assert_eq!(firearms.new_player_sync(), before);
     }
 }

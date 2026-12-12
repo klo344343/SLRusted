@@ -1,13 +1,19 @@
 //! First person movement sync: `FpcFromClientMessage` (a player's own movement) and
 //! `FpcPositionMessage` (everyone else's, as deltas per receiver), both built on `FpcSyncData`.
 
+use std::collections::HashMap;
+
 use mirror_proto::{NetworkReader, NetworkWriter, ReadError};
+use sl_net::ConnectionId;
 
 use crate::waypoints::RelativePosition;
 
 pub const FPC_FROM_CLIENT: &str =
     "PlayerRoles.FirstPersonControl.NetworkMessages.FpcFromClientMessage";
 pub const FPC_POSITION: &str = "PlayerRoles.FirstPersonControl.NetworkMessages.FpcPositionMessage";
+
+/// Last movement state sent to each recipient, indexed by original connection.
+pub type PositionHistory = HashMap<ConnectionId, HashMap<ConnectionId, FpcState>>;
 
 /// What a player's movement module holds for sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,9 +139,83 @@ pub fn write_positions(w: &mut NetworkWriter, entries: &[(i32, SyncData)]) {
     }
 }
 
+/// Private packet bytes for one recipient. Entries are prepared on the owner thread;
+/// encoding can run in parallel and the owner publishes the completed packet.
+pub struct PositionPacket {
+    ordinal: usize,
+    message_id: u16,
+    entries: Vec<(i32, SyncData)>,
+    writer: NetworkWriter,
+    encoded: bool,
+}
+
+impl PositionPacket {
+    pub(crate) fn new() -> Self {
+        Self {
+            ordinal: 0,
+            message_id: 0,
+            entries: Vec::new(),
+            writer: NetworkWriter::new(),
+            encoded: false,
+        }
+    }
+
+    pub(crate) fn reset(&mut self, message_id: u16, ordinal: usize) -> &mut Vec<(i32, SyncData)> {
+        self.ordinal = ordinal;
+        self.message_id = message_id;
+        self.encoded = false;
+        self.entries.clear();
+        &mut self.entries
+    }
+
+    pub fn encode(&mut self) {
+        if self.encoded {
+            return;
+        }
+        self.writer.clear();
+        self.writer.write_u16(self.message_id);
+        write_positions(&mut self.writer, &self.entries);
+        self.encoded = true;
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    pub(crate) fn bytes(&mut self) -> &[u8] {
+        self.encode();
+        self.writer.as_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_packet_matches_legacy_bytes_and_resets_for_the_next_frame() {
+        let mut packet = PositionPacket::new();
+        let entry = (
+            300,
+            SyncData::delta(&FpcState::default(), &FpcState::default()),
+        );
+        packet.reset(77, 0).push(entry);
+        packet.encode();
+        packet.encode();
+        let mut expected = NetworkWriter::new();
+        expected.write_u16(77);
+        write_positions(&mut expected, &[entry]);
+        assert_eq!(packet.bytes(), expected.as_bytes());
+        packet.reset(99, 1);
+        expected.clear();
+        expected.write_u16(99);
+        write_positions(&mut expected, &[]);
+        assert_eq!(packet.bytes(), expected.as_bytes());
+    }
 
     #[test]
     fn round_trip_and_delta() {

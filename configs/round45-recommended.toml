@@ -1,0 +1,6 @@
+# Conservative profile for the i5-11400F. The launcher selects 120 TPS for
+# Recommended and 60 TPS for Safe. Omitted gameplay sections come from AppData.
+[runtime]
+mode = "sequential"
+workers = 0
+rapier_workers = 0

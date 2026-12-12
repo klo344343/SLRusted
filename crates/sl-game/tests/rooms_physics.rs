@@ -58,7 +58,7 @@ fn structures_chambers_and_room_lookup() {
     )
     .unwrap();
     assert!(missing.is_empty(), "{missing:?}");
-    let solid = Filter::solid(world.layers.mask(&["Default"]));
+    let solid = Filter::solid(world.layers().mask(&["Default"]));
 
     // A structure stands where it was spawned: something solid of its room at its position.
     let mut found = 0;
@@ -89,12 +89,37 @@ fn structures_chambers_and_room_lookup() {
         .expect("the chamber");
     assert_eq!(hit.owner, ELEVATOR_OWNER);
 
-    // Room lookup: the surface exit is far from the surface room's own grid cell; its terrain
-    // below gives the zone.
+    // Room lookup: a point off the surface room's own grid cell falls back to
+    // the room colliders below it for the zone.
     let rooms = Rooms::new(&facility);
-    let exit = [124.0, 289.0, 31.0];
-    assert_eq!(rooms.zone_at(exit, None), zone::NONE);
-    assert_eq!(rooms.zone_at(exit, Some(&world)), zone::SURFACE);
+    let surface = facility
+        .rooms
+        .iter()
+        .find(|r| r.zone == zone::SURFACE)
+        .expect("generated facility has a surface room");
+    let mut exit = None;
+    for (dx, dz) in [
+        (24.0, 0.0),
+        (-24.0, 0.0),
+        (0.0, 24.0),
+        (0.0, -24.0),
+        (40.0, 0.0),
+        (0.0, 40.0),
+    ] {
+        let p = [
+            surface.position[0] + dx,
+            surface.position[1] + 1.0,
+            surface.position[2] + dz,
+        ];
+        if rooms.zone_at(p, None) == zone::NONE && rooms.zone_at(p, Some(&world)) == zone::SURFACE {
+            exit = Some(p);
+            break;
+        }
+    }
+    assert!(
+        exit.is_some(),
+        "no off-grid surface point resolved via colliders"
+    );
     // Points around every room off the registered cells (the rest of multi-cell rooms...).
     let registered: Vec<[i32; 3]> = facility.rooms.iter().map(|r| coords(r.position)).collect();
     let (mut tried, mut found) = (0, 0);

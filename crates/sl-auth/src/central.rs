@@ -10,7 +10,7 @@
 //! This matters: the signature covers the PEM with CRLF line endings, which the listed servers
 //! return, while `api` itself returns LF and does not verify as is (not even with the game's code).
 
-use std::time::Duration;
+use std::{io::Read, path::Path, time::Duration};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -18,6 +18,9 @@ use sl_crypto::PublicKey;
 
 /// How often the game refreshes the key (`Thread.Sleep(360000)`).
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(360);
+const MAX_SERVER_LIST_BYTES: usize = 16 * 1024;
+/// Bound the on-disk response before parsing or allocating it.
+const MAX_TOKEN_KEY_CACHE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct CentralConfig {
@@ -33,7 +36,7 @@ impl Default for CentralConfig {
         Self {
             domain: "scpslgame.com".into(),
             server: "api".into(),
-            major_version: 14,
+            major_version: 15,
         }
     }
 }
@@ -67,7 +70,7 @@ pub enum CentralError {
 
 /// `CentralServer.CentralServerRegex`: server names are alphanumeric.
 fn valid_server_name(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())
+    !name.is_empty() && name.len() <= 63 && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// Parses `servers.php` (`;`-separated names).
@@ -142,6 +145,21 @@ pub fn parse_public_key_response(body: &str, master: &PublicKey) -> Result<Token
     })
 }
 
+/// Loads a cached response only after bounding its size and rechecking its master signature.
+pub fn load_cached_token_key(path: &Path, master_pem: &str) -> Option<TokenKey> {
+    let mut body = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TOKEN_KEY_CACHE_BYTES + 1)
+        .read_to_string(&mut body)
+        .ok()?;
+    if body.len() as u64 > MAX_TOKEN_KEY_CACHE_BYTES {
+        return None;
+    }
+    let master = PublicKey::from_pem(master_pem).ok()?;
+    parse_public_key_response(&body, &master).ok()
+}
+
 /// `ECDSA.KeyToString`: the key re-encoded the way BouncyCastle's `PemWriter` writes it
 /// (base64 in 64-character lines, CRLF line endings, trailing CRLF).
 pub fn key_to_string(pem: &str) -> String {
@@ -171,18 +189,113 @@ pub fn select_and_fetch_token_key(
     config: &mut CentralConfig,
     master_pem: &str,
 ) -> Result<TokenKey, CentralError> {
-    use rand::seq::SliceRandom;
-    config.server = fetch_server_list(config)
-        .ok()
-        .and_then(|list| list.choose(&mut rand::thread_rng()).cloned())
-        .unwrap_or_else(|| "api".into());
+    config.server = select_server(fetch_server_list(config).ok().unwrap_or_default());
     fetch_token_key(config, master_pem)
+}
+
+/// Refreshes discovery and keeps the last usable server list for a discovery outage. The
+/// cached names still resolve only in the configured domain, and every key is verified.
+pub fn select_and_fetch_cached_token_key(
+    config: &mut CentralConfig,
+    master_pem: &str,
+    cache: &Path,
+) -> Result<TokenKey, CentralError> {
+    let list = cached_server_list(fetch_server_list(config), cache);
+    config.server = select_server(list);
+    fetch_token_key(config, master_pem)
+}
+
+fn select_server(list: Vec<String>) -> String {
+    use rand::seq::IteratorRandom;
+    list.into_iter()
+        .choose(&mut rand::thread_rng())
+        .unwrap_or_else(|| "api".into())
+}
+
+fn cached_server_list(fresh: Result<Vec<String>, CentralError>, cache: &Path) -> Vec<String> {
+    if let Ok(list) = fresh
+        && list.join(";").len() <= MAX_SERVER_LIST_BYTES
+    {
+        // A single key-refresh worker owns the cache. A failed write leaves discovery usable.
+        if let Some(parent) = cache.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let temporary = cache.with_extension("tmp");
+        if std::fs::write(&temporary, list.join(";")).is_ok() {
+            let _ = std::fs::rename(temporary, cache);
+        }
+        return list;
+    }
+    let mut buffer = String::new();
+    if std::fs::File::open(cache).is_ok_and(|file| {
+        file.take(MAX_SERVER_LIST_BYTES as u64 + 1)
+            .read_to_string(&mut buffer)
+            .is_ok()
+    }) && buffer.len() <= MAX_SERVER_LIST_BYTES
+    {
+        parse_server_list(&buffer)
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sl_crypto::SigningKey;
+
+    #[test]
+    fn cached_key_is_bounded_and_always_reverified() {
+        use base64::Engine;
+        let master = SigningKey::generate();
+        let other = SigningKey::generate();
+        let token_key = SigningKey::generate();
+        let pem = token_key.public_key_pem();
+        let signature = base64::engine::general_purpose::STANDARD.encode(master.sign(&pem));
+        let body = serde_json::json!({"key": pem, "signature": signature}).to_string();
+        let dir =
+            std::env::temp_dir().join(format!("slrusted-key-cache-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("key.json");
+        assert!(load_cached_token_key(&path, &master.public_key_pem()).is_none());
+        std::fs::write(&path, &body).unwrap();
+        assert!(load_cached_token_key(&path, &master.public_key_pem()).is_some());
+        assert!(load_cached_token_key(&path, &other.public_key_pem()).is_none());
+        std::fs::write(&path, b"{corrupt").unwrap();
+        assert!(load_cached_token_key(&path, &master.public_key_pem()).is_none());
+        std::fs::write(&path, vec![b' '; MAX_TOKEN_KEY_CACHE_BYTES as usize + 1]).unwrap();
+        assert!(load_cached_token_key(&path, &master.public_key_pem()).is_none());
+        std::fs::write(&path, &body).unwrap();
+        assert!(load_cached_token_key(&path, &master.public_key_pem()).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discovery_uses_only_valid_cached_names_after_a_failed_refresh() {
+        let dir =
+            std::env::temp_dir().join(format!("slrusted-discovery-{}", rand::random::<u64>()));
+        let cache = dir.join("CentralServers");
+        let unavailable = || Err(CentralError::Http("test discovery unavailable".into()));
+        assert_eq!(
+            select_server(cached_server_list(unavailable(), &cache)),
+            "api"
+        );
+        let fresh = vec!["LOCAL1".to_owned()];
+        assert_eq!(cached_server_list(Ok(fresh.clone()), &cache), fresh);
+        assert_eq!(cached_server_list(unavailable(), &cache), fresh);
+        let updated = vec!["LOCAL2".to_owned()];
+        assert_eq!(cached_server_list(Ok(updated.clone()), &cache), updated);
+        assert_eq!(cached_server_list(unavailable(), &cache), updated);
+        std::fs::write(&cache, format!("in.valid;VALID;{}", "a".repeat(64))).unwrap();
+        assert_eq!(
+            select_server(cached_server_list(unavailable(), &cache)),
+            "VALID"
+        );
+        std::fs::write(&cache, "a".repeat(MAX_SERVER_LIST_BYTES + 1)).unwrap();
+        assert!(cached_server_list(unavailable(), &cache).is_empty());
+        std::fs::remove_file(cache).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn server_list() {
@@ -215,7 +328,7 @@ mod tests {
         let c = CentralConfig::default();
         assert_eq!(
             c.public_key_url(),
-            "https://api.scpslgame.com/v5/publickey.php?major=14"
+            "https://api.scpslgame.com/v5/publickey.php?major=15"
         );
     }
 

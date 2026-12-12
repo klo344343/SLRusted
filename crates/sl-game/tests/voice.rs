@@ -130,7 +130,7 @@ fn proximity_voice_follows_the_listeners_visibility() {
             .unwrap();
         session.on_player_added(conn);
     }
-    assert!(session.force_start(&mut world));
+    assert!(session.force_start(&mut world, 0.0));
     // The scene reload of a starting round leaves clients unready until they report back.
     for conn in [1, 2] {
         server.set_ready(conn);

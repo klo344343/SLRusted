@@ -9,13 +9,13 @@ safety claims must be read together with the corrections below.
 - The original Windows profiling clock interpreted 100 ns FILETIME ticks as
   nanoseconds. Integration corrects this and tests conversion and saturation.
   Completed-thread records were also lost; the collector now retains them until
-  drained. Guards are bound to their originating thread. Collection is still
-  unbounded, including in a profiling-enabled server without an output path.
-  `allocation_snapshot` reports enabled when the feature is enabled even if the
-  server has not installed `CountingAllocator`. The external harness's process
-  wall-minus-CPU value is not a valid multithreaded wait measurement. Out-of-order
-  span destruction can corrupt the thread-local nesting. Do not use these fields
-  as validated measurements until fixed.
+  drained. Guards are bound to their originating thread. The remaining issues
+  from this finding were corrected by Round 1.5 agent 04: collection is bounded
+  and opt-in, allocator availability is distinct from installation, the harness
+  no longer names process wall-minus-CPU as wait, and out-of-order guards no
+  longer corrupt nesting. See the [agent 04 report](../../round-1-5/04-profiling.md)
+  for the exact semantics, regressions and measured overhead. The Windows
+  FILETIME fix and completed-thread retention were preserved.
 - The replication benchmark does not add players before calling `on_ready`; it
   therefore does not exercise actual observer fan-out. This applies to both the
   baseline and the night branch. Its published ratios are not evidence of server

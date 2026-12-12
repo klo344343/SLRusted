@@ -47,7 +47,11 @@ fn chopper_colliders_follow_the_animation_and_honour_activation() {
     let schema = Arc::new(sl_proto::Schema::load(&paths[0]).unwrap());
     let templates = sl_proto::Templates::load(&schema, &paths[1]).unwrap();
     let mapgen = MapGenData::load(&paths[2]).unwrap();
-    let facility = MapGenerator::new(&mapgen).unwrap().generate(12345);
+    // 15.0: the chopper flies only over the Christmas surface variant.
+    let facility = MapGenerator::new(&mapgen)
+        .unwrap()
+        .with_holiday(sl_mapgen::Holiday::Christmas)
+        .generate(12345);
     let (objects, _) = map_objects(&facility, &templates);
     let owners: HashMap<(usize, String), u32> = objects
         .iter()
@@ -94,7 +98,7 @@ fn chopper_colliders_follow_the_animation_and_honour_activation() {
     assert!(bodies.iter().all(|(id, _, _)| *id >= body_id(0)));
     assert_eq!(dynamic.len(), 3 * bodies.len());
 
-    let mask = Filter::solid(physics.layers.mask(&["Default"]));
+    let mask = Filter::solid(physics.layers().mask(&["Default"]));
     let inside = |physics: &sl_physics::PhysicsWorld, index: usize| {
         let point = physics.instance_interior_point(index).unwrap();
         physics

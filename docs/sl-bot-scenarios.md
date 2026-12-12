@@ -12,6 +12,7 @@ sl-bot run    --data DIR [--binary PATH] [--report DIR] SCENARIO.toml...
 sl-bot join   --data DIR [--seed N] [--nick NAME] [--seconds N] [--server ADDR]
 sl-bot load   --data DIR [--clients N] [--seconds N] [--seed N] [--churn] [--restart] [--metrics] [--report DIR]
 sl-bot load   --data DIR --profile smoke|stress [--report DIR]
+sl-bot load   --data DIR --clients N --voice-speakers N --distinct-loopback --seconds N [--report DIR]
 ```
 
 - **run** starts a private offline server per scenario (fixed seed, temp config and app folder),
@@ -24,6 +25,12 @@ sl-bot load   --data DIR --profile smoke|stress [--report DIR]
 - `--profile smoke` selects 2 bots and 6 seconds; `--profile stress` selects 10 bots,
   45 seconds, reconnects and restarts. Both enable metrics. `--clients` and `--seconds`
   can override the profile defaults. These profiles are explicit commands, not normal tests.
+- `--voice-speakers` selects a lobby-only synthetic voice test: up to N clients send numbered
+  opaque 64-byte frames at approximately 10 Hz. Each bot records at most 16,384 distinct frames;
+  the report includes expected/received, missing, unexpected, duplicate and overflow counts after
+  a two-second drain. Long or high-speaker runs can exceed the bound and fail explicitly. This
+  does not measure microphone capture, codec, Unity playback, radio or proximity voice. It cannot
+  be combined with churn or restart, and accepts at most 200 clients and 60 seconds.
 
 ## What the bot does
 
@@ -147,7 +154,7 @@ The report records samples of active Mirror connections (excluding the host), pl
 (including the server host), object count, resident
 memory when available, transport queue, incomplete fragment assemblies, connection and error counters, plus counts of spawn,
 destroy, RPC and undecodable messages observed by the bots. It records the time until the
-player gauge returns to the pre-join baseline after disconnection, up to 10 seconds; a null
+active network connection gauge returns to the pre-join baseline after disconnection, up to 10 seconds; a null
 value means recovery was not observed. The game tick and frame p50/p95/p99 are **upper bounds
 of histogram buckets**, calculated from snapshots at the beginning and end of the load window.
 They are omitted when snapshots are inconsistent or no samples were recorded. Samples are
@@ -161,6 +168,16 @@ bucket upper bounds were 2.048/8.192/46.336 ms. Resident memory rose from about 
 load start to 210 MiB at load end; the player gauge recovered in 241 ms. This one run is not
 long enough to establish a leak or prove its absence, and it does not isolate the cause of
 latency during the window with frequent restarts.
+
+`load` accepts `--runtime-mode sequential|fixed|auto|bounded_hybrid`, `--runtime-workers N`,
+`--rapier-workers N` and `--physics-min-queries N` to configure the private test server.
+`--settle-seconds N` services all clients for up to 60 seconds after joins and before the
+measured load window. The selected values are recorded in the JSON report. These options do not
+enable server Cargo features; build the requested server variant explicitly.
+The lobby-voice fixture sets a long lobby countdown and fails if the round nevertheless starts:
+`PreGameLobby` voice is not valid after that transition. The report's `voice.round_started`
+distinguishes a fixture transition from transport loss. Connection recovery uses the active UDP
+connection gauge rather than the player gauge, which includes the local host.
 
 The requested duration covers the active window after all joins. A reconnect or restart begun
 within it gets up to 20 or 30 seconds respectively to finish; startup, joins, recovery and

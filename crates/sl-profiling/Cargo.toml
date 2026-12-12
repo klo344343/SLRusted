@@ -12,6 +12,13 @@ default = []
 # out unless this feature is enabled. Normal production builds have no hot-path cost.
 profiling = []
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [[example]]
 name = "profiling_demo"
+required-features = ["profiling"]
+
+[[example]]
+name = "profiling_alloc_overhead"
 required-features = ["profiling"]

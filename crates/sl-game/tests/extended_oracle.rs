@@ -1,8 +1,8 @@
 //! Extended oracle differential tests: role spawnpoints, rooms, doors and physics raycasts
 //! against the official server's extended.json (SLORACLE_EXTENDED=1). Skipped when absent.
 //!
-//! Room names and raycasts are compared directly with the tolerances stated below; this test
-//! does not call oracle-normalize. It needs matching locally captured query conditions.
+//! Runtime room names, shapes and zones are translated using the extracted enum schema.
+//! Raycasts need matching locally captured query conditions.
 
 use std::path::Path;
 
@@ -28,12 +28,33 @@ fn rooms_match_the_official_server() {
     let Some((value, facility)) = load_extended() else {
         return;
     };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/schema/schema.json");
+    if !path.exists() {
+        eprintln!("skipped: room enum schema missing");
+        return;
+    }
+    let schema = sl_proto::Schema::load(&path).unwrap();
+    let field = |room: &serde_json::Value, key: &str, enum_name: &str| {
+        let label = room[key].as_str().unwrap();
+        schema
+            .enum_value(enum_name, label)
+            .unwrap_or_else(|| panic!("unknown {enum_name} value {label}")) as i32
+    };
     let oracle_rooms = value["rooms"].as_array().unwrap();
-    // The room set (names) must match; positions are seed-deterministic.
-    let mut ours: Vec<String> = facility.rooms.iter().map(|r| r.room.clone()).collect();
-    let mut theirs: Vec<String> = oracle_rooms
+    let mut ours: Vec<_> = facility
+        .rooms
         .iter()
-        .map(|r| r["name"].as_str().unwrap().to_owned())
+        .map(|r| (r.name, r.zone, r.shape))
+        .collect();
+    let mut theirs: Vec<_> = oracle_rooms
+        .iter()
+        .map(|room| {
+            (
+                field(room, "name", "MapGeneration.RoomName"),
+                field(room, "zone", "MapGeneration.FacilityZone"),
+                field(room, "shape", "MapGeneration.RoomShape"),
+            )
+        })
         .collect();
     ours.sort();
     theirs.sort();

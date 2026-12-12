@@ -277,8 +277,26 @@ fn run_grenades(rapier: bool) {
     );
 
     send(&mut session, &mut world, &mut server, 1, flash, 0, 4.0);
+    advance(&mut session, &mut world, &mut server, 4.99);
     send(&mut session, &mut world, &mut server, 1, flash, 1, 5.0);
     let flash_id = grenade_id(&world, "FlashbangProjectile").unwrap();
+    let object = world.get(flash_id).unwrap();
+    let flash_template = &templates.prefabs[&object.asset_id];
+    let fuse_component = flash_template
+        .behaviours
+        .iter()
+        .position(|b| b.sync_var_index("_syncTargetTime").is_some())
+        .unwrap();
+    let fuse_var = flash_template.behaviours[fuse_component]
+        .sync_var_index("_syncTargetTime")
+        .unwrap();
+    let vars = &object.components[fuse_component].state().sync_vars;
+    assert!(NetworkReader::new(vars.get(fuse_var)).read_f64().unwrap() > 5.0);
+    assert_ne!(
+        vars.dirty_bits() & (1 << fuse_var),
+        0,
+        "activation publishes the fuse after the spawn"
+    );
     send(&mut session, &mut world, &mut server, 1, flash, 2, 5.1);
     assert_eq!(grenade_id(&world, "FlashbangProjectile"), Some(flash_id));
     let origin = world.get(flash_id).unwrap().position;
@@ -287,6 +305,28 @@ fn run_grenades(rapier: bool) {
         let sim = session.physics().unwrap().dynamics().unwrap();
         assert_eq!(sim.body_count(), 1);
         assert!(sim.motion(flash_id).is_some());
+
+        // The spawn's physics list sends sequence zero. PickupStandardPhysics immediately
+        // publishes its first active sample, then rate limits subsequent motion RPCs.
+        advance(&mut session, &mut world, &mut server, 5.02);
+        let rpc_hash = function_hash(sl_game::pickups::PHYSICS_RPC);
+        let has_motion = |server: &mut MirrorServer, now| {
+            server.broadcast(now, |_| Vec::new());
+            let mut found = false;
+            while let Some(tx) = server.poll_transmit() {
+                for bytes in unbatch(&tx.data).unwrap().1 {
+                    found |= matches!(Message::decode(bytes).unwrap(), Some(Message::Rpc(call))
+                        if call.net_id == flash_id && call.function_hash == rpc_hash);
+                }
+            }
+            found
+        };
+        assert!(has_motion(&mut server, 5.02), "first active motion RPC");
+        advance(&mut session, &mut world, &mut server, 5.15);
+        assert!(
+            !has_motion(&mut server, 5.15),
+            "next sample is still throttled"
+        );
     }
     advance(&mut session, &mut world, &mut server, 5.5);
     assert!(world.get(flash_id).unwrap().position[2] > 1.0);
@@ -379,7 +419,10 @@ fn run_grenades(rapier: bool) {
     let window_template = templates
         .nested
         .values()
-        .find(|t| t.behaviour_index("BreakableWindow").is_some())
+        .find(|t| {
+            t.behaviour_index("MapGeneration.Spawnables.BreakableGlass")
+                .is_some()
+        })
         .unwrap()
         .clone();
     let window_id = world.spawn(
@@ -448,9 +491,11 @@ fn run_grenades(rapier: bool) {
         &world,
     );
     session.update(&players, &mut world, &mut server, &[], 19.51);
-    let component = window_template.behaviour_index("BreakableWindow").unwrap();
+    let component = window_template
+        .behaviour_index("MapGeneration.Spawnables.BreakableGlass")
+        .unwrap();
     let is_broken = window_template.behaviours[component]
-        .sync_var_index("IsBroken")
+        .sync_var_index("_isBroken")
         .unwrap();
     assert_eq!(
         world.get(window_id).unwrap().components[component]
@@ -499,7 +544,7 @@ fn run_grenades(rapier: bool) {
         }
     }
     assert_eq!(blasts, [item::GRENADE_FLASH as u8, item::GRENADE_HE as u8]);
-    assert!(snapshots >= 3);
+    assert!(snapshots >= 2, "both throws sent an active motion RPC");
     // Idle scales rigidbody integration; TimeGrenade.TargetTime remains NetworkTime.
     let slow = give_and_select(
         &mut session,

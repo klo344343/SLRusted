@@ -70,12 +70,34 @@ of the bucket containing the rank.
 `message_events_delivered_total` counts message-derived events removed from the Mirror event
 queue by its consumer; it excludes connect/disconnect events and protocol pings/pongs.
 
+### Replication counters
+
+Filled once per Mirror send tick, so a frame that is not a send tick cannot double count:
+
+| Counter | Meaning |
+|---|---|
+| `replication_ticks_total` | send ticks observed |
+| `replication_states_total` | objects with a delta in the tick |
+| `replication_entity_states_total` | `EntityState` messages added to reliable batchers |
+| `replication_payload_bytes_total` | serialized owner+observer payload bytes |
+| `replication_packed_bytes_total` | cached packed message bytes |
+| `replication_shared_states_total` | entries whose owner and observer bytes are identical |
+| `replication_uncached_states_total` | entries over the packed-cache bound, encoded on emit |
+| `replication_batches_total`, `replication_batch_bytes_total` | batches and bytes handed to the transport |
+
+These are owner-side counts: a batch is not a delivered datagram, and the transport copy,
+fragmentation and retransmissions are not included. `replication_last_*` gauges repeat the values
+of the most recent tick. `reliable_peer_peak_bytes` is the largest queued plus in-flight reliable
+backlog of a single peer, which leads the aggregate `reliable_queue_bytes` when one client is
+slow.
+
 ### Gauges
 
 `active_connections` counts current Mirror connections, excluding the local server host;
 `players` includes the host. Other gauges are `net_objects`, `physics_bodies` (collider
-instances), `send_queue_datagrams`, `send_queue_bytes`, `pending_requests`, `fragment_assemblies` and
-`resident_bytes`. The send queue covers transport datagrams, not every reliable or RPC queue;
+instances), `send_queue_datagrams`, `send_queue_bytes`, `pending_requests`, `fragment_assemblies`
+and `resident_bytes`, plus the `replication_last_*` and `reliable_peer_peak_bytes` gauges from the
+sections above. The send queue covers transport datagrams, not every reliable or RPC queue;
 resident memory is an OS process measurement, not allocator usage.
 
 When metrics are enabled, `fragment_assemblies` is refreshed after each transport update and

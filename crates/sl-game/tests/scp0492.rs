@@ -204,6 +204,7 @@ impl Fixture {
             player_id: self.players.get(1).unwrap().player_id,
             nickname: "Zombie".into(),
             role: role::SCP_049_2,
+            unit_name_id: 0,
         };
         let kill = sl_game::damage::DamageHandler::scp049(
             attacker,

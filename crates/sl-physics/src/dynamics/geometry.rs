@@ -165,8 +165,9 @@ impl Shapes {
         } else {
             r::ActiveHooks::empty()
         };
+        let membership = 1u32.checked_shl(u32::from(inst.layer))?;
         let group = r::InteractionGroups::new(
-            r::Group::from_bits_retain(1 << inst.layer),
+            r::Group::from_bits_retain(membership),
             r::Group::from_bits_retain(layers.colliding_with(inst.layer)),
             r::InteractionTestMode::And,
         );
@@ -200,7 +201,7 @@ fn split(affine: &Affine) -> (r::Pose, r::Matrix) {
     )
 }
 
-fn combine(mode: u8) -> r::CoefficientCombineRule {
+pub(super) fn combine(mode: u8) -> r::CoefficientCombineRule {
     use r::CoefficientCombineRule::{Average, Max, Min, Multiply};
     // UnityEngine.PhysicsMaterialCombine.
     match mode {

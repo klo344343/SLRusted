@@ -1,0 +1,8 @@
+The SLRusted Cargo workspace declares the SPDX expression MIT OR Apache-2.0.
+The source checkout has no separate project license text. This notice records
+the existing metadata and leaves the project's licensing terms unchanged.
+
+See THIRD-PARTY-NOTICES for the dependency license metadata and the upstream
+texts available with the locked Rust dependencies used to build this binary.
+Game assets, official assemblies, keys and managed plugin binaries are excluded
+from the distribution. Obtain the game and generate local data privately.

@@ -413,6 +413,7 @@ fn damaging_scp096_makes_the_attacker_a_target() {
         player_id: f.players.get(2).unwrap().player_id,
         nickname: "Viewer".into(),
         role: role::CLASS_D,
+        unit_name_id: 0,
     };
     let handler = sl_game::damage::DamageHandler {
         attacker: Some(attacker),

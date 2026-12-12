@@ -690,9 +690,13 @@ fn hidden_spectatables_are_broadcast_and_replayed() {
             .is_none()
     );
     f.flush(3.0);
-    assert!(
-        read_visibility_messages(&mut f.server).contains(&(4, target, true)),
-        "the hidden player is replayed to the new client"
+    // Exact, not `contains`: the replay must reach only the new client and
+    // only the hidden player (a broadcast, or marking everyone hidden,
+    // would still satisfy a `contains` check but break the late joiner).
+    assert_eq!(
+        read_visibility_messages(&mut f.server),
+        vec![(4, target, true)],
+        "the hidden player is replayed to the new client only"
     );
 
     f.session
@@ -723,6 +727,42 @@ fn hidden_spectatables_are_broadcast_and_replayed() {
             .any(|(conn, player_id, _)| *conn == 5 && *player_id == target),
         "a removed player is not replayed as hidden"
     );
+}
+
+#[test]
+fn hidden_module_rejects_spectator_selection_and_allows_overwatch() {
+    let Some(mut f) = fixture() else {
+        return;
+    };
+    f.join(1, 0.0);
+    f.join(2, 0.0);
+    f.set_role(1, role::CLASS_D, 1.0);
+    f.set_role(2, role::SPECTATOR, 1.0);
+    f.session
+        .set_spectatable_hidden(1, true, &f.players, &mut f.server, 1.0);
+    let target = f.players.get(1).unwrap().net_id;
+
+    for (time, permitted) in [(2.0, false), (4.0, true)] {
+        if permitted {
+            f.set_role(2, role::OVERWATCH, time - 1.0);
+        }
+        f.flush(time - 0.1);
+        let _ = read_stat_messages(&mut f.server);
+        assert!(f.session.on_spectated_net_id(
+            2,
+            &target_payload(target),
+            &f.players,
+            &mut f.server,
+            time,
+        ));
+        f.flush(time);
+        assert_eq!(
+            read_stat_messages(&mut f.server)
+                .iter()
+                .any(|(_, id, _, _, _)| *id == target),
+            permitted,
+        );
+    }
 }
 
 #[test]
@@ -763,7 +803,11 @@ fn overwatch_role_is_obfuscated_without_gameplay_data() {
         .iter()
         .find(|(conn, target, _, _)| *conn == 1 && *target == net_id)
         .unwrap();
-    assert_eq!(own.3, vec![0], "the private spawn data has no death screen");
+    assert_eq!(
+        own.3,
+        vec![sl_game::roles::spawn_flags::ALL, 0],
+        "owner flags precede the empty death screen"
+    );
 
     f.session.set_gameplay_data(3, true);
     f.set_role(1, role::OVERWATCH, 3.0);

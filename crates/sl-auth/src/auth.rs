@@ -140,6 +140,8 @@ pub struct AuthContext<'a> {
     pub test_server: bool,
     pub verified: bool,
     pub use_global_bans: bool,
+    pub global_mutes_voicechat: bool,
+    pub global_mutes_intercom: bool,
     /// The connection's ip address, as Mirror reports it.
     pub client_address: &'a str,
     /// `enforce_same_ip` / `no_enforcement_for_local_ip_addresses`.
@@ -190,6 +192,8 @@ pub enum AuthError {
     PreauthMismatch,
     #[error("invalid ECDH exchange public key signature.")]
     EcdhSignature,
+    #[error("invalid ECDH exchange public key.")]
+    EcdhKey,
     #[error("You are banned from this server.")]
     Banned,
     #[error("{0}")]
@@ -264,7 +268,10 @@ pub fn authenticate(
         return Err(AuthError::EcdhSignature);
     }
     let global_mute = check_bans(&token, &unsalted, ctx)?;
-    let encryption_key = ctx.ecdh.and_then(|keys| keys.derive_key(ecdh_key).ok());
+    let encryption_key = ctx
+        .ecdh
+        .map(|keys| keys.derive_key(ecdh_key).map_err(|_| AuthError::EcdhKey))
+        .transpose()?;
     Ok(Authenticated {
         nickname: base64_utf8(&token.nickname).unwrap_or_default(),
         do_not_track: response.do_not_track || token.do_not_track,
@@ -283,14 +290,15 @@ fn check_bans(
     if (!token.bypass_bans || !ctx.verified) && (ctx.is_user_banned)(unsalted) {
         return Err(AuthError::Banned);
     }
-    let mut mute = None;
-    if ctx.verified || ctx.use_global_bans {
-        match token.global_ban.as_str() {
-            "NO" => {}
-            "M1" | "M2" => mute = Some(token.global_ban.clone()),
-            other => return Err(AuthError::GloballyBanned(other.to_owned())),
+    let mute = match token.global_ban.as_str() {
+        "M1" if ctx.verified || ctx.global_mutes_voicechat => Some(token.global_ban.clone()),
+        "M2" if ctx.verified || ctx.global_mutes_intercom => Some(token.global_ban.clone()),
+        "NO" | "M1" | "M2" => None,
+        other if ctx.verified || ctx.use_global_bans => {
+            return Err(AuthError::GloballyBanned(other.to_owned()));
         }
-    }
+        _ => None,
+    };
     if !token.skip_ip_check && token.request_ip != "N/A" && ctx.enforce_same_ip {
         let address = ctx.client_address;
         let same_family = (address.contains('.') && token.request_ip.contains('.'))
@@ -319,6 +327,64 @@ fn is_local(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_ban_and_mute_switches_are_independent() {
+        let key = sl_crypto::SigningKey::generate().public_key();
+        for state in 0..64 {
+            let enabled = |bit| state & (1 << bit) != 0;
+            let verified = enabled(0);
+            let bypass = enabled(1);
+            let local_ban = enabled(2);
+            let use_global_bans = enabled(3);
+            let voice = enabled(4);
+            let intercom = enabled(5);
+            let ctx = AuthContext {
+                challenge: "",
+                player_id: 0,
+                server_version: (15, 0, 0),
+                preauth_user_id: None,
+                fast_reload: false,
+                token_key: &key,
+                now: Utc::now(),
+                test_server: false,
+                verified,
+                use_global_bans,
+                global_mutes_voicechat: voice,
+                global_mutes_intercom: intercom,
+                client_address: "127.0.0.1",
+                enforce_same_ip: false,
+                skip_enforcement_for_local: true,
+                ecdh: None,
+                is_user_banned: &|_| local_ban,
+            };
+            for status in ["NO", "M1", "M2", "fixture global ban"] {
+                let token = AuthenticationToken {
+                    global_ban: status.to_owned(),
+                    bypass_bans: bypass,
+                    ..Default::default()
+                };
+                let expected = if local_ban && !(verified && bypass) {
+                    Err(AuthError::Banned)
+                } else {
+                    match status {
+                        "NO" => Ok(None),
+                        "M1" => Ok((!bypass && (verified || voice)).then(|| status.to_owned())),
+                        "M2" => Ok((!bypass && (verified || intercom)).then(|| status.to_owned())),
+                        _ if verified || use_global_bans => {
+                            Err(AuthError::GloballyBanned(status.to_owned()))
+                        }
+                        _ => Ok(None),
+                    }
+                };
+                assert_eq!(
+                    check_bans(&token, "matrix@steam", &ctx),
+                    expected,
+                    "{state}: {status}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn salt_and_local_addresses() {

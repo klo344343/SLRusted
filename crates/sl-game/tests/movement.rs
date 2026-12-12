@@ -82,7 +82,7 @@ fn movement_reaches_the_other_player() {
         (2, "ID_Offline_2".to_owned()),
     ];
     session.update(&players, &mut world, &mut server, &ready, 0.0);
-    session.force_start(&mut world);
+    session.force_start(&mut world, 0.0);
     let logs = session.update(&players, &mut world, &mut server, &ready, 1.0);
     assert!(
         logs.iter().any(|l| l.contains("round has started")),

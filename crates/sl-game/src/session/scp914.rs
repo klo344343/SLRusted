@@ -9,7 +9,7 @@ use sl_proto::ObjectTemplate;
 use super::{Log, PickupSpawnState, Session};
 use crate::doors::{Doors, MAX_DISTANCE};
 use crate::firearms::AddReason;
-use crate::geometry::{add, rotate, sqr_distance};
+use crate::geometry::{Vec3, add, rotate, sqr_distance};
 use crate::objects::set_sync_var;
 use crate::players::Players;
 use crate::scp914::{ItemState, Processor, SpecialAction, item_type::NONE};
@@ -208,7 +208,7 @@ impl Session {
                 p.linecast(
                     role.position,
                     station.intake_position,
-                    p.layers.mask(&["Default", "Door"]),
+                    p.layers().mask(&["Default", "Door"]),
                 )
             }) {
                 continue;
@@ -240,6 +240,30 @@ impl Session {
         setting: u8,
         held_only: bool,
     ) {
+        self.scp914_upgrade_inventory_with_random(
+            conn,
+            players,
+            world,
+            server,
+            now,
+            setting,
+            held_only,
+            rand::random,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scp914_upgrade_inventory_with_random(
+        &mut self,
+        conn: ConnectionId,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+        setting: u8,
+        held_only: bool,
+        mut random: impl FnMut() -> f32,
+    ) {
         let Some(inventory) = self.inventories.as_ref() else {
             return;
         };
@@ -262,13 +286,21 @@ impl Session {
             };
             let Some(action) =
                 self.scp914_recipes
-                    .action_with_state(item_type, setting, rand::random(), state)
+                    .action_with_state(item_type, setting, random(), state)
             else {
                 continue;
             };
             let outputs = match action {
+                // SCP-2176 Very Fine can leave the temporary pickup intact but returns no
+                // result from the processor. The unspawned pickup is not restored to inventory.
+                SpecialAction::Preserve if item_type == crate::inventory::item::SCP2176 => {
+                    Vec::new()
+                }
                 SpecialAction::Preserve => continue,
                 SpecialAction::Items(outputs) => outputs,
+                // The inventory path first drops an unspawned temporary jar. Rough destroys
+                // its model and produces no pickup to return to the inventory.
+                SpecialAction::SetScp244Destroyed => Vec::new(),
                 SpecialAction::PreserveAndCharge => {
                     if let Some(inv) = self.inventories.as_mut() {
                         let effects = inv.firearms.on_scp914_recharge(serial);
@@ -293,6 +325,21 @@ impl Session {
                 SpecialAction::RechargeRadio => {
                     if let Some(inv) = self.inventories.as_mut() {
                         inv.on_scp914_upgraded_radio(serial);
+                    }
+                    continue;
+                }
+                SpecialAction::ShatterProjectile => {
+                    // Scp914ItemProcessor.UpgradeInventoryItem drops a temporary pickup and
+                    // Scp2176ItemProcessor immediately shatters it on Rough.
+                    let Some(inv) = self.inventories.as_mut() else {
+                        return;
+                    };
+                    if inv
+                        .release_item(conn, serial, players, world, server, now)
+                        .is_some()
+                    {
+                        inv.destroy_item_state(serial);
+                        self.scp914_shatter_scp2176(position, world, server, now);
                     }
                     continue;
                 }
@@ -504,10 +551,7 @@ impl Session {
                 self.scp914_move_pickup(id, output_pos, rotation, world);
             }
             Some(crate::scp914::SpecialAction::ShatterProjectile) => {
-                let cfg = crate::grenades::scp2176::Config {
-                    lockdown_duration: 13.0,
-                };
-                self.shatter_scp2176(&cfg, position, world, server, now);
+                self.scp914_shatter_scp2176(position, world, server, now);
                 self.scp914_destroy_pickup(id, serial, world, server, now);
             }
             Some(crate::scp914::SpecialAction::SetScp244Destroyed) => {
@@ -549,6 +593,19 @@ impl Session {
             Some(crate::scp914::SpecialAction::Unsupported(_)) => {}
             None => {}
         }
+    }
+
+    fn scp914_shatter_scp2176(
+        &mut self,
+        position: Vec3,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        let cfg = crate::grenades::scp2176::Config {
+            lockdown_duration: 13.0,
+        };
+        self.shatter_scp2176(&cfg, position, world, server, now);
     }
 
     fn scp914_reroll_attachments(
@@ -678,13 +735,13 @@ impl Session {
             if let Some(code) =
                 self.scp914_reroll_attachments(sl_net::world::HOST_CONNECTION, serial, item_type)
             {
-                // Rebuild attachment colliders on the moved pickup while retaining its serial.
-                self.searches.rebuild_attachment_body(
+                self.searches.update_attachment_body(
                     id,
                     code,
+                    world,
                     self.physics
-                        .as_ref()
-                        .and_then(sl_physics::PhysicsWorld::dynamics),
+                        .as_mut()
+                        .and_then(sl_physics::PhysicsWorld::dynamics_mut),
                 );
             }
         } else {

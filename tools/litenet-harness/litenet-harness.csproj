@@ -11,8 +11,16 @@
   <Target Name="RequireGameAssemblies" BeforeTargets="ResolveReferences" Condition="'$(SlManaged)' == ''">
     <Error Text="Set SL_MANAGED or pass -p:SlManaged to the game's Managed directory." />
   </Target>
-  <ItemGroup>
+  <!-- 15.0 moved the game code from Assembly-CSharp into Northwood.SCPSL and
+       LiteNetLib into LiteNetLib4Mirror; 14.2.9 keeps the old layout. -->
+  <ItemGroup Condition="Exists('$(SlManaged)\Northwood.SCPSL.dll')">
+    <Reference Include="Northwood.SCPSL" HintPath="$(SlManaged)\Northwood.SCPSL.dll" Private="false" />
+    <Reference Include="LiteNetLib4Mirror" HintPath="$(SlManaged)\LiteNetLib4Mirror.dll" Private="false" />
+  </ItemGroup>
+  <ItemGroup Condition="!Exists('$(SlManaged)\Northwood.SCPSL.dll')">
     <Reference Include="Assembly-CSharp" HintPath="$(SlManaged)\Assembly-CSharp.dll" Private="false" />
+  </ItemGroup>
+  <ItemGroup>
     <Reference Include="Mirror" HintPath="$(SlManaged)\Mirror.dll" Private="false" />
     <Reference Include="UnityEngine.CoreModule" HintPath="$(SlManaged)\UnityEngine.CoreModule.dll" Private="false" />
     <Reference Include="BouncyCastle.Cryptography" HintPath="$(SlManaged)\BouncyCastle.Cryptography.dll" Private="false" />

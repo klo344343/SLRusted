@@ -2,8 +2,9 @@
 //! `StartingInventories`), the client's item list (`TargetRefreshItems`, `TargetRefreshAmmo`),
 //! selecting an item (`CmdSelectItem` → `CurItem`) and the door permissions of the held keycard.
 //!
-//! Items are tracked by type and serial; firearms with an automatic action work (see
-//! `firearms`), other item behaviour (medical items, grenades...) is not ported yet.
+//! Items are tracked by type and serial; firearms work (see `firearms`), and the
+//! remaining item behaviour is implemented in the item modules (`medicines`
+//! consumables, `grenades` throwables, SCP usable items) and wired in `session`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -37,7 +38,7 @@ pub const CMD_DROP_AMMO: &str =
     "System.Void InventorySystem.Inventory::CmdDropAmmo(System.Byte,System.UInt16)";
 pub const CMD_CONFIRM_ACQUISITION: &str =
     "System.Void InventorySystem.Inventory::CmdConfirmAcquisition(System.UInt16[])";
-const TARGET_REFRESH_ITEMS: &str = "System.Void InventorySystem.Inventory::TargetRefreshItems(InventorySystem.Items.ItemIdentifier[])";
+const TARGET_REFRESH_ITEMS: &str = "System.Void InventorySystem.Inventory::TargetRefreshItems(InventorySystem.Items.Identifiers.ItemIdentifier[])";
 const TARGET_REFRESH_AMMO: &str =
     "System.Void InventorySystem.Inventory::TargetRefreshAmmo(System.Byte[],System.UInt16[])";
 
@@ -182,7 +183,7 @@ pub type Overflow = (ConnectionId, Vec<u16>, Vec<(i32, u16)>);
 /// `UserInventory` limit for non-ammo items.
 const MAX_ITEMS: usize = 8;
 /// `ItemTierFlags.Common` from the schema.
-const COMMON_TIER: u8 = 0;
+const COMMON_TIER: u32 = 0;
 
 /// `StartingInventories.DefinedInventories.ContainsKey`: the roles with a loadout.
 pub fn has_defined_loadout(r: i8) -> bool {
@@ -319,7 +320,7 @@ struct RawItem {
     script: String,
     category: i32,
     #[serde(default)]
-    tier_flags: u8,
+    tier_flags: u32,
     #[serde(default)]
     keycard_details: Option<Vec<RawDetail>>,
     #[serde(default)]
@@ -346,9 +347,17 @@ struct RawDetail {
     script: String,
     #[serde(default)]
     fields: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    collision_sounds: Option<Vec<CollisionSound>>,
     /// `NametagDetail`'s `KeycardWordsCollection` references (`items.py`).
     #[serde(default)]
     nametag: Option<RawNametag>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct CollisionSound {
+    min_speed_squared: f32,
+    range: f32,
 }
 
 #[derive(Deserialize)]
@@ -405,7 +414,10 @@ pub fn level_permissions(containment: i64, armory: i64, admin: i64) -> u16 {
 /// Item facts the server needs: categories and keycard permissions (`items.json`).
 #[derive(Clone, Debug, Default)]
 pub struct ItemData {
-    tiers: HashMap<i32, u8>,
+    tiers: HashMap<i32, u32>,
+    /// `ItemBase.Rarity` (`ItemRarity` value) per item.
+    rarities: HashMap<i32, i32>,
+    collision_sounds: HashMap<i32, Vec<CollisionSound>>,
     consumables: HashSet<i32>,
     /// Items whose prefab has a `UsableItem` component (`items.json` scripts).
     usable_items: HashSet<i32>,
@@ -530,6 +542,17 @@ impl ItemData {
         let mut data = ItemData::default();
         for i in raw.items {
             data.tiers.insert(i.item_type, i.tier_flags);
+            if let Some(rarity) = i.fields.get("Rarity").and_then(|v| v.as_i64()) {
+                data.rarities.insert(i.item_type, rarity as i32);
+            }
+            if let Some(pickup) = &i.pickup {
+                if let Some(sounds) = &pickup.collision_sounds {
+                    data.collision_sounds.insert(i.item_type, sounds.clone());
+                } else if pickup.fields.contains_key("_soundsOverVelocity") {
+                    // Legacy exports retained the empty arrays but omitted the sound entries.
+                    data.collision_sounds.insert(i.item_type, Vec::new());
+                }
+            }
             if let Some(torque) = i.throw_torque {
                 data.drop_torques.insert(i.item_type, torque);
             }
@@ -965,11 +988,14 @@ pub struct Inventories {
     /// the players and world needed to sync the selection are available.
     pending_auto_select: Vec<(ConnectionId, u16)>,
     /// Reused scratch for `update_with_contexts`: the sorted firearm serials, the held firearm
-    /// list and the transmitting-radio set, so the per-tick update does not allocate them fresh
-    /// each call.
+    /// list, the transmitting-radio set and a rebuilt serial-owner index, so the per-tick update
+    /// does not allocate them fresh or rescan every inventory for each serial.
     update_serials: Vec<u16>,
     update_held: Vec<(ConnectionId, u16, i32)>,
     update_transmitting: HashSet<ConnectionId>,
+    update_owner: HashMap<u16, ConnectionId>,
+    /// Reused effects scratch for `update_with_contexts`, drained in place after each `push`.
+    update_effects: Vec<crate::firearms::Effect>,
     /// `ServerConfigSynchronizer` limits (`limit_category_*`, `limit_ammo*`): the configured
     /// base per category and ammo type, replacing the standard limits when set.
     config_limits: ConfigLimits,
@@ -994,6 +1020,21 @@ pub struct ConfigLimits {
 }
 
 impl Inventories {
+    /// `ItemBase._itemFlags` (`ItemFlags` bits) from the extracted item database
+    /// (0 for unknown items). 15.0 replaced `ItemTierFlags` with `ItemFlags`.
+    pub fn tier_flags(&self, item_type: i32) -> u32 {
+        self.data
+            .tiers
+            .get(&item_type)
+            .copied()
+            .unwrap_or(COMMON_TIER)
+    }
+
+    /// `ItemBase.Rarity` (`ItemRarity`: Common=0, Rare=1, Unique=2; 0 for unknown items).
+    pub fn rarity(&self, item_type: i32) -> i32 {
+        self.data.rarities.get(&item_type).copied().unwrap_or(0)
+    }
+
     pub fn new(data: ItemData) -> Self {
         let firearms = Firearms::new(data.firearms.clone());
         let microhids = MicroHids::new(data.microhid.clone());
@@ -1032,6 +1073,8 @@ impl Inventories {
             update_serials: Vec::new(),
             update_held: Vec::new(),
             update_transmitting: HashSet::new(),
+            update_owner: HashMap::new(),
+            update_effects: Vec::new(),
             config_limits: ConfigLimits::default(),
             tape_requests: Vec::new(),
             card_owners: HashMap::new(),
@@ -1107,6 +1150,17 @@ impl Inventories {
         serial: u16,
         item_type: i32,
         effects: Vec<Effect>,
+    ) {
+        self.push_effects_iter(owner, serial, item_type, effects);
+    }
+
+    /// `push_effects` over any iterator; lets per-tick scratch buffers be drained in place.
+    pub(crate) fn push_effects_iter(
+        &mut self,
+        owner: ConnectionId,
+        serial: u16,
+        item_type: i32,
+        effects: impl IntoIterator<Item = Effect>,
     ) {
         self.outbox
             .extend(effects.into_iter().map(|effect| Outgoing {
@@ -1284,6 +1338,18 @@ impl Inventories {
 
     pub fn pickup_weight(&self, serial: u16, default_weight: Option<f32>) -> Option<f32> {
         self.firearms.weight_kg(serial).or(default_weight)
+    }
+
+    /// `CollisionDetectionPickup.GetRangeOfCollisionVelocity`. None is a different pickup class.
+    pub(crate) fn pickup_sound_range(&self, item_type: i32, speed_squared: f32) -> Option<f32> {
+        let sounds = self.data.collision_sounds.get(&item_type)?;
+        Some(
+            sounds
+                .iter()
+                .rev()
+                .find(|sound| speed_squared >= sound.min_speed_squared)
+                .map_or(0.0, |sound| sound.range),
+        )
     }
 
     pub(crate) fn drop_torque(&self, item: i32, t: f32) -> [f32; 3] {
@@ -1698,13 +1764,21 @@ impl Inventories {
         serial: u16,
         item_type: i32,
         players: &Players,
-        world: &World,
+        world: &mut World,
         server: &mut MirrorServer,
         now: f64,
     ) -> bool {
-        self.collect_pickup(
+        let collected = self.collect_pickup(
             conn, serial, item_type, false, true, players, world, server, now,
-        )
+        );
+        if collected && item_type == item::GUN_SCP127 {
+            // ServerOnPickedUp selects the locker gun before the manager's OnAdded RPC.
+            self.select_serial(conn, serial, players, world);
+            let ctx = self.scp127_owner_context(conn, players);
+            let effects = self.firearms.set_scp127_owner(serial, &ctx);
+            self.push_effects(conn, serial, item_type, effects);
+        }
+        collected
     }
 
     /// `Scp914ItemProcessor.UpgradeInventoryItem` validates the pickup, then adds the item
@@ -1778,9 +1852,11 @@ impl Inventories {
         if item_type == item::GUN_SCP127 {
             let effects = self.firearms.on_picked_up(serial, from_locker, now);
             self.push_effects(conn, serial, item_type, effects);
-            let ctx = self.scp127_owner_context(conn, players);
-            let effects = self.firearms.set_scp127_owner(serial, &ctx);
-            self.push_effects(conn, serial, item_type, effects);
+            if !from_locker {
+                let ctx = self.scp127_owner_context(conn, players);
+                let effects = self.firearms.set_scp127_owner(serial, &ctx);
+                self.push_effects(conn, serial, item_type, effects);
+            }
         }
         let effects = self.firearms.resync(serial);
         self.push_effects(conn, serial, item_type, effects);
@@ -2032,7 +2108,11 @@ impl Inventories {
         let Some(serial) = self.first_radio(conn) else {
             return true;
         };
-        let count = self.data.radio_idle_costs.len().max(4);
+        // `RadioItem`: ChangeRange wraps at `Ranges.Length` (15.0 ships two ranges).
+        let count = match self.data.radio_idle_costs.len() {
+            0 => 4,
+            len => len,
+        };
         if let Some(state) = self.radios.get_mut(&serial) {
             state.command(*command, count);
         }
@@ -2749,18 +2829,29 @@ impl Inventories {
         transmitters: impl Iterator<Item = ConnectionId>,
         context_of: impl Fn(ConnectionId) -> OwnerContext,
     ) {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::INVENTORY);
         let mut transmitting = std::mem::take(&mut self.update_transmitting);
         transmitting.clear();
         transmitting.extend(transmitters.filter(|c| self.radio_usable(*c)));
         let dt = (now - self.last_now).max(0.0) as f32;
+        // Rebuild once per update: both the radio battery and firearm instance passes need to
+        // know who holds a serial. Per-inventory state is mutable, so caching across ticks would
+        // need invalidation on every add, drop, transfer and role change; rebuilding is cheaper
+        // and keeps the index correct by construction.
+        self.update_owner.clear();
+        for (&conn, p) in &self.players {
+            for (serial, _) in &p.items {
+                // Serials are unique in normal play; keep the first owner if a corrupt
+                // inventory ever contains a duplicate, like the previous `find_map` did.
+                self.update_owner.entry(*serial).or_insert(conn);
+            }
+        }
         for (&serial, radio) in &mut self.radios {
             if !radio.enabled {
                 continue;
             }
-            let owner = self
-                .players
-                .iter()
-                .find_map(|(&conn, p)| p.items.iter().any(|(s, _)| *s == serial).then_some(conn));
+            let owner = self.update_owner.get(&serial).copied();
             let costs = if owner.is_some_and(|c| transmitting.contains(&c)) {
                 &self.data.radio_talking_costs
             } else {
@@ -2778,22 +2869,26 @@ impl Inventories {
         for (&conn, p) in &mut self.players {
             p.owner_context = context_of(conn);
         }
-        // Reuse the serial scratch instead of allocating a sorted Vec every tick.
-        self.firearms.serials_into(&mut self.update_serials);
+        // Reuse the serial scratch instead of allocating a sorted Vec every tick. Only serials
+        // `always_update_needed` produces or mutates are visited; `AlwaysUpdate` is a no-op for
+        // every other serial, and emission order among working serials is unchanged (sorted).
+        self.firearms
+            .always_update_serials_into(&mut self.update_serials);
+        // Reuse one effects scratch across serials instead of allocating a `Vec` per serial.
+        let mut effects = std::mem::take(&mut self.update_effects);
         for i in 0..self.update_serials.len() {
             let serial = self.update_serials[i];
-            let owner = self
-                .players
-                .iter()
-                .find_map(|(&c, p)| p.items.iter().any(|(s, _)| *s == serial).then_some(c));
+            let owner = self.update_owner.get(&serial).copied();
             let ctx = owner.map_or_else(OwnerContext::default, &context_of);
             let item_type = self.firearms.get(serial).map_or(-1, |f| f.item_type);
-            let effects = self.firearms.always_update_instance(serial, &ctx, dt, now);
-            self.push_effects(
+            effects.clear();
+            self.firearms
+                .always_update_into(serial, &ctx, dt, now, &mut effects);
+            self.push_effects_iter(
                 owner.unwrap_or(sl_net::world::HOST_CONNECTION),
                 serial,
                 item_type,
-                effects,
+                effects.drain(..),
             );
         }
         self.update_held.clear();
@@ -2814,9 +2909,12 @@ impl Inventories {
             let Some(inv) = self.players.get_mut(&conn) else {
                 continue;
             };
-            let effects = self.firearms.update_with_context(serial, inv, &ctx, now);
-            self.push_effects(conn, serial, item_type, effects);
+            effects.clear();
+            self.firearms
+                .update_with_context_into(serial, inv, &ctx, now, &mut effects);
+            self.push_effects_iter(conn, serial, item_type, effects.drain(..));
         }
+        self.update_effects = effects;
         self.update_transmitting = transmitting;
     }
 
@@ -3233,7 +3331,7 @@ impl Inventories {
     }
 
     /// `TargetRefreshItems` and `TargetRefreshAmmo` to the owner.
-    fn send(
+    pub(crate) fn send(
         &self,
         conn: ConnectionId,
         players: &Players,
@@ -3587,6 +3685,39 @@ mod tests {
         assert!(
             inv.take_outbox().is_empty(),
             "an unselected inventory card is not a provider"
+        );
+    }
+
+    #[test]
+    fn update_rebuilds_the_serial_owner_index_after_item_moves() {
+        let mut inv = Inventories::new(ItemData::default());
+        inv.players.insert(
+            1,
+            PlayerInventory {
+                items: vec![(10, item::RADIO), (11, item::GUN_COM15)],
+                current: 11,
+                ..Default::default()
+            },
+        );
+        inv.players.insert(2, PlayerInventory::default());
+        inv.update(1.0);
+        assert_eq!(inv.update_owner.get(&10), Some(&1));
+        assert_eq!(inv.update_owner.get(&11), Some(&1));
+        let peak_capacity = inv.update_owner.capacity();
+
+        // Transfer one serial and remove the other. A cached index would be stale here.
+        inv.players.get_mut(&1).expect("player 1").items.clear();
+        inv.players
+            .get_mut(&2)
+            .expect("player 2")
+            .items
+            .push((10, item::RADIO));
+        inv.update(2.0);
+        assert_eq!(inv.update_owner.get(&10), Some(&2));
+        assert_eq!(inv.update_owner.get(&11), None);
+        assert!(
+            inv.update_owner.capacity() >= peak_capacity,
+            "scratch capacity is reused, not shrunk on every empty tick"
         );
     }
 

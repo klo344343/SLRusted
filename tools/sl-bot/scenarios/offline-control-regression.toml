@@ -1,0 +1,47 @@
+# Actual offline bot actions; this is not a capture of an original game client.
+name = "offline-control-regression"
+seed = 12345
+timeout = 240
+[server]
+slots = 20
+settings = "[roles]\nlate_join_time = 300\n"
+[[steps]]
+do = "join"
+nick = "ReplayBot"
+[[steps]]
+do = "console"
+line = "forcestart"
+[[steps]]
+do = "wait_role"
+role = "ClassD"
+[[steps]]
+do = "fpc"
+[[steps]]
+do = "forceclass"
+role = "Scientist"
+[[steps]]
+do = "give"
+item = "SCP500"
+[[steps]]
+do = "assert"
+check = "inventory_has"
+item = "SCP500"
+[[steps]]
+do = "drop"
+item = "SCP500"
+[[steps]]
+do = "sleep"
+seconds = 1.0
+[[steps]]
+do = "assert"
+check = "inventory_lacks"
+item = "SCP500"
+[[steps]]
+do = "reconnect"
+nick = "ReplayBotAgain"
+[[steps]]
+do = "assert"
+check = "connected"
+[[steps]]
+do = "assert"
+check = "no_undecodable"

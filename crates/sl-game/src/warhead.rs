@@ -322,14 +322,6 @@ impl Panels {
             if collider_id == LEVER && !(panel.lever_status > 0.0 && panel.lever_status < 1.0) {
                 panel.enabled = !panel.enabled;
                 panel.set(schema, world, id, "enabled", panel.enabled);
-                panel.rpc(
-                    world,
-                    server,
-                    id,
-                    "System.Void AlphaWarheadNukesitePanel::RpcLeverSound()",
-                    Vec::new(),
-                    now,
-                );
             }
         } else if collider_id == panel.activator {
             if armed && panel.unlocked {
@@ -697,7 +689,8 @@ impl Warhead {
         std::mem::take(&mut self.events)
     }
 
-    pub fn shake(&self, world: &World, server: &mut MirrorServer, now: f64) {
+    /// `AlphaWarheadController.RpcDetonate(achieve: true)` at detonation.
+    pub fn detonate_rpc(&self, world: &World, server: &mut MirrorServer, now: f64) {
         let Some(index) = self.template.behaviour_index(COMPONENT) else {
             return;
         };
@@ -707,7 +700,7 @@ impl Warhead {
                 net_id: self.net_id,
                 component_index: index as u8,
                 function_hash: function_hash(
-                    "System.Void AlphaWarheadController::RpcShake(System.Boolean)",
+                    "System.Void AlphaWarheadController::RpcDetonate(System.Boolean)",
                 ),
                 payload: vec![1],
             },

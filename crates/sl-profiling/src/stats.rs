@@ -1,8 +1,10 @@
 //! Exact summary statistics over raw span samples.
 //!
-//! Unlike `sl-metrics` histograms this module keeps every sample, so p50/p95/p99/max
-//! are exact nearest-rank values instead of histogram bucket upper bounds. This is
-//! intentionally a separate mechanism: the cheap histogram path stays untouched.
+//! Unlike `sl-metrics` histograms this module keeps every retained sample, so
+//! p50/p95/p99/max are exact nearest-rank values instead of histogram bucket
+//! upper bounds. The caller must carry `dropped_samples` alongside these
+//! summaries: nonzero drops make the percentiles incomplete, even though they
+//! remain exact for the samples actually retained.
 
 use crate::collector::SpanRecord;
 
@@ -68,9 +70,10 @@ pub struct ScopeSummary {
     pub wait_ns: Option<MetricSummary>,
     pub deadline_misses: usize,
     pub deadlines_checked: usize,
+    pub out_of_order_spans: usize,
 }
 
-/// Groups raw records by scope and computes exact summaries.
+/// Groups retained records by scope and computes exact summaries.
 pub fn summarize(records: &[SpanRecord]) -> Vec<ScopeSummary> {
     let mut grouped: std::collections::BTreeMap<(String, String), Vec<&SpanRecord>> =
         std::collections::BTreeMap::new();
@@ -108,6 +111,7 @@ pub fn summarize(records: &[SpanRecord]) -> Vec<ScopeSummary> {
                     .iter()
                     .filter(|record| record.deadline_ns.is_some())
                     .count(),
+                out_of_order_spans: group.iter().filter(|record| record.out_of_order).count(),
             })
         })
         .collect()

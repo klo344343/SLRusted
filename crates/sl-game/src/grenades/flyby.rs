@@ -65,6 +65,8 @@ pub(crate) enum FriendlyFire {
 pub(crate) struct Config {
     /// `<ProjectileRadius>`: the capsule radius of the sweep and of the landing sphere casts.
     pub(crate) radius: f32,
+    /// `SingleTrajectoryProjectile._collisionMask`.
+    pub(crate) collision_mask: Option<u32>,
     /// `_destroyTime`: the pickup is removed this long after the destination is reached.
     pub(crate) destroy_time: f64,
     /// `_selfDamageDelay`: the thrower cannot be hit for this many seconds of flight.
@@ -91,6 +93,9 @@ impl Config {
         };
         Some(Self {
             radius: number("<ProjectileRadius>k__BackingField")? as f32,
+            collision_mask: raw.fields["_collisionMask"]
+                .as_i64()
+                .map(|mask| mask as u32),
             destroy_time: number("_destroyTime")?,
             self_damage_delay: number("_selfDamageDelay")? as f32,
             friendly_fire,
@@ -100,8 +105,7 @@ impl Config {
 }
 
 /// `TrajectoryPhysics.ServerSetup`: the landing point, the flight duration and the vertical
-/// velocity the parabola starts from. The original casts against `_collisionMask`, which the
-/// extraction omits, so the caller passes the thrown-projectile mask instead.
+/// velocity the parabola starts from, using the projectile's authored detection mask.
 pub(crate) fn flight(
     physics: &PhysicsWorld,
     mask: u32,
@@ -351,7 +355,7 @@ mod tests {
                 0,
             )],
         );
-        let mask = physics.layers.colliding_with(0);
+        let mask = physics.layers().colliding_with(0);
         let (end, duration, vertical) = flight(
             &physics,
             mask,
@@ -376,6 +380,7 @@ mod tests {
             asset_id: 1,
             fields: serde_json::json!({
                 "<ProjectileRadius>k__BackingField": 0.1,
+                "_collisionMask": 134234625,
                 "_destroyTime": 2.0,
                 "_selfDamageDelay": 1.0,
                 "_friendlyFireInteraction": 1,
@@ -388,9 +393,12 @@ mod tests {
             dynamic_friction: 0.6,
             linear_damping: 0.0,
             angular_damping: 0.0,
+            layer: None,
+            root_layer: None,
         };
         let config = Config::resolve(&raw, Kind::Snowball).unwrap();
         assert_eq!(config.radius, 0.1);
+        assert_eq!(config.collision_mask, Some(134234625));
         assert_eq!(config.destroy_time, 2.0);
         assert_eq!(config.friendly_fire, FriendlyFire::Everyone);
         assert_eq!(config.kind, Kind::Snowball);

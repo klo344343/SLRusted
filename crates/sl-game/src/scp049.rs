@@ -122,7 +122,7 @@ pub struct Collisions<'a> {
 
 impl<'a> Collisions<'a> {
     pub fn new(world: &'a sl_physics::PhysicsWorld) -> Self {
-        let l = &world.layers;
+        let l = &world.layers();
         let attack = l
             .index("Player")
             .map_or(l.mask(&["Default"]), |p| l.colliding_with(p));
@@ -283,6 +283,34 @@ impl Scp049 {
         self.resurrect_completion != 0.0
     }
 
+    /// `AbilityCooldownReset` for SCP-049: `Scp049SenseAbility.Cooldown.Clear()` and
+    /// `Scp049CallAbility.Cooldown.Clear()`.
+    pub fn clear_sense_call_cooldowns(&mut self, now: f64) {
+        self.sense_cooldown.clear_remaining(now);
+        self.call_cooldown.clear_remaining(now);
+    }
+
+    /// `AbilityCooldownReset.CanBeGranted` for SCP-049: either cooldown still running.
+    pub fn sense_or_call_on_cooldown(&self, now: f64) -> bool {
+        !self.sense_cooldown.is_ready(now) || !self.call_cooldown.is_ready(now)
+    }
+
+    /// `AbilityCooldownReset` for SCP-049: clear sense/call cooldowns and send each
+    /// subroutine's confirmation (`ServerWriteRpc` payloads, as in `UpdateCooldown`).
+    pub fn sense_call_cooldown_reset_actions(
+        &mut self,
+        p: &Scp049Params,
+        now: f64,
+        sense_target_id: i32,
+    ) -> Vec<Action> {
+        self.clear_sense_call_cooldowns(now);
+        vec![self.sense_rpc_player(p, sense_target_id), self.call_rpc(p)]
+    }
+
+    pub fn sense_target_conn(&self) -> Option<ConnectionId> {
+        self.sense_target
+    }
+
     /// `Scp049MovementModule`: the sprint speed while a sense target is held.
     pub fn sense_active(&self) -> bool {
         self.sense_target.is_some()
@@ -315,11 +343,15 @@ impl Scp049 {
     }
 
     fn sense_rpc(&self, p: &Scp049Params, targets: &[Target]) -> Action {
-        let mut w = NetworkWriter::new();
         let id = self
             .sense_target
             .and_then(|c| targets.iter().find(|t| t.conn == c))
             .map_or(0, |t| t.player_id);
+        self.sense_rpc_player(p, id)
+    }
+
+    fn sense_rpc_player(&self, p: &Scp049Params, id: i32) -> Action {
+        let mut w = NetworkWriter::new();
         crate::fpc::write_player_id(&mut w, id);
         self.sense_cooldown.write(&mut w);
         self.sense_duration.write(&mut w);
@@ -1408,5 +1440,19 @@ mod tests {
                 .any(|a| matches!(a, Action::Rpc { index: 4, .. }))
         );
         let _ = DEFAULT_X_SCREEN_EDGE;
+    }
+
+    #[test]
+    fn cooldown_reset_clears_sense_and_call() {
+        let p = params();
+        let mut s = Scp049::spawn();
+        s.sense_cooldown.trigger(25.0, 100.0);
+        s.call_cooldown.trigger(45.0, 100.0);
+        assert!(s.sense_or_call_on_cooldown(101.0));
+        let actions = s.sense_call_cooldown_reset_actions(&p, 101.0, 0);
+        assert!(s.sense_cooldown.is_ready(101.0));
+        assert!(s.call_cooldown.is_ready(101.0));
+        assert!(!s.sense_or_call_on_cooldown(101.0));
+        assert_eq!(actions, vec![s.sense_rpc(&p, &[]), s.call_rpc(&p)]);
     }
 }

@@ -16,15 +16,30 @@ pub mod bvh;
 pub mod data;
 pub mod dynamics;
 pub mod math;
+mod physx_sphere_reference;
+mod prediction_sweep;
+pub mod query_batch;
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bvh::Bvh;
 use dynamics::{Dynamics, Material};
 use math::{
     Aabb, Affine, Vec3, add, closest_on_triangle, cross, dot, length, normalized, q_from_affine,
-    q_slerp_identity, ray_triangle, scale, sub,
+    q_normalized, q_slerp_identity, ray_triangle, scale, sub,
 };
+
+type MeshSweep = fn(&TriangleMesh, &Instance, Vec3, f32, Vec3, f32) -> Option<(f32, Vec3, Vec3)>;
+
+#[derive(Clone, Copy)]
+enum SphereMeshMode {
+    Standard,
+    Prediction,
+    Reference,
+    Hybrid,
+}
 
 /// A triangle mesh in its own space.
 #[derive(Clone, Debug)]
@@ -162,6 +177,8 @@ pub struct Instance {
     mirrored: bool,
     pub layer: u8,
     pub trigger: bool,
+    /// Stable within the world, including when a moving body is re-posed.
+    pub pit_killer: Option<usize>,
     /// 0 for none; groups can be disabled (door panels by door net id).
     pub group: u32,
     /// What the collider belongs to, 0 for nothing (see `Placement`).
@@ -189,6 +206,7 @@ pub type Placement = (Shape, Affine, u8, bool, u32, u32);
 #[derive(Clone, Debug)]
 pub struct ColliderPlacement {
     pub(crate) geometry: Placement,
+    pub(crate) pit_killer: Option<usize>,
     pub(crate) material: Material,
     pub(crate) convex: bool,
     pub(crate) attachments: Vec<u32>,
@@ -204,6 +222,7 @@ impl From<Placement> for ColliderPlacement {
     fn from(geometry: Placement) -> Self {
         Self {
             geometry,
+            pit_killer: None,
             material: Material::default(),
             convex: false,
             attachments: Vec::new(),
@@ -287,16 +306,24 @@ pub struct Layers {
 }
 
 impl Layers {
-    /// `LayerMask.GetMask`: unknown names are left out.
+    /// `LayerMask.GetMask`: unknown names and indices outside the 32 Unity layers are left out.
     pub fn mask(&self, names: &[&str]) -> u32 {
         names
             .iter()
             .filter_map(|n| self.names.iter().position(|l| l == n))
-            .fold(0, |m, i| m | (1 << i))
+            .fold(0, |m, i| {
+                let Some(bit) = u32::try_from(i).ok().and_then(|i| 1u32.checked_shl(i)) else {
+                    return m;
+                };
+                m | bit
+            })
     }
 
     pub fn index(&self, name: &str) -> Option<u8> {
-        self.names.iter().position(|l| l == name).map(|i| i as u8)
+        self.names
+            .iter()
+            .position(|l| l == name)
+            .and_then(|i| u8::try_from(i).ok())
     }
 
     /// The layers that collide with `layer`.
@@ -305,6 +332,33 @@ impl Layers {
             .get(layer as usize)
             .copied()
             .unwrap_or(u32::MAX)
+    }
+}
+
+/// Read-only view of a world's layer configuration. It dereferences to [`Layers`] for the existing
+/// `mask`/`index`/`colliding_with` call sites but deliberately has no `DerefMut`: layer collisions
+/// change query results, so they can only be edited through `PhysicsWorld::set_layer_collision`.
+#[derive(Clone, Debug)]
+pub struct LayersView(Layers);
+
+impl LayersView {
+    /// Consumes the view, for rebuilding a world inside this crate.
+    pub fn into_inner(self) -> Layers {
+        self.0
+    }
+}
+
+impl Deref for LayersView {
+    type Target = Layers;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<Layers> for LayersView {
+    fn from(layers: Layers) -> Self {
+        Self(layers)
     }
 }
 
@@ -463,10 +517,27 @@ fn sphere_triangle(
     best
 }
 
+/// Process-wide identity source for independent collision worlds. A clone or a second facility is
+/// never allowed to validate a batch prepared for another instance, even at the same revision.
+static NEXT_WORLD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_world_id() -> u64 {
+    let mut id = NEXT_WORLD_ID.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        // Zero is reserved as "no world": the only way to reach it is a full u64 wrap.
+        id = NEXT_WORLD_ID.fetch_add(1, Ordering::Relaxed).max(1);
+    }
+    id
+}
+
 /// The collision world: static colliders in a hierarchy, and moving bodies.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct PhysicsWorld {
-    pub layers: Layers,
+    /// Layer data is read through [`PhysicsWorld::layers`]; edits go through
+    /// [`PhysicsWorld::set_layer_collision`] so they bump the revision.
+    layers: LayersView,
+    /// Identity of this world instance. A result carries it together with `revision`.
+    world_id: u64,
     meshes: Vec<TriangleMesh>,
     instances: Vec<Instance>,
     tlas: Bvh,
@@ -484,19 +555,40 @@ pub struct PhysicsWorld {
     /// Shared meshes built from `ColliderFile.meshes` on demand (admin toy bodies).
     shared_data_meshes: HashMap<usize, u32>,
     dynamics: Option<Box<Dynamics>>,
+    /// Incremented by every mutation that can change query results. A `query_batch::QueryView`
+    /// records it so callers can prove that results belong to the frame they prepared.
+    revision: u64,
+}
+
+impl Clone for PhysicsWorld {
+    /// A clone is a distinct world: it gets a new identity, so an uncommitted batch from the source
+    /// world cannot be applied to it even though the geometry is initially identical.
+    fn clone(&self) -> Self {
+        Self {
+            layers: self.layers.clone(),
+            world_id: next_world_id(),
+            meshes: self.meshes.clone(),
+            instances: self.instances.clone(),
+            tlas: self.tlas.clone(),
+            disabled: self.disabled.clone(),
+            triggers: self.triggers.clone(),
+            panels: self.panels.clone(),
+            bodies: self.bodies.clone(),
+            body_bounds: self.body_bounds.clone(),
+            dynamic: self.dynamic.clone(),
+            shared_data_meshes: self.shared_data_meshes.clone(),
+            dynamics: self.dynamics.clone(),
+            revision: self.revision,
+        }
+    }
 }
 
 /// One collider of an animated panel group: its index, closed-pose geometry and the motions it
 /// rides (outermost first). Body colliders live in `PhysicsWorld::dynamic` instead of
-/// `PhysicsWorld::instances`: `index` is the global hit index used by diagnostics, `local` is the
-/// offset inside the body's own collider list, and `dynamic` is the dynamic-list index used to
-/// re-pose the matching Rapier collider.
+/// A panel's static instance index, or its stable local index for a moving body.
 #[derive(Clone, Debug)]
 struct PanelEntry {
     index: usize,
-    local: usize,
-    dynamic: usize,
-    body: bool,
     closed: Affine,
     shape: Shape,
     motions: Vec<PanelMotion>,
@@ -510,6 +602,44 @@ struct PanelGroup {
     entries: Vec<PanelEntry>,
     progress: f32,
     body: Option<u32>,
+}
+
+/// Extra half-width needed between two sampled poses of a rotating panel. Every motion in
+/// `panel_motion_affine` is rigid, so a point entering motion `j` at distance `reach` from its
+/// pivot moves at most `delta + angle * reach` per unit progress; `radius` tracks a bound on that
+/// point's distance from the origin through the outer motions. Sliding panels need no margin: a
+/// translated box's AABB is linear in progress, so the sampled union already covers the sweep.
+fn panel_sweep_margin(
+    motions: &[PanelMotion],
+    bounds: &Aabb,
+    center_world: Vec3,
+    samples: usize,
+) -> f32 {
+    if motions
+        .iter()
+        .all(|m| (m.rotation[3].abs() - 1.0).abs() < 1e-6)
+    {
+        return 0.0;
+    }
+    let half = scale(sub(bounds.max, bounds.min), 0.5);
+    // `then` composes matrices left-to-right, so the animated center translation is
+    // applied first to a point. Walk the remaining transforms in reverse application order.
+    let mut radius = length(bounds.center()) + length(half) + length(center_world);
+    let mut speed = length(center_world);
+    for m in motions.iter().rev() {
+        let shift = length(m.base).max(length(add(m.base, m.delta)));
+        let angle = if (m.rotation[3].abs() - 1.0).abs() < 1e-6 {
+            0.0
+        } else {
+            2.0 * q_normalized(m.rotation)[3].abs().clamp(0.0, 1.0).acos()
+        };
+        let reach = radius + length(m.pivot);
+        speed += length(m.delta) + angle * reach;
+        radius += shift + 2.0 * length(m.pivot);
+    }
+    // The rotation is compounded with slerp at constant angular speed; `speed` bounds the path
+    // of every collider point. `1e-4` covers f32 rounding in the sampled transforms.
+    speed / samples as f32 + 1e-4
 }
 
 /// A placed collider with its bounds, or `None` when its transform cannot be inverted or its
@@ -539,11 +669,18 @@ fn make_instance(meshes: &[TriangleMesh], placement: &ColliderPlacement) -> Opti
         // Union the whole sweep of the panel motion: a rotating leaf traces an arc, so its closed
         // and open boxes alone would leave the hierarchy blind between them.
         let center_world = transform.vector(placement.panel_center);
+        let margin = panel_sweep_margin(
+            &placement.panel_motions,
+            &bounds,
+            center_world,
+            PANEL_BOUNDS_SAMPLES,
+        );
+        let pad = [margin; 3];
         let mut swept = Aabb::EMPTY;
         for step in 0..=PANEL_BOUNDS_SAMPLES {
             let progress = step as f32 / PANEL_BOUNDS_SAMPLES as f32;
             let motion = panel_motion_affine(&placement.panel_motions, center_world, progress);
-            swept = swept.union(&bounds.transformed(&motion));
+            swept = swept.union(&bounds.transformed(&motion).padded(pad));
         }
         swept
     };
@@ -554,6 +691,7 @@ fn make_instance(meshes: &[TriangleMesh], placement: &ColliderPlacement) -> Opti
         mirrored: transform.determinant() < 0.0,
         layer,
         trigger,
+        pit_killer: placement.pit_killer,
         group,
         owner,
         bounds,
@@ -655,7 +793,8 @@ impl PhysicsWorld {
             .map(|&i| instances[i as usize].clone())
             .collect();
         Self {
-            layers,
+            layers: LayersView::from(layers),
+            world_id: next_world_id(),
             meshes,
             tlas,
             instances,
@@ -667,6 +806,67 @@ impl PhysicsWorld {
             dynamic: Vec::new(),
             shared_data_meshes: HashMap::new(),
             dynamics: None,
+            revision: 0,
+        }
+    }
+
+    /// Monotonic counter of geometry-changing operations (see `query_batch::QueryView`).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Identity of this world instance, independent of its geometry version.
+    pub fn world_id(&self) -> u64 {
+        self.world_id
+    }
+
+    /// The complete identity a batch result must carry: world instance plus geometry version.
+    pub fn batch_stamp(&self) -> query_batch::BatchStamp {
+        query_batch::BatchStamp::new(self.world_id, self.revision)
+    }
+
+    /// Read-only layer configuration. Use `set_layer_collision` to edit it.
+    pub fn layers(&self) -> &Layers {
+        &self.layers
+    }
+
+    /// Symmetric `Physics.IgnoreLayerCollision` edit. Returns false for an unknown layer and does
+    /// not bump the revision when the matrix already has the requested state.
+    pub fn set_layer_collision(&mut self, a: u8, b: u8, collide: bool) -> bool {
+        let (Some(bit_b), Some(bit_a)) = (
+            1u32.checked_shl(u32::from(b)),
+            1u32.checked_shl(u32::from(a)),
+        ) else {
+            return false;
+        };
+        let (a, b) = (usize::from(a), usize::from(b));
+        let matrix = &mut self.layers.0.collision_matrix;
+        if a >= matrix.len() || b >= matrix.len() {
+            return false;
+        }
+        let (before_a, before_b) = (matrix[a], matrix[b]);
+        let (after_a, after_b) = if collide {
+            (before_a | bit_b, before_b | bit_a)
+        } else {
+            (before_a & !bit_b, before_b & !bit_a)
+        };
+        if (before_a, before_b) == (after_a, after_b) {
+            return false;
+        }
+        matrix[a] = after_a;
+        matrix[b] = after_b;
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
+        true
+    }
+
+    /// Increments the revision. On overflow the world gets a fresh identity, so a batch prepared
+    /// against `u64::MAX` can never validate against revision zero of the same object.
+    fn bump_revision(world_id: &mut u64, revision: &mut u64) {
+        if *revision == u64::MAX {
+            *world_id = next_world_id();
+            *revision = 0;
+        } else {
+            *revision += 1;
         }
     }
 
@@ -686,6 +886,129 @@ impl PhysicsWorld {
             None => self.instances.get(index),
             Some(i) => self.dynamic.get(i),
         }
+    }
+
+    /// Effective restitution for a simplified sweep using a pickup's first authored collider.
+    pub fn pickup_restitution_at(
+        &self,
+        asset_id: u32,
+        collider: usize,
+        incoming_normal_speed: f32,
+    ) -> Option<f32> {
+        self.dynamics()?.pickup_restitution(
+            asset_id,
+            self.instance(collider)?.material,
+            incoming_normal_speed,
+        )
+    }
+
+    /// Closest front-side point at the start of a sphere's physical step, not its sweep impact.
+    pub fn sphere_contact_at(
+        &self,
+        index: usize,
+        center: Vec3,
+        reach: f32,
+    ) -> Option<(Vec3, Vec3)> {
+        let inst = self.instance(index)?;
+        let query = Aabb {
+            min: center.map(|c| c - reach),
+            max: center.map(|c| c + reach),
+        };
+        let mut best = None;
+        let mut closest = f32::INFINITY;
+        self.instance_contacts(
+            index,
+            inst,
+            center,
+            reach,
+            Filter::solid(u32::MAX),
+            &query,
+            &mut |_, _, point, face| {
+                let delta = sub(center, point);
+                let d2 = dot(delta, delta);
+                if d2 < closest && dot(face, delta) >= 0.0 {
+                    best = Some((point, if d2 > 0.0 { normalized(delta) } else { face }));
+                    closest = d2;
+                }
+                true
+            },
+        );
+        best
+    }
+
+    /// Contact normal for a sphere centre at `center` against one mesh
+    /// instance, computed in mesh-local space and rotated to world space.
+    /// PhysX generates mesh contacts in local space (PCM sphere-mesh and the
+    /// mesh sweep both transform the sphere into shape space); a world-space
+    /// cross product of transformed vertices loses the ~1e-6 normal components
+    /// that the native solver produces (f32 cancellation at world magnitudes
+    /// of tens of metres), which shows up as a missing lateral impulse.
+    pub fn mesh_contact_normal(&self, index: usize, center: Vec3) -> Option<Vec3> {
+        let inst = self.instance(index)?;
+        let Shape::Mesh(m) = inst.shape else {
+            return None;
+        };
+        let mesh = &self.meshes[m as usize];
+        let local_center = inst.inverse.point(center);
+        let mut best: Option<([Vec3; 3], Vec3, f32)> = None;
+        for tri in &mesh.triangles {
+            let verts = tri.map(|i| mesh.vertices[i as usize]);
+            let p = closest_on_triangle(local_center, verts[0], verts[1], verts[2]);
+            let d = sub(local_center, p);
+            let d2 = dot(d, d);
+            if best.is_none_or(|(_, _, bd)| d2 < bd) {
+                best = Some((verts, p, d2));
+            }
+        }
+        let (verts, p, _) = best?;
+        let [a, b, c] = verts;
+        // Barycentric coordinates of the closest point (f64: classification
+        // only, the normal itself is computed in f32 below).
+        let (a, b, c, p) = (
+            a.map(f64::from),
+            b.map(f64::from),
+            c.map(f64::from),
+            p.map(f64::from),
+        );
+        let sub64 = |x: [f64; 3], y: [f64; 3]| [x[0] - y[0], x[1] - y[1], x[2] - y[2]];
+        let dot64 = |x: [f64; 3], y: [f64; 3]| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+        let v0 = sub64(b, a);
+        let v1 = sub64(c, a);
+        let v2 = sub64(p, a);
+        let d00 = dot64(v0, v0);
+        let d01 = dot64(v0, v1);
+        let d11 = dot64(v1, v1);
+        let d20 = dot64(v2, v0);
+        let d21 = dot64(v2, v1);
+        let denom = d00 * d11 - d01 * d01;
+        let (bv, bw) = if denom != 0.0 {
+            (
+                (d11 * d20 - d01 * d21) / denom,
+                (d00 * d21 - d01 * d20) / denom,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let bu = 1.0 - bv - bw;
+        let local_normal = if bu > 1e-9 && bv > 1e-9 && bw > 1e-9 {
+            // Face interior: the (local) face normal.
+            let [a, b, c] = verts;
+            normalized(cross(sub(b, a), sub(c, a)))
+        } else {
+            normalized(sub(local_center, p.map(|x| x as f32)))
+        };
+        if local_normal == [0.0; 3] {
+            return None;
+        }
+        let world = inst.transform.vector(local_normal);
+        let normalized_world = normalized(world);
+        (normalized_world != [0.0; 3]).then_some(normalized_world)
+    }
+
+    /// Static and dynamic friction combined from the authored materials.
+    pub fn pickup_friction_at(&self, asset_id: u32, index: usize) -> Option<(f32, f32)> {
+        self.dynamics()?
+            .pickup_friction(asset_id, self.instance(index)?.material)
     }
 
     /// A point inside a collider's current shape: the box's origin, the sphere's or capsule's
@@ -778,14 +1101,22 @@ impl PhysicsWorld {
         self.rebuild_dynamic();
         if let Some(dynamics) = self.dynamics.as_deref_mut() {
             let body = &self.bodies[self.bodies.len() - 1];
-            dynamics.insert_chamber(body, &self.layers, &self.meshes);
+            dynamics.insert_chamber(
+                body,
+                &self.layers,
+                &self.meshes,
+                &self.disabled,
+                &self.triggers,
+            );
         }
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
     }
 
     /// Adds a shared triangle mesh (Unity's built-in primitive meshes for admin toys), returning
     /// its index for `Shape::Mesh`.
     pub fn add_mesh(&mut self, mesh: TriangleMesh) -> u32 {
         self.meshes.push(mesh);
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
         self.meshes.len() as u32 - 1
     }
 
@@ -841,11 +1172,19 @@ impl PhysicsWorld {
         let Some(index) = self.bodies.iter().position(|b| b.id == id) else {
             return false;
         };
-        self.bodies.remove(index);
+        let body = self.bodies.remove(index);
+        if self
+            .panels
+            .get(&id)
+            .is_some_and(|group| group.body == Some(id))
+        {
+            self.panels.remove(&id);
+        }
         if let Some(dynamics) = self.dynamics.as_deref_mut() {
-            dynamics.remove_chamber(id);
+            dynamics.remove_chamber(&body);
         }
         self.rebuild_dynamic();
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
         true
     }
 
@@ -913,7 +1252,13 @@ impl PhysicsWorld {
                 // Rapier colliders cannot rescale in place: reinsert the body's shapes.
                 && let Some(body) = self.bodies.get(index)
             {
-                dynamics.insert_chamber(body, &self.layers, &self.meshes);
+                dynamics.insert_chamber(
+                    body,
+                    &self.layers,
+                    &self.meshes,
+                    &self.disabled,
+                    &self.triggers,
+                );
             }
         }
         let pose = body_pose(&self.bodies[index]);
@@ -928,6 +1273,7 @@ impl PhysicsWorld {
             }
         }
         self.update_body_bounds(index);
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
         true
     }
 
@@ -943,8 +1289,11 @@ impl PhysicsWorld {
         } else {
             self.disabled.insert(group)
         };
-        if changed && let Some(dynamics) = self.dynamics.as_deref_mut() {
-            dynamics.set_group_enabled(group, enabled);
+        if changed {
+            Self::bump_revision(&mut self.world_id, &mut self.revision);
+            if let Some(dynamics) = self.dynamics.as_deref_mut() {
+                dynamics.set_group_enabled(group, enabled);
+            }
         }
     }
 
@@ -961,9 +1310,6 @@ impl PhysicsWorld {
             })
             .map(|(index, i)| PanelEntry {
                 index,
-                local: index,
-                dynamic: index,
-                body: false,
                 closed: i.panel_closed,
                 shape: i.shape,
                 motions: i.panel_motions.clone(),
@@ -982,6 +1328,7 @@ impl PhysicsWorld {
                 },
             );
         }
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
     }
 
     /// Registers the inner-door panels of a moving body (an elevator chamber) under the body's
@@ -990,8 +1337,6 @@ impl PhysicsWorld {
         let Some(index) = self.bodies.iter().position(|b| b.id == id) else {
             return;
         };
-        let first = self.bodies[index].first;
-        let dynamic_base = self.instances.len();
         let entries: Vec<PanelEntry> = self.bodies[index]
             .local
             .iter()
@@ -1000,10 +1345,7 @@ impl PhysicsWorld {
             .map(|(k, p)| {
                 let (shape, closed, _, _, _, _) = p.geometry;
                 PanelEntry {
-                    index: dynamic_base + first + k,
-                    local: k,
-                    dynamic: first + k,
-                    body: true,
+                    index: k,
                     closed,
                     shape,
                     motions: p.panel_motions.clone(),
@@ -1023,6 +1365,7 @@ impl PhysicsWorld {
                 },
             );
         }
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
     }
 
     /// Moves a group's animated panels to `progress` (0 = closed pose, 1 = open pose), translating
@@ -1039,6 +1382,7 @@ impl PhysicsWorld {
             return;
         }
         panel.progress = progress;
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
         let body_id = panel.body;
         let mut moved: Vec<(usize, Vec3, [f32; 4])> = Vec::new();
         for entry in &panel.entries {
@@ -1071,14 +1415,11 @@ impl PhysicsWorld {
                 ],
                 _ => [transform.0[0][3], transform.0[1][3], transform.0[2][3]],
             };
-            if entry.body {
-                let Some(id) = body_id else {
-                    continue;
-                };
+            if let Some(id) = body_id {
                 let Some(body) = self.bodies.iter_mut().find(|b| b.id == id) else {
                     continue;
                 };
-                let Some(local) = body.local.get_mut(entry.local) else {
+                let Some(local) = body.local.get_mut(entry.index) else {
                     continue;
                 };
                 let (_, _, layer, trigger, group, owner) = local.geometry;
@@ -1098,15 +1439,7 @@ impl PhysicsWorld {
                 inst.mirrored = transform.determinant() < 0.0;
                 inst.shape = shape;
             }
-            moved.push((
-                if entry.body {
-                    entry.dynamic
-                } else {
-                    entry.index
-                },
-                translation,
-                rotation,
-            ));
+            moved.push((entry.index, translation, rotation));
         }
         if body_id.is_some() {
             if let Some(dynamics) = self.dynamics.as_deref_mut() {
@@ -1134,6 +1467,107 @@ impl PhysicsWorld {
         }
     }
 
+    /// Applies independently evaluated world-space motions to static door leaves. Each path is
+    /// matched against descendants of the animated transform; unmatched colliders are unchanged.
+    /// This does not drive an Animator: the caller supplies the motion from its authored pose.
+    pub fn set_group_panel_affines(&mut self, group: u32, motions: &[(String, Affine)]) -> bool {
+        let Some(panel) = self.panels.get(&group) else {
+            return false;
+        };
+        // Moving-body panels require body-local poses and are deliberately not handled here.
+        if panel.body.is_some()
+            || motions
+                .iter()
+                .any(|(_, m)| m.0.iter().flatten().any(|v| !v.is_finite()) || m.inverse().is_none())
+        {
+            return false;
+        }
+        let entries = panel.entries.clone();
+        let mut moved = Vec::new();
+        let mut expanded = false;
+        for entry in entries {
+            let Some(instance) = self.instances.get_mut(entry.index) else {
+                continue;
+            };
+            let Some((_, motion)) = motions
+                .iter()
+                .filter(|(path, _)| {
+                    instance.path == *path || instance.path.starts_with(&format!("{path}/"))
+                })
+                .max_by_key(|(path, _)| path.len())
+            else {
+                continue;
+            };
+            let transform = motion.then(&entry.closed);
+            let Some(inverse) = transform.inverse() else {
+                return false;
+            };
+            let shape = match entry.shape {
+                Shape::Sphere { center, radius } => Shape::Sphere {
+                    center: motion.point(center),
+                    radius,
+                },
+                Shape::Capsule { a, b, radius } => Shape::Capsule {
+                    a: motion.point(a),
+                    b: motion.point(b),
+                    radius,
+                },
+                other => other,
+            };
+            let bounds = match shape {
+                Shape::Mesh(id) => match self.meshes.get(id as usize) {
+                    Some(mesh) => mesh.bounds.transformed(&transform),
+                    None => return false,
+                },
+                Shape::Box => Aabb {
+                    min: [-0.5; 3],
+                    max: [0.5; 3],
+                }
+                .transformed(&transform),
+                Shape::Sphere { center, radius } => Aabb {
+                    min: center.map(|v| v - radius),
+                    max: center.map(|v| v + radius),
+                },
+                Shape::Capsule { a, b, radius } => Aabb {
+                    min: std::array::from_fn(|i| a[i].min(b[i]) - radius),
+                    max: std::array::from_fn(|i| a[i].max(b[i]) + radius),
+                },
+            };
+            let union = instance.bounds.union(&bounds);
+            if union.min != instance.bounds.min || union.max != instance.bounds.max {
+                instance.bounds = union;
+                expanded = true;
+            }
+            instance.transform = transform;
+            instance.inverse = inverse;
+            instance.mirrored = transform.determinant() < 0.0;
+            instance.shape = shape;
+            let translation = match shape {
+                Shape::Sphere { center, .. } => center,
+                Shape::Capsule { a, b, .. } => std::array::from_fn(|i| (a[i] + b[i]) * 0.5),
+                _ => [transform.0[0][3], transform.0[1][3], transform.0[2][3]],
+            };
+            moved.push((entry.index, translation, q_from_affine(&transform)));
+        }
+        if moved.is_empty() {
+            return false;
+        }
+        if expanded {
+            self.tlas.refit(
+                &self
+                    .instances
+                    .iter()
+                    .map(|instance| instance.bounds)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if let Some(dynamics) = self.dynamics.as_deref_mut() {
+            dynamics.set_group_panel_poses(group, &moved);
+        }
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
+        true
+    }
+
     /// The current animation progress of a door group's panels (0 when it has none).
     pub fn group_progress(&self, group: u32) -> f32 {
         self.panels.get(&group).map_or(0.0, |p| p.progress)
@@ -1149,19 +1583,28 @@ impl PhysicsWorld {
         self.panels.get(&group).map_or(0, |p| p.entries.len())
     }
 
+    fn panel_instance_base(&self, group: &PanelGroup) -> usize {
+        group
+            .body
+            .and_then(|id| self.bodies.iter().find(|body| body.id == id))
+            .map_or(0, |body| self.instances.len() + body.first)
+    }
+
     /// Each of a group's panel colliders' current world pose: translation, rotation and prefab
     /// path, for diagnostics (`SLRUSTED_PHYSICS_TRACE=<group>`).
     pub fn group_panel_poses(&self, group: u32) -> Vec<(usize, Vec3, [f32; 4], &str)> {
         self.panels
             .get(&group)
             .map(|p| {
+                let base = self.panel_instance_base(p);
                 p.entries
                     .iter()
                     .filter_map(|e| {
-                        let inst = self.instance(e.index)?;
+                        let index = base + e.index;
+                        let inst = self.instance(index)?;
                         let t = &inst.transform.0;
                         Some((
-                            e.index,
+                            index,
                             [t[0][3], t[1][3], t[2][3]],
                             q_from_affine(&inst.transform),
                             inst.path.as_str(),
@@ -1178,12 +1621,14 @@ impl PhysicsWorld {
         self.panels
             .get(&group)
             .map(|p| {
+                let base = self.panel_instance_base(p);
                 p.entries
                     .iter()
                     .filter_map(|e| {
-                        let inst = self.instance(e.index)?;
+                        let index = base + e.index;
+                        let inst = self.instance(index)?;
                         let t = &inst.transform.0;
-                        Some((e.index, [t[0][3], t[1][3], t[2][3]], inst.path.as_str()))
+                        Some((index, [t[0][3], t[1][3], t[2][3]], inst.path.as_str()))
                     })
                     .collect()
             })
@@ -1198,8 +1643,11 @@ impl PhysicsWorld {
         } else {
             self.triggers.remove(&group)
         };
-        if changed && let Some(dynamics) = self.dynamics.as_deref_mut() {
-            dynamics.set_group_trigger(group, trigger);
+        if changed {
+            Self::bump_revision(&mut self.world_id, &mut self.revision);
+            if let Some(dynamics) = self.dynamics.as_deref_mut() {
+                dynamics.set_group_trigger(group, trigger);
+            }
         }
     }
 
@@ -1213,11 +1661,18 @@ impl PhysicsWorld {
     }
 
     pub fn dynamics_mut(&mut self) -> Option<&mut Dynamics> {
+        // The caller can mutate rigid bodies through the returned handle. Conservatively retire any
+        // view made before this call, even if the caller only reads.
+        Self::bump_revision(&mut self.world_id, &mut self.revision);
         self.dynamics.as_deref_mut()
     }
 
     fn active(&self, i: &Instance, filter: Filter) -> bool {
-        filter.layers & (1 << i.layer) != 0
+        // Layer indices outside Unity's 32-bit mask cannot be selected by a filter.
+        let Some(bit) = 1u32.checked_shl(u32::from(i.layer)) else {
+            return false;
+        };
+        filter.layers & bit != 0
             && (filter.triggers || (!i.trigger && !self.triggers.contains(&i.group)))
             && (i.group == 0 || !self.disabled.contains(&i.group))
     }
@@ -1331,6 +1786,8 @@ impl PhysicsWorld {
         max: f32,
         filter: impl Into<Filter>,
     ) -> Option<Hit> {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::PHYSICS_QUERY);
         let mut best: Option<Hit> = None;
         self.walk_ray(origin, normalized(dir), max, filter.into(), |hit| {
             let d = hit.distance;
@@ -1351,6 +1808,8 @@ impl PhysicsWorld {
         max: f32,
         filter: impl Into<Filter>,
     ) -> Vec<Hit> {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::PHYSICS_QUERY);
         let mut hits = Vec::new();
         self.walk_ray(origin, normalized(dir), max, filter.into(), |hit| {
             hits.push(hit);
@@ -1512,14 +1971,102 @@ impl PhysicsWorld {
         }
     }
 
+    /// Enabled `PitKiller` volumes touched by an upright CharacterController capsule.
+    pub fn pit_killer_contacts(
+        &self,
+        mut center: Vec3,
+        radius: f32,
+        height: f32,
+        layers: u32,
+    ) -> Vec<usize> {
+        // A capsule is a sphere swept along its axis, including initial overlap.
+        let half_axis = (height * 0.5 - radius).max(0.0);
+        let extent = [radius, half_axis + radius, radius];
+        let query = Aabb {
+            min: sub(center, extent),
+            max: add(center, extent),
+        };
+        center[1] -= half_axis;
+        let mut contacts = Vec::new();
+        let mut visit = |inst: &Instance| {
+            if let Some(id) = inst.pit_killer
+                && inst.bounds.overlaps(&query)
+                && self.active(inst, layers.into())
+                && self
+                    .sphere_instance(
+                        inst,
+                        center,
+                        radius,
+                        [0.0, 1.0, 0.0],
+                        half_axis * 2.0,
+                        true,
+                        |_| true,
+                    )
+                    .is_some()
+            {
+                contacts.push(id);
+            }
+            true
+        };
+        self.tlas
+            .overlap(&query, |index| visit(&self.instances[index as usize]));
+        self.walk_dynamic(
+            0.0,
+            |bounds, _| bounds.overlaps(&query),
+            |_, inst| visit(inst),
+        );
+        contacts
+    }
+
     /// `Physics.CheckSphere`.
     pub fn check_sphere(&self, center: Vec3, radius: f32, mask: impl Into<Filter>) -> bool {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::PHYSICS_QUERY);
         let mut any = false;
         self.sphere_contacts(center, radius, mask.into(), |_, _, _, _| {
             any = true;
             false
         });
         any
+    }
+
+    /// The outward normal of the deepest surface overlapping the sphere, if any:
+    /// penetration depth is `radius - distance(center, closest point)` per surface.
+    /// Unlike `sphere_cast_all`'s initial overlaps (normal `-dir`), this is the
+    /// surface's own normal, which a capsule sweep needs to stop and slide when it
+    /// starts a step already penetrating (e.g. after a teleport against a door).
+    pub fn sphere_overlap_normal(
+        &self,
+        center: Vec3,
+        radius: f32,
+        filter: impl Into<Filter>,
+    ) -> Option<Vec3> {
+        self.sphere_overlap_normal_matching(center, radius, filter, |_| true)
+    }
+
+    /// Like `sphere_overlap_normal`, but only surfaces whose normal `accepts_normal`
+    /// accepts take part in the deepest-surface selection: a rejected deeper surface
+    /// (e.g. a walkable floor) does not mask a shallower accepted one (e.g. a wall
+    /// the sphere is also penetrating).
+    pub fn sphere_overlap_normal_matching(
+        &self,
+        center: Vec3,
+        radius: f32,
+        filter: impl Into<Filter>,
+        accepts_normal: impl Fn(Vec3) -> bool,
+    ) -> Option<Vec3> {
+        let mut deepest: Option<(f32, Vec3)> = None;
+        self.sphere_contacts(center, radius, filter.into(), |_, _, point, normal| {
+            if !accepts_normal(normal) {
+                return true;
+            }
+            let depth = radius - length(sub(center, point));
+            if deepest.is_none_or(|(d, _)| depth > d) {
+                deepest = Some((depth, normal));
+            }
+            true
+        });
+        deepest.map(|(_, normal)| normal)
     }
 
     /// `Physics.OverlapSphere`: every collider overlapping the sphere.
@@ -1529,6 +2076,8 @@ impl PhysicsWorld {
         radius: f32,
         filter: impl Into<Filter>,
     ) -> Vec<Overlap> {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::PHYSICS_QUERY);
         if radius < 0.0 {
             return Vec::new();
         }
@@ -1575,6 +2124,7 @@ impl PhysicsWorld {
 
     /// The closest swept-sphere hit of one instance within `limit`: distance, contact point and
     /// world normal.
+    #[allow(clippy::too_many_arguments)]
     fn sphere_instance(
         &self,
         inst: &Instance,
@@ -1583,9 +2133,10 @@ impl PhysicsWorld {
         dir: Vec3,
         limit: f32,
         initial_overlap: bool,
+        accepts_normal: impl Fn(Vec3) -> bool,
     ) -> Option<(f32, Vec3, Vec3)> {
         let inv_dir = dir.map(|v| 1.0 / v);
-        match inst.shape {
+        let hit = match inst.shape {
             Shape::Mesh(m) => {
                 let mesh = &self.meshes[m as usize];
                 let o = inst.inverse.point(origin);
@@ -1616,7 +2167,8 @@ impl PhysicsWorld {
                         c,
                         inst.mirrored,
                         initial_overlap,
-                    ) {
+                    ) && accepts_normal(normal)
+                    {
                         if dist == 0.0 {
                             let d0 = sub(origin, point);
                             let d2 = dot(d0, d0);
@@ -1670,7 +2222,8 @@ impl PhysicsWorld {
                         tri[2],
                         inst.mirrored,
                         initial_overlap,
-                    ) && best.is_none_or(|(bt, _, _)| hit.0 < bt)
+                    ) && accepts_normal(hit.2)
+                        && best.is_none_or(|(bt, _, _)| hit.0 < bt)
                     {
                         best = Some(hit);
                     }
@@ -1717,7 +2270,8 @@ impl PhysicsWorld {
                 let n = normalized(sub(p_s, axis));
                 Some((t, add(axis, scale(n, r)), n))
             }
-        }
+        };
+        hit.filter(|(_, _, normal)| accepts_normal(*normal))
     }
 
     /// `sphere_instance` as a `Hit` when `inst` is active and its padded box is entered within
@@ -1734,6 +2288,8 @@ impl PhysicsWorld {
         limit: f32,
         mask: Filter,
         initial_overlap: bool,
+        mesh_mode: SphereMeshMode,
+        accepts_normal: impl Fn(Vec3) -> bool,
     ) -> Option<Hit> {
         if !self.active(inst, mask)
             || inst
@@ -1743,8 +2299,35 @@ impl PhysicsWorld {
         {
             return None;
         }
-        let (distance, point, normal) =
-            self.sphere_instance(inst, origin, radius, dir, limit, initial_overlap)?;
+        let mesh_sweep = match mesh_mode {
+            SphereMeshMode::Standard => None,
+            SphereMeshMode::Prediction => Some(prediction_sweep::sweep_mesh as MeshSweep),
+            SphereMeshMode::Reference => Some(physx_sphere_reference::sweep_mesh as MeshSweep),
+            SphereMeshMode::Hybrid => Some(prediction_sweep::sweep_mesh_hybrid as MeshSweep),
+        };
+        let (distance, point, normal) = if let (Shape::Mesh(mesh), Some(sweep)) =
+            (inst.shape, mesh_sweep)
+            && !inst.convex
+        {
+            sweep(
+                &self.meshes[mesh as usize],
+                inst,
+                origin,
+                radius,
+                dir,
+                limit,
+            )
+        } else {
+            self.sphere_instance(
+                inst,
+                origin,
+                radius,
+                dir,
+                limit,
+                initial_overlap,
+                accepts_normal,
+            )
+        }?;
         Some(Hit {
             distance,
             point,
@@ -1766,6 +2349,8 @@ impl PhysicsWorld {
         mut max: f32,
         mask: Filter,
         initial_overlap: bool,
+        mesh_mode: SphereMeshMode,
+        accepts_normal: impl Fn(Vec3) -> bool,
         mut visit: impl FnMut(Hit) -> f32,
     ) {
         if max < 0.0 || dir == [0.0; 3] {
@@ -1785,6 +2370,8 @@ impl PhysicsWorld {
                 limit,
                 mask,
                 initial_overlap,
+                mesh_mode,
+                &accepts_normal,
             ) {
                 max = max.min(visit(hit));
                 return Some(max);
@@ -1805,6 +2392,8 @@ impl PhysicsWorld {
                     max,
                     mask,
                     initial_overlap,
+                    mesh_mode,
+                    &accepts_normal,
                 ) {
                     max = max.min(visit(hit));
                 }
@@ -1825,18 +2414,247 @@ impl PhysicsWorld {
         max: f32,
         filter: impl Into<Filter>,
     ) -> Option<Hit> {
-        let mask = filter.into();
+        self.sphere_cast_with_normal(origin, radius, dir, max, filter, |_| true)
+    }
+
+    /// Mesh-compatible swept sphere for the SCP-018 prediction phase.
+    pub fn sphere_cast_scp018(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        filter: impl Into<Filter>,
+    ) -> Option<Hit> {
+        let filter = filter.into();
         if radius <= 0.0 {
-            return self.raycast(origin, dir, max, mask);
+            return self.sphere_cast(origin, radius, dir, max, filter);
         }
+        self.sphere_cast_scp018_unit(
+            origin,
+            radius,
+            Self::scp018_query_direction(dir),
+            max,
+            filter,
+            // KeepTriangle selection, then the PhysX reference contact
+            // recomputation. On identical captured inputs this matches the
+            // native 14.2.9 result bitwise far more often than the plain
+            // prediction sweep (18 of 81 casts, 10x lower normal RMS in the
+            // hybrid-pass matrix), and the seeded exact replay stays bitwise
+            // equal through segment 7 instead of segment 2.
+            SphereMeshMode::Hybrid,
+        )
+    }
+
+    /// Old direction normalization for Oracle A/B comparisons only.
+    #[doc(hidden)]
+    pub fn diagnostic_sphere_cast_scp018_legacy_direction(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        filter: Filter,
+    ) -> Option<Hit> {
+        self.sphere_cast_scp018_with_mesh(
+            origin,
+            radius,
+            dir,
+            max,
+            filter,
+            SphereMeshMode::Prediction,
+        )
+    }
+
+    /// Experimental comparison only. The live SCP-018 path never calls this.
+    #[doc(hidden)]
+    pub fn diagnostic_sphere_cast_scp018_reference(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        filter: impl Into<Filter>,
+    ) -> Option<Hit> {
+        self.sphere_cast_scp018_with_mesh(
+            origin,
+            radius,
+            dir,
+            max,
+            filter.into(),
+            SphereMeshMode::Reference,
+        )
+    }
+
+    /// Experimental reconstruction after the live predictor selects a triangle.
+    #[doc(hidden)]
+    pub fn diagnostic_sphere_cast_scp018_hybrid(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        filter: impl Into<Filter>,
+    ) -> Option<Hit> {
+        self.sphere_cast_scp018_with_mesh(
+            origin,
+            radius,
+            dir,
+            max,
+            filter.into(),
+            SphereMeshMode::Hybrid,
+        )
+    }
+
+    /// Unity Mono preserves intermediate precision in the managed magnitude expression.
+    #[doc(hidden)]
+    pub fn scp018_query_direction(dir: Vec3) -> Vec3 {
+        let [x, y, z] = dir.map(f64::from);
+        let magnitude = (x * x + y * y + z * z).sqrt() as f32;
+        if magnitude > 1e-12 {
+            dir.map(|d| d / magnitude)
+        } else {
+            [0.0; 3]
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn diagnostic_sphere_cast_scp018_precise_direction(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        filter: Filter,
+        hybrid: bool,
+    ) -> Option<Hit> {
+        self.sphere_cast_scp018_unit(
+            origin,
+            radius,
+            Self::scp018_query_direction(dir),
+            max,
+            filter,
+            if hybrid {
+                SphereMeshMode::Hybrid
+            } else {
+                SphereMeshMode::Prediction
+            },
+        )
+    }
+
+    /// Compare the three mesh paths with the direction already normalized by Unity.
+    #[doc(hidden)]
+    pub fn diagnostic_sphere_cast_scp018_native_direction(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        filter: impl Into<Filter>,
+    ) -> [Option<Hit>; 3] {
+        let filter = filter.into();
+        [
+            SphereMeshMode::Prediction,
+            SphereMeshMode::Reference,
+            SphereMeshMode::Hybrid,
+        ]
+        .map(|mode| self.sphere_cast_scp018_unit(origin, radius, dir, max, filter, mode))
+    }
+
+    fn sphere_cast_scp018_with_mesh(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        filter: Filter,
+        mesh_mode: SphereMeshMode,
+    ) -> Option<Hit> {
+        if radius <= 0.0 {
+            return self.sphere_cast(origin, radius, dir, max, filter);
+        }
+        let dir = if length(dir) > 1e-12 {
+            dir.map(|d| d / length(dir))
+        } else {
+            [0.0; 3]
+        };
+        self.sphere_cast_scp018_unit(origin, radius, dir, max, filter, mesh_mode)
+    }
+
+    fn sphere_cast_scp018_unit(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        filter: Filter,
+        mesh_mode: SphereMeshMode,
+    ) -> Option<Hit> {
         let mut best: Option<Hit> = None;
-        self.walk_sphere(origin, radius, normalized(dir), max, mask, false, |hit| {
+        self.walk_sphere(
+            origin,
+            radius,
+            dir,
+            max,
+            filter,
+            false,
+            mesh_mode,
+            |_| true,
+            |hit| {
+                if best.is_none_or(|b| hit.distance < b.distance) {
+                    best = Some(hit);
+                }
+                best.map_or(max, |b| b.distance)
+            },
+        );
+        best
+    }
+
+    /// Sweeps a sphere for the first contact whose normal is accepted. Rejected faces leave the
+    /// sweep's distance unchanged, including when a later face belongs to the same mesh. A
+    /// non-positive radius uses the closest ray hit of each collider.
+    pub fn sphere_cast_with_normal(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max: f32,
+        filter: impl Into<Filter>,
+        accepts_normal: impl Fn(Vec3) -> bool,
+    ) -> Option<Hit> {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::PHYSICS_QUERY);
+        let mask = filter.into();
+        let mut best: Option<Hit> = None;
+        let mut visit = |hit: Hit| {
             let d = hit.distance;
             if best.is_none_or(|b| d < b.distance) {
                 best = Some(hit);
             }
             best.map_or(max, |b| b.distance)
-        });
+        };
+        let dir = normalized(dir);
+        if radius <= 0.0 {
+            self.walk_ray(origin, dir, max, mask, |hit| {
+                if accepts_normal(hit.normal) {
+                    visit(hit)
+                } else {
+                    max
+                }
+            });
+        } else {
+            self.walk_sphere(
+                origin,
+                radius,
+                dir,
+                max,
+                mask,
+                false,
+                SphereMeshMode::Standard,
+                accepts_normal,
+                visit,
+            );
+        }
         best
     }
 
@@ -1851,15 +2669,27 @@ impl PhysicsWorld {
         max: f32,
         filter: impl Into<Filter>,
     ) -> Vec<Hit> {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::PHYSICS_QUERY);
         let mask = filter.into();
         if radius <= 0.0 {
             return self.raycast_all(origin, dir, max, mask);
         }
         let mut hits = Vec::new();
-        self.walk_sphere(origin, radius, normalized(dir), max, mask, true, |hit| {
-            hits.push(hit);
-            max
-        });
+        self.walk_sphere(
+            origin,
+            radius,
+            normalized(dir),
+            max,
+            mask,
+            true,
+            SphereMeshMode::Standard,
+            |_| true,
+            |hit| {
+                hits.push(hit);
+                max
+            },
+        );
         hits.sort_by(|a, b| {
             a.distance
                 .total_cmp(&b.distance)
@@ -1919,6 +2749,11 @@ fn ray_primitive(
 }
 
 #[cfg(test)]
+mod differential;
+#[cfg(test)]
+mod scp018_cast_geometry_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1973,7 +2808,7 @@ mod tests {
     #[test]
     fn rays_and_lines() {
         let mut w = world();
-        let all = w.layers.mask(&["Default", "Door"]);
+        let all = w.layers().mask(&["Default", "Door"]);
         let hit = w
             .raycast([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 10.0, all)
             .unwrap();
@@ -1985,7 +2820,7 @@ mod tests {
                 [0.0, 1.0, 0.0],
                 [0.0, 0.0, 1.0],
                 10.0,
-                w.layers.mask(&["Default"])
+                w.layers().mask(&["Default"])
             )
             .is_none()
         );
@@ -2246,6 +3081,68 @@ mod tests {
     }
 
     #[test]
+    fn explicit_panel_pose_updates_static_queries_beyond_original_sweep() {
+        let mut leaf = ColliderPlacement::from((Shape::Box, Affine::IDENTITY, 0, false, 40, 40));
+        leaf.path = "Door/Leaf/Collider".into();
+        leaf.panel_motions
+            .push(PanelMotion::sliding([0.0, 0.0, 1.0], [0.0; 3]));
+        let layers = Layers {
+            names: vec!["test".into()],
+            collision_matrix: vec![1],
+        };
+        let mut w = PhysicsWorld::from_placements(layers, vec![], [leaf]);
+        w.register_group_panels(40);
+        assert!(
+            w.raycast([0.0, 0.0, -2.0], [0.0, 0.0, 1.0], 4.0, u32::MAX)
+                .is_some()
+        );
+        assert!(w.set_group_panel_affines(
+            40,
+            &[("Door/Leaf".into(), Affine::translation([8.0, 0.0, 0.0]))]
+        ));
+        assert!(
+            w.raycast([0.0, 0.0, -2.0], [0.0, 0.0, 1.0], 4.0, u32::MAX)
+                .is_none()
+        );
+        assert!(
+            w.raycast([8.0, 0.0, -2.0], [0.0, 0.0, 1.0], 4.0, u32::MAX)
+                .is_some()
+        );
+        assert!(w.set_group_panel_affines(40, &[("Door/Leaf".into(), Affine::IDENTITY)]));
+        assert!(
+            w.raycast([0.0, 0.0, -2.0], [0.0, 0.0, 1.0], 4.0, u32::MAX)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn explicit_panel_rotation_changes_collisions() {
+        let mut leaf = ColliderPlacement::from((
+            Shape::Box,
+            Affine::scaling([2.0, 1.0, 0.2]),
+            0,
+            false,
+            40,
+            40,
+        ));
+        leaf.path = "Door/Leaf/Collider".into();
+        leaf.panel_motions
+            .push(PanelMotion::sliding([0.0, 0.0, 1.0], [0.0; 3]));
+        let layers = Layers {
+            names: vec!["test".into()],
+            collision_matrix: vec![1],
+        };
+        let mut w = PhysicsWorld::from_placements(layers, vec![], [leaf]);
+        w.register_group_panels(40);
+        assert!(w.check_sphere([0.8, 0.0, 0.0], 0.05, u32::MAX));
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let rotation = Affine::from_pose([0.0; 3], [0.0, s, 0.0, s]);
+        assert!(w.set_group_panel_affines(40, &[("Door/Leaf".into(), rotation)]));
+        assert!(!w.check_sphere([0.8, 0.0, 0.0], 0.05, u32::MAX));
+        assert!(w.check_sphere([0.0, 0.0, 0.8], 0.05, u32::MAX));
+    }
+
+    #[test]
     fn sphere_contacts_stops_before_dynamic_bodies() {
         let mut w = world();
         w.add_body(9, vec![(Shape::Box, Affine::IDENTITY, 0, false, 9, 9)]);
@@ -2380,9 +3277,9 @@ mod tests {
     #[test]
     fn raycast_all_and_sphere_cast_all_order_and_filter() {
         let mut w = corridor_world();
-        let all = w.layers.mask(&["Default", "Door", "Glass"]);
+        let all = w.layers().mask(&["Default", "Door", "Glass"]);
         let solid = Filter::solid(all);
-        let door_glass = w.layers.mask(&["Door", "Glass"]);
+        let door_glass = w.layers().mask(&["Door", "Glass"]);
 
         // Center ray hits window (2.95), trigger (4.1), door (5.9), body (6.9), mesh wall (10.0),
         // skipping the off-axis capsule at x = 0.45.
@@ -2472,7 +3369,7 @@ mod tests {
     #[test]
     fn sphere_cast_all_reports_initial_overlap_at_zero() {
         let w = corridor_world();
-        let solid = Filter::solid(w.layers.mask(&["Default", "Door", "Glass"]));
+        let solid = Filter::solid(w.layers().mask(&["Default", "Door", "Glass"]));
 
         // Origin at z = 2.6 with radius = 0.5 overlaps the window at z = [2.95, 3.05] (dist 0.35).
         // `sphere_cast` ignores the initial overlap and hits the door at z = 5.9 (5.9 - 0.5 = 5.4 -> d = 2.8).
@@ -2498,6 +3395,71 @@ mod tests {
         assert!(behind.is_empty(), "{behind:?}");
     }
 
+    #[test]
+    fn sphere_overlap_normal_reports_the_surface_normal() {
+        let w = corridor_world();
+        let solid = Filter::solid(w.layers().mask(&["Default", "Door", "Glass"]));
+        // The window's front face (z = 2.95) overlaps a 0.5 sphere at z = 2.6:
+        // the deepest surface normal points back at the sphere center.
+        assert_eq!(
+            w.sphere_overlap_normal([0.0, 1.0, 2.6], 0.5, solid),
+            Some([0.0, 0.0, -1.0])
+        );
+        // No overlap just outside the sphere's reach.
+        assert_eq!(w.sphere_overlap_normal([0.0, 1.0, 2.3], 0.5, solid), None);
+
+        // Only accepted surfaces take part in the selection: a deeper walkable
+        // floor must not mask a shallower wall, and separating motion over that
+        // wall is not opposing. Centre (0.5, 0.2, 0), radius 0.3 overlaps the
+        // floor (top y = 0, depth 0.1, normal +y) and the wall (front x = 0.75,
+        // depth 0.05, normal -x).
+        let floor_and_wall = PhysicsWorld::new(
+            Layers {
+                names: vec!["Default".into()],
+                collision_matrix: vec![1],
+            },
+            Vec::new(),
+            vec![
+                (
+                    Shape::Box,
+                    box_at([0.0, -0.5, 0.0], [4.0, 1.0, 4.0]),
+                    0,
+                    false,
+                    0,
+                    0,
+                ),
+                (
+                    Shape::Box,
+                    box_at([0.8, 0.55, 0.0], [0.1, 1.1, 4.0]),
+                    0,
+                    false,
+                    0,
+                    0,
+                ),
+            ],
+        );
+        let solid = Filter::solid(floor_and_wall.layers().mask(&["Default"]));
+        let floor = floor_and_wall
+            .sphere_overlap_normal([0.5, 0.2, 0.0], 0.3, solid)
+            .expect("the deeper floor must be selected without filtering");
+        assert!(length(sub(floor, [0.0, 1.0, 0.0])) < 1e-5, "{floor:?}");
+        let opposing_non_walkable = |normal: Vec3, dir: Vec3| {
+            normal[1] < std::f32::consts::FRAC_1_SQRT_2 && dot(dir, normal) < 0.0
+        };
+        let wall = floor_and_wall
+            .sphere_overlap_normal_matching([0.5, 0.2, 0.0], 0.3, solid, |normal| {
+                opposing_non_walkable(normal, [1.0, 0.0, 0.0])
+            })
+            .expect("the filter must select the shallower, opposing wall");
+        assert!(length(sub(wall, [-1.0, 0.0, 0.0])) < 1e-5, "{wall:?}");
+        assert_eq!(
+            floor_and_wall.sphere_overlap_normal_matching([0.5, 0.2, 0.0], 0.3, solid, |normal| {
+                opposing_non_walkable(normal, [-1.0, 0.0, 0.0])
+            }),
+            None
+        );
+    }
+
     /// A sphere thinner than 5 cm must still be swept: `Physics.SphereCast(0.025)` (SCP-173's
     /// teleport pilot) and `SphereCast(0.0467)` (SCP-018) are real callers. Before the fix this
     /// silently degraded to a center ray, delaying the hit by up to the radius and losing
@@ -2505,8 +3467,8 @@ mod tests {
     #[test]
     fn sphere_cast_sweeps_radii_below_005_meters() {
         let w = corridor_world();
-        let all = Filter::solid(w.layers.mask(&["Default", "Door", "Glass"]));
-        let default = Filter::solid(w.layers.mask(&["Default"]));
+        let all = Filter::solid(w.layers().mask(&["Default", "Door", "Glass"]));
+        let default = Filter::solid(w.layers().mask(&["Default"]));
 
         // The window's front face is at z = 2.95: the center ray reaches it at 0.06, the sphere
         // at 0.06 - radius. 0.05 is the old threshold, so the two sides must meet continuously.
@@ -2603,9 +3565,9 @@ mod tests {
     #[test]
     fn overlap_sphere_deduplicates_and_filters() {
         let mut w = corridor_world();
-        let all = w.layers.mask(&["Default", "Door", "Glass"]);
+        let all = w.layers().mask(&["Default", "Door", "Glass"]);
         let solid = Filter::solid(all);
-        let door_only = w.layers.mask(&["Door"]);
+        let door_only = w.layers().mask(&["Door"]);
 
         // Sphere centered at z = 6.5 with radius = 4.0 reaches:
         // window (z = 3.05, d = 3.45), trigger (z = 4.5, d = 2.0), door (z = 6.0, d = 0.4),

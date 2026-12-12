@@ -8,6 +8,8 @@ use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 
 const MAX_EVENTS: usize = 256;
+// Together with MAX_EVENTS and the payload limit, these bound one encoded event drain.
+const MAX_EVENT_NAME_BYTES: usize = 1024;
 const PARITY_EVEN: i32 = 0;
 const PARITY_ODD: i32 = 1;
 
@@ -98,6 +100,9 @@ pub trait Service: Any {
     fn take_events(&mut self) -> Vec<ServiceEvent> {
         Vec::new()
     }
+    fn take_dropped_events(&mut self) -> usize {
+        0
+    }
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
@@ -140,7 +145,14 @@ impl ModuleContext<'_> {
         contract: Contract,
         service: impl Service + 'static,
     ) -> Result<(), String> {
-        if contract.service_id.is_empty() || contract.version == 0 {
+        if contract.service_id.is_empty()
+            || contract.service_id.len() > MAX_EVENT_NAME_BYTES
+            || contract.version == 0
+            || contract
+                .events
+                .iter()
+                .any(|event| event.name.len() > MAX_EVENT_NAME_BYTES)
+        {
             return Err("invalid service identity".into());
         }
         if self.app.services.contains_key(&contract.service_id) {
@@ -252,6 +264,9 @@ impl GameApp {
 
     pub fn drain_events(&mut self) -> Vec<ServiceEvent> {
         for (id, entry) in &mut self.services {
+            self.dropped_events = self
+                .dropped_events
+                .saturating_add(entry.service.take_dropped_events());
             for event in entry.service.take_events() {
                 let valid = event.service == *id
                     && event.version == entry.contract.version
@@ -300,6 +315,7 @@ impl GameModule for CounterModule {
 pub struct CounterService {
     value: i64,
     events: Vec<ServiceEvent>,
+    dropped_events: usize,
     history: Vec<i64>,
 }
 
@@ -316,6 +332,10 @@ impl CounterService {
             self.history.remove(0);
         }
         self.history.push(self.value);
+        if self.events.len() == MAX_EVENTS {
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return Ok(self.value);
+        }
         let mut payload = abi::Writer::default();
         payload.i64(self.value);
         self.events.push(ServiceEvent {
@@ -365,6 +385,9 @@ impl Service for CounterService {
     }
     fn take_events(&mut self) -> Vec<ServiceEvent> {
         std::mem::take(&mut self.events)
+    }
+    fn take_dropped_events(&mut self) -> usize {
+        std::mem::take(&mut self.dropped_events)
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
@@ -437,6 +460,36 @@ pub fn counter_contract() -> Contract {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter_event_backlog_is_bounded_and_losses_are_reported() {
+        let mut app = GameApp::default();
+        app.register_module(&CounterModule).unwrap();
+        let counter = app
+            .service_mut::<CounterService>("slforge.example.counter")
+            .unwrap();
+        for _ in 0..(MAX_EVENTS + 3) {
+            counter.increment(1).unwrap();
+        }
+        assert_eq!(app.drain_events().len(), MAX_EVENTS);
+        assert_eq!(app.take_dropped_events(), 3);
+    }
+
+    #[test]
+    fn service_rejects_event_identifiers_that_cannot_fit_a_bounded_drain() {
+        let mut app = GameApp::default();
+        let mut contract = counter_contract();
+        contract.events[0].name = "x".repeat(MAX_EVENT_NAME_BYTES + 1);
+        let mut context = ModuleContext {
+            owner: "test",
+            app: &mut app,
+        };
+        assert!(
+            context
+                .register_service(contract, CounterService::default())
+                .is_err()
+        );
+    }
 
     fn encode_i64(value: i64) -> Vec<u8> {
         let mut out = abi::Writer::default();

@@ -322,6 +322,22 @@ impl Session {
                 .as_ref()
                 .map_or(Vec::new(), |i| i.items(conn)),
             scp_targets: self.scp_1853_targets(conn),
+            vigor_normalized: self.scp106.get(&conn).map(|s| s.vigor),
+            resettable_cooldown_active: if role_id == role::SCP_173 {
+                self.scp173
+                    .get(&conn)
+                    .is_some_and(|s| s.breakneck_or_tantrum_on_cooldown(now))
+            } else if role_id == role::SCP_049 {
+                self.scp049
+                    .get(&conn)
+                    .is_some_and(|s| s.sense_or_call_on_cooldown(now))
+            } else if role_id == role::SCP_096 {
+                self.scp096
+                    .get(&conn)
+                    .is_some_and(|s| s.charge_on_cooldown(now))
+            } else {
+                false
+            },
         };
         let mut rng = rand::thread_rng();
         let index = crate::scp2536::choose_gift_with_override(
@@ -470,18 +486,33 @@ impl Session {
                 );
             }
             NoPresent => {
-                // `Scp096RageCycleAbility.ServerTryEnableInput(15)`: SCP-096's rage is not
-                // ported, so the gift only logs.
+                // `Scp096RageCycleAbility.ServerTryEnableInput(15)`.
+                if self.roles.get(&conn)?.role == role::SCP_096 {
+                    self.scp096_try_enable_input(conn, 15.0, players, world, server, now);
+                }
             }
             VigorBoost => {
-                // `VigorStat.CurValue = MaxValue`: SCP-106's vigor is not ported.
+                // `VigorStat.CurValue = MaxValue`.
+                if self.roles.get(&conn)?.role == role::SCP_106 {
+                    self.scp106_boost_vigor(conn, players, world, server, now);
+                }
             }
             AbilityCooldownReset => {
-                if self.roles.get(&conn)?.role == role::SCP_173
-                    && let Some(mut state) = self.scp173.remove(&conn)
-                {
-                    state.clear_cooldowns(now);
-                    self.scp173.insert(conn, state);
+                let current_role = self.roles.get(&conn)?.role;
+                if current_role == role::SCP_173 {
+                    if let Some(p) = self.scp173_params.clone()
+                        && let Some(mut state) = self.scp173.remove(&conn)
+                    {
+                        let actions = state.cooldown_reset_actions(&p, now);
+                        self.scp173.insert(conn, state);
+                        for a in actions {
+                            self.run_action(conn, a, players, world, server, now);
+                        }
+                    }
+                } else if current_role == role::SCP_049 {
+                    self.scp049_cooldown_reset_confirmations(conn, players, world, server, now);
+                } else if current_role == role::SCP_096 {
+                    self.scp096_charge_cooldown_reset(conn, players, world, server, now);
                 }
             }
             ZombieInABox => {
@@ -489,8 +520,7 @@ impl Session {
                 self.set_role_with_flags_and_context(
                     target,
                     role::SCP_049_2,
-                    false,
-                    true,
+                    crate::roles::spawn_flags::ALL & !crate::roles::spawn_flags::USE_SPAWNPOINT,
                     players,
                     world,
                     server,
@@ -517,8 +547,7 @@ impl Session {
                     self.set_role_with_flags_and_context(
                         target,
                         new_role,
-                        false,
-                        true,
+                        crate::roles::spawn_flags::ALL & !crate::roles::spawn_flags::USE_SPAWNPOINT,
                         players,
                         world,
                         server,
@@ -690,7 +719,7 @@ impl Session {
         let Some(physics) = self.physics.as_ref() else {
             return;
         };
-        let mask = physics.layers.mask(&["Default", "Door"]);
+        let mask = physics.layers().mask(&["Default", "Door"]);
         let Some(hit) = physics.raycast(camera.position, camera.forward(), 6.05, mask) else {
             return;
         };
@@ -969,7 +998,7 @@ impl Session {
             .map(|s| (s.room, s.spot))
             .collect();
         let checker_mask = self.physics.as_ref().and_then(|p| {
-            let layers = &p.layers;
+            let layers = &p.layers();
             let pickup = layers.index("Pickup")?;
             let mut mask = layers.colliding_with(pickup);
             if let Some(hitbox) = layers.index("Hitbox") {
@@ -1207,10 +1236,10 @@ impl Session {
         let Some(physics) = self.physics.as_ref() else {
             return true;
         };
-        let Some(player) = physics.layers.index("Player") else {
+        let Some(player) = physics.layers().index("Player") else {
             return true;
         };
-        let mask = physics.layers.colliding_with(player);
+        let mask = physics.layers().colliding_with(player);
         let delta = sub(to, from);
         let distance = length(delta);
         let dir = normalized(delta);
@@ -1249,6 +1278,10 @@ struct GiftGateContext<'a> {
     health: Option<crate::damage::Health>,
     items: Vec<(u16, i32)>,
     scp_targets: i32,
+    /// SCP-106's normalized vigor (`VigorStat.NormalizedValue`), when SCP-106.
+    vigor_normalized: Option<f32>,
+    /// `AbilityCooldownReset.CanBeGranted`: a resettable ability cooldown is running.
+    resettable_cooldown_active: bool,
 }
 
 /// The per-gift `CanBeGranted` checks the server can answer (the others fall back to "yes"
@@ -1314,12 +1347,14 @@ fn gift_allowed(gift: &crate::scp2536::GiftDef, ctx: &GiftGateContext<'_>) -> bo
             SpecialGift::HumeShieldRefresh => false,
             SpecialGift::NoPresent => ctx.role == role::SCP_096,
             SpecialGift::TemporaryFocus => ctx.role == role::SCP_939,
-            SpecialGift::VigorBoost => false,
+            SpecialGift::VigorBoost => {
+                ctx.role == role::SCP_106 && ctx.vigor_normalized.is_some_and(|v| v <= 0.4)
+            }
             SpecialGift::ZombieInABox => ctx.role == role::SCP_049,
             SpecialGift::BuddyInABox => false,
             SpecialGift::FlyingCorpse => ctx.role == role::SCP_3114,
             SpecialGift::TargetFinder => ctx.scp_targets > 0 && ctx.scp_targets <= 5,
-            SpecialGift::AbilityCooldownReset => ctx.role == role::SCP_173,
+            SpecialGift::AbilityCooldownReset => ctx.resettable_cooldown_active,
             SpecialGift::Scp1576 => !ctx.gifts.scp1576_granted,
             SpecialGift::Naughty => false,
         },
@@ -1376,7 +1411,7 @@ fn pinata_spawn_position(
     rng: &mut impl Rng,
 ) -> Option<Vec3> {
     let physics = physics?;
-    let mask = physics.layers.mask(&["Default"]);
+    let mask = physics.layers().mask(&["Default"]);
     let mut candidates: Vec<&PinataDoor> = doors.iter().filter(|d| d.zone == zone).collect();
     while !candidates.is_empty() {
         let index = rng.gen_range(0..candidates.len());
@@ -1418,4 +1453,97 @@ fn apply_cake_action(
 ) {
     let scp559::Action::SyncVar(name, value) = action;
     cake.apply_sync(schema, world, name, value);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::roles::role;
+    use crate::scp2536::{GiftDef, GiftKind, Gifts, SpecialGift};
+
+    fn gift(special: SpecialGift) -> GiftDef {
+        GiftDef {
+            urgency: 0,
+            ignored_by_randomness: false,
+            anomalous: true,
+            time_limited: None,
+            kind: GiftKind::Special(special),
+        }
+    }
+
+    fn allowed(special: SpecialGift, role_id: i8, vigor: Option<f32>, resettable: bool) -> bool {
+        let gifts = Gifts::default();
+        let ctx = GiftGateContext {
+            role: role_id,
+            gifts: &gifts,
+            health: None,
+            items: Vec::new(),
+            scp_targets: 0,
+            vigor_normalized: vigor,
+            resettable_cooldown_active: resettable,
+        };
+        gift_allowed(&gift(special), &ctx)
+    }
+
+    #[test]
+    fn vigor_boost_gate_uses_normalized_vigor() {
+        assert!(allowed(
+            SpecialGift::VigorBoost,
+            role::SCP_106,
+            Some(0.4),
+            false
+        ));
+        assert!(!allowed(
+            SpecialGift::VigorBoost,
+            role::SCP_106,
+            Some(0.41),
+            false
+        ));
+        assert!(!allowed(
+            SpecialGift::VigorBoost,
+            role::SCP_173,
+            Some(0.1),
+            false
+        ));
+        assert!(!allowed(
+            SpecialGift::VigorBoost,
+            role::SCP_106,
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn cooldown_reset_gate_requires_a_running_cooldown() {
+        assert!(allowed(
+            SpecialGift::AbilityCooldownReset,
+            role::SCP_173,
+            None,
+            true
+        ));
+        assert!(!allowed(
+            SpecialGift::AbilityCooldownReset,
+            role::SCP_173,
+            None,
+            false
+        ));
+        assert!(allowed(
+            SpecialGift::AbilityCooldownReset,
+            role::SCP_049,
+            None,
+            true
+        ));
+        assert!(allowed(
+            SpecialGift::AbilityCooldownReset,
+            role::SCP_096,
+            None,
+            true
+        ));
+    }
+
+    #[test]
+    fn no_present_gate_is_scp096_only() {
+        assert!(allowed(SpecialGift::NoPresent, role::SCP_096, None, false));
+        assert!(!allowed(SpecialGift::NoPresent, role::SCP_049, None, false));
+    }
 }

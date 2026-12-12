@@ -32,12 +32,20 @@ pub type DoorPanelMap = HashMap<u32, Vec<DoorPanelMotion>>;
 /// hold duplicate sibling names, and the colliders are attributed to the nearest spawn.
 pub type DuplicateOwners = HashMap<(usize, String), Vec<(u32, Vec3)>>;
 
+/// Spawned identities keyed by room instance and Unity component source key.
+pub type SourceOwners = HashMap<(usize, String), u32>;
+
 /// `WallableSmallNodeRoomConnector` wall panels get their own collision groups, distinct from the
 /// door's net id (which groups the moving door panels): the forward/back wall panels stay solid
 /// while the door opens. The groups are derived from the door's net id so they never collide with
 /// a net-id group (`net_id * 4` is a multiple of 4, net ids are not) nor with each other.
 pub fn wall_panel_group(net_id: u32, forward: bool) -> u32 {
     net_id * 4 + if forward { 1 } else { 2 }
+}
+
+/// `ElevatorSquish` triggers toggle independently of the chamber shell and doors.
+pub(crate) fn elevator_pit_group(net_id: u32) -> u32 {
+    0x4000_0000 | net_id
 }
 
 /// The animated motion of the collider at `path`, when a panel's hierarchy path is its ancestor.
@@ -75,6 +83,8 @@ pub struct Extras<'a> {
     /// colliders are grouped by the placement they were authored at instead of the last spawn
     /// winning the (instance, path) key.
     pub duplicate_owners: Option<&'a DuplicateOwners>,
+    /// Exact owner lookup for extracts that record the collider's source key.
+    pub source_owners: Option<&'a SourceOwners>,
     /// The animated flaps of locker chambers and SCP pedestals, keyed by the prefab they belong
     /// to (see `LockerPanel`). A locker has no net id when the world is built - structures spawn
     /// afterwards - so its chamber groups are numbered by `LockerPanelSet` and the collision
@@ -116,6 +126,16 @@ pub fn build_collisions(
     owners: &HashMap<(usize, String), u32>,
     extras: Extras,
 ) -> Result<(PhysicsWorld, Vec<String>), DataError> {
+    build_collisions_with_executor(data, facility, owners, extras, None)
+}
+
+pub fn build_collisions_with_executor(
+    data: &ColliderFile,
+    facility: &Facility,
+    owners: &HashMap<(usize, String), u32>,
+    extras: Extras,
+    executor: Option<&sl_physics::dynamics::PhysicsExecutor>,
+) -> Result<(PhysicsWorld, Vec<String>), DataError> {
     let layer = |name: &str| data.layers.iter().position(|l| l == name).map(|i| i as u8);
     let door_layer = layer("Door");
     let glass_layer = layer("Glass");
@@ -139,6 +159,15 @@ pub fn build_collisions(
                 return 0;
             };
             let key = (instance, identity.clone());
+            if instance < facility.rooms.len()
+                && let (Some(source), Some(owners)) = (&c.identity_source, extras.source_owners)
+                && !owners.is_empty()
+            {
+                return owners
+                    .get(&(instance, source.clone()))
+                    .copied()
+                    .unwrap_or(0);
+            }
             if let Some(candidates) = extras
                 .duplicate_owners
                 .and_then(|owners| owners.get(&key))
@@ -302,7 +331,8 @@ pub fn build_collisions(
             missing.push(key);
         }
     }
-    // A chamber's triggers stay out of the collision body. Its own inner door leaves do move:
+    // A chamber's gameplay triggers stay out of the solid collision body. PitKiller triggers
+    // ride with the chamber as query-only volumes. Its own inner door leaves also move:
     // the custom Nuke/Cargo chambers animate them on layer Default inside the prefab, so they
     // would otherwise block passage at every state of the ride. The gate chambers' leaves are
     // on the Door layer and are handled with the floor doors instead.
@@ -314,9 +344,17 @@ pub fn build_collisions(
             *net_id,
             &key,
             ELEVATOR_OWNER,
-            |c| !c.trigger && Some(c.layer) != door_layer,
             |c| {
-                if panel_motion_for(panels, &c.path).0.is_empty() {
+                if c.trigger {
+                    c.pit_killer
+                } else {
+                    Some(c.layer) != door_layer
+                }
+            },
+            |c| {
+                if c.trigger {
+                    elevator_pit_group(*net_id)
+                } else if panel_motion_for(panels, &c.path).0.is_empty() {
                     0
                 } else {
                     *net_id
@@ -330,12 +368,15 @@ pub fn build_collisions(
             chamber_panel_ids.push(*net_id);
         }
     }
-    let mut physics = builder.build_with_dynamics()?;
+    let mut physics = builder.build_with_dynamics_executor(executor)?;
     for group in panel_groups {
         physics.register_group_panels(group);
     }
     for id in chamber_panel_ids {
         physics.register_body_panels(id);
+    }
+    for (id, _) in extras.chambers {
+        physics.set_group_enabled(elevator_pit_group(*id), false);
     }
     // Wallable connector wall panels are inactive in the prefab; start their groups disabled.
     // `detect_connector_walls` enables the ones `ServerDetectWalls` activates.

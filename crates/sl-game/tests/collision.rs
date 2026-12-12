@@ -46,8 +46,8 @@ fn facility_collisions() {
     let (mut world, missing) =
         build_collisions(&data, &facility, &owners, Default::default()).unwrap();
     assert!(missing.is_empty(), "{missing:?}");
-    let default = world.layers.mask(&["Default"]);
-    let solid = world.layers.mask(&["Default", "Door"]);
+    let default = world.layers().mask(&["Default"]);
+    let solid = world.layers().mask(&["Default", "Door"]);
 
     let mut rng = rand::thread_rng();
     let mut spawnpoints = RoleSpawnpoints::new(&roles, &facility, &mut rng);

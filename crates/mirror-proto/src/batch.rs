@@ -16,6 +16,9 @@ pub struct Batcher {
     threshold: usize,
     full: std::collections::VecDeque<NetworkWriter>,
     current: Option<NetworkWriter>,
+    /// Reused var-uint length prefix. A new writer per message was one allocation for every
+    /// `Spawn`, `EntityState` and RPC even when the batch itself already had capacity.
+    header: NetworkWriter,
 }
 
 impl Batcher {
@@ -24,14 +27,16 @@ impl Batcher {
             threshold,
             full: Default::default(),
             current: None,
+            header: NetworkWriter::new(),
         }
     }
 
     /// `Batcher.AddMessage`.
     pub fn add_message(&mut self, message: &[u8], timestamp: f64) {
-        let mut header = NetworkWriter::new();
-        header.write_var_u64(message.len() as u64);
-        let needed = header.len() + message.len();
+        self.header.clear();
+        self.header.write_var_u64(message.len() as u64);
+        let header_len = self.header.len();
+        let needed = header_len + message.len();
         if let Some(current) = &self.current
             && current.len() + needed > self.threshold
         {
@@ -42,7 +47,16 @@ impl Batcher {
             w.write_f64(timestamp);
             w
         });
-        batch.write_bytes(header.as_bytes()).write_bytes(message);
+        batch
+            .write_bytes(self.header.as_bytes())
+            .write_bytes(message);
+    }
+
+    /// Bytes currently retained by finished and in-progress batches. Diagnostic only; taking a
+    /// batch transfers these bytes to the caller without copying.
+    pub fn buffered_bytes(&self) -> usize {
+        self.full.iter().map(NetworkWriter::len).sum::<usize>()
+            + self.current.as_ref().map_or(0, NetworkWriter::len)
     }
 
     /// `Batcher.GetBatch`: the next finished batch, then the one being filled.
@@ -89,6 +103,22 @@ pub fn unpack(message: &[u8]) -> Result<(u16, &[u8]), ReadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_length_prefix_matches_every_var_uint_boundary() {
+        // The prefix writer is reused between messages. A stale byte or a different boundary
+        // would corrupt Unbatcher's framing, so compare the complete batch with a fresh writer.
+        let lengths = [0, 1, 239, 240, 241, 2287, 2288, 67823, 67824];
+        let mut batcher = Batcher::new(usize::MAX);
+        let mut expected = NetworkWriter::new();
+        expected.write_f64(1.5);
+        for (index, len) in lengths.into_iter().enumerate() {
+            let message = vec![index as u8; len];
+            batcher.add_message(&message, 1.5);
+            expected.write_var_u64(len as u64).write_bytes(&message);
+        }
+        assert_eq!(batcher.take_batch().unwrap(), expected.into_bytes());
+    }
 
     #[test]
     fn batches_split_at_the_threshold() {

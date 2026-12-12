@@ -1,12 +1,16 @@
 //! Optional allocation and explicit-copy counters.
 //!
-//! The counting allocator exists only in builds with the `profiling` feature. It
-//! may be installed as `#[global_allocator]` by a profiling binary (never by the
-//! library itself), so production binaries are unaffected. Copy counting is
-//! explicit: it must be called at a known copy site by an instrumented harness.
+//! The counting allocator exists only in builds with the `profiling` feature.
+//! It may be installed as `#[global_allocator]` by a profiling binary (never by
+//! the library itself). Installing it must be announced with
+//! [`mark_counting_allocator_installed`], because Rust has no portable API for
+//! querying the active global allocator. These counters cover Rust allocations
+//! routed through that global allocator only: they are not a managed/native
+//! allocation census. Copy counters are explicit call-site counters, not a
+//! measurement of all memory copies performed by the process.
 
 #[cfg(feature = "profiling")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(feature = "profiling")]
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
@@ -24,11 +28,20 @@ static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 static COPY_OPERATIONS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "profiling")]
 static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "profiling")]
+static COUNTING_ALLOCATOR_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// Snapshot of allocation counters. All counters are exact for the process.
+/// Snapshot of allocation counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocSnapshot {
-    pub enabled: bool,
+    /// Whether this binary was compiled with the profiling feature.
+    pub feature_available: bool,
+    /// Whether the binary announced that `CountingAllocator` is installed.
+    pub installed: bool,
+    /// Scope of the allocation counters.
+    pub census: &'static str,
+    /// Scope of the copy counters.
+    pub copy_scope: &'static str,
     pub allocations: u64,
     pub deallocations: u64,
     pub reallocations: u64,
@@ -39,7 +52,45 @@ pub struct AllocSnapshot {
     pub copy_bytes: u64,
 }
 
-/// Records a known byte copy. No-op outside profiling builds.
+impl AllocSnapshot {
+    /// True only when counters are compiled in and the global allocator was
+    /// announced as installed. A binary with the feature but without the
+    /// allocator must report `false` here.
+    pub const fn active(&self) -> bool {
+        self.feature_available && self.installed
+    }
+}
+
+/// Must be called by a profiling binary at startup after declaring
+/// `CountingAllocator` as its `#[global_allocator]`.
+#[inline]
+pub fn mark_counting_allocator_installed() {
+    #[cfg(feature = "profiling")]
+    COUNTING_ALLOCATOR_INSTALLED.store(true, Ordering::Release);
+    #[cfg(not(feature = "profiling"))]
+    {}
+}
+
+/// Whether this build has the counting allocator compiled in.
+#[inline]
+pub const fn allocator_feature_available() -> bool {
+    cfg!(feature = "profiling")
+}
+
+/// Whether a binary announced installation of the counting allocator.
+#[inline]
+pub fn counting_allocator_installed() -> bool {
+    #[cfg(feature = "profiling")]
+    {
+        COUNTING_ALLOCATOR_INSTALLED.load(Ordering::Acquire)
+    }
+    #[cfg(not(feature = "profiling"))]
+    {
+        false
+    }
+}
+
+/// Records a known byte copy at an explicitly instrumented call site.
 #[inline]
 pub fn count_copy(bytes: usize) {
     #[cfg(feature = "profiling")]
@@ -58,12 +109,22 @@ fn subtract_saturating(counter: &AtomicU64, value: u64) {
     });
 }
 
-/// Returns the current counters, or an all-zero snapshot in non-profiling builds.
+/// Returns the current counters.
 pub fn allocation_snapshot() -> AllocSnapshot {
+    let feature_available = allocator_feature_available();
+    let installed = counting_allocator_installed();
+    let census = if installed {
+        "rust_global_allocator_only"
+    } else {
+        "none_active"
+    };
     #[cfg(not(feature = "profiling"))]
     {
         AllocSnapshot {
-            enabled: false,
+            feature_available,
+            installed,
+            census,
+            copy_scope: "none",
             allocations: 0,
             deallocations: 0,
             reallocations: 0,
@@ -77,7 +138,10 @@ pub fn allocation_snapshot() -> AllocSnapshot {
     #[cfg(feature = "profiling")]
     {
         AllocSnapshot {
-            enabled: true,
+            feature_available,
+            installed,
+            census,
+            copy_scope: "explicit_call_sites_only",
             allocations: ALLOCATIONS.load(Ordering::Relaxed),
             deallocations: DEALLOCATIONS.load(Ordering::Relaxed),
             reallocations: REALLOCATIONS.load(Ordering::Relaxed),
@@ -92,7 +156,8 @@ pub fn allocation_snapshot() -> AllocSnapshot {
 
 /// Global allocator wrapper that feeds the counters above.
 ///
-/// Only a dedicated profiling binary should declare this as `#[global_allocator]`.
+/// Only a dedicated profiling binary should declare this as `#[global_allocator]`
+/// and call [`mark_counting_allocator_installed`] at startup.
 #[cfg(feature = "profiling")]
 pub struct CountingAllocator;
 
@@ -141,6 +206,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn feature_and_installed_allocator_are_reported_separately() {
+        let _test_guard = crate::collector::TEST_COLLECTION_LOCK.lock().unwrap();
+        assert!(allocator_feature_available());
+        assert!(!counting_allocator_installed());
+        let before = allocation_snapshot();
+        assert!(before.feature_available);
+        assert!(!before.installed);
+        assert!(!before.active());
+        assert_eq!(before.census, "none_active");
+        mark_counting_allocator_installed();
+        let after = allocation_snapshot();
+        assert!(after.installed);
+        assert!(after.active());
+        assert_eq!(after.census, "rust_global_allocator_only");
+        COUNTING_ALLOCATOR_INSTALLED.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
     fn counters_track_live_bytes() {
         // The library never installs itself as the global allocator; call the
         // wrapper directly so the test does not depend on the test harness's allocator.
@@ -170,5 +253,17 @@ mod tests {
         let after = allocation_snapshot();
         assert_eq!(after.copy_operations, before.copy_operations + 2);
         assert_eq!(after.copy_bytes, before.copy_bytes + 1236);
+        assert_eq!(after.copy_scope, "explicit_call_sites_only");
     }
+}
+
+#[cfg(all(test, not(feature = "profiling")))]
+#[test]
+fn disabled_build_does_not_claim_an_active_allocator() {
+    let snapshot = allocation_snapshot();
+    assert!(!snapshot.feature_available);
+    assert!(!snapshot.installed);
+    assert!(!snapshot.active());
+    mark_counting_allocator_installed();
+    assert!(!counting_allocator_installed());
 }

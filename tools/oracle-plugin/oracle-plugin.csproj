@@ -14,17 +14,33 @@
   <Target Name="RequireGameAssemblies" BeforeTargets="ResolveReferences" Condition="'$(SlManaged)' == ''">
     <Error Text="Set SL_MANAGED or pass -p:SlManaged to the game's Managed directory." />
   </Target>
+  <PropertyGroup>
+    <!-- The elevator/decontamination probes use pre-15.0 APIs (abstract ElevatorChamber,
+         DecontaminationController elapsed fields); skip them against 15.0 assemblies. -->
+    <DefineConstants Condition="Exists('$(SlManaged)\Northwood.SCPSL.dll')">$(DefineConstants);SLORACLE_15</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="ElevatorProbe.cs" Condition="Exists('$(SlManaged)\Northwood.SCPSL.dll')" />
+    <Compile Remove="DecontaminationProbe.cs" Condition="Exists('$(SlManaged)\Northwood.SCPSL.dll')" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net48" Version="1.0.3" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup>
-    <Reference Include="Assembly-CSharp" HintPath="$(SlManaged)\Assembly-CSharp.dll" Private="false" />
+    <!-- 15.0 moved the game code from Assembly-CSharp into Northwood.SCPSL. -->
+    <Reference Include="Northwood.SCPSL" HintPath="$(SlManaged)\Northwood.SCPSL.dll" Private="false" />
+    <!-- 15.0 moved MEC (Timing) from Assembly-CSharp-firstpass into DigitalDust. -->
+    <Reference Include="DigitalDust" HintPath="$(SlManaged)\DigitalDust.dll" Private="false" />
+    <!-- 15.0 moved GameCore.Version into Northwood.Versioning. -->
+    <Reference Include="Northwood.Versioning" HintPath="$(SlManaged)\Northwood.Versioning.dll" Private="false" Condition="Exists('$(SlManaged)\Northwood.Versioning.dll')" />
     <Reference Include="Assembly-CSharp-firstpass" HintPath="$(SlManaged)\Assembly-CSharp-firstpass.dll" Private="false" />
+    <Reference Include="CommandSystem.Core" HintPath="$(SlManaged)\CommandSystem.Core.dll" Private="false" />
     <Reference Include="LabApi" HintPath="$(SlManaged)\LabApi.dll" Private="false" />
     <Reference Include="Mirror" HintPath="$(SlManaged)\Mirror.dll" Private="false" />
     <Reference Include="Pooling" HintPath="$(SlManaged)\Pooling.dll" Private="false" />
     <Reference Include="UnityEngine.CoreModule" HintPath="$(SlManaged)\UnityEngine.CoreModule.dll" Private="false" />
     <Reference Include="UnityEngine.AnimationModule" HintPath="$(SlManaged)\UnityEngine.AnimationModule.dll" Private="false" />
+    <Reference Include="UnityEngine.AudioModule" HintPath="$(SlManaged)\UnityEngine.AudioModule.dll" Private="false" />
     <Reference Include="UnityEngine.PhysicsModule" HintPath="$(SlManaged)\UnityEngine.PhysicsModule.dll" Private="false" />
     <Reference Include="netstandard" HintPath="$(SlManaged)\netstandard.dll" Private="false" />
   </ItemGroup>

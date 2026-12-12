@@ -53,6 +53,27 @@ impl Stack {
 }
 
 impl Bvh {
+    /// Recompute node bounds without changing leaf order after instance bounds expand.
+    pub(crate) fn refit(&mut self, boxes: &[Aabb]) {
+        for i in (0..self.nodes.len()).rev() {
+            let node = &self.nodes[i];
+            let bounds = if node.count > 0 {
+                let mut bounds = Aabb::EMPTY;
+                for index in node.first_or_right..node.first_or_right + node.count {
+                    if let Some(item) = boxes.get(index as usize) {
+                        bounds = bounds.union(item);
+                    }
+                }
+                bounds
+            } else {
+                self.nodes[i + 1]
+                    .bounds
+                    .union(&self.nodes[node.first_or_right as usize].bounds)
+            };
+            self.nodes[i].bounds = bounds;
+        }
+    }
+
     /// The hierarchy and the order to store the items in.
     pub fn build_ordered(boxes: &[Aabb]) -> (Self, Vec<u32>) {
         let mut order: Vec<u32> = (0..boxes.len() as u32).collect();

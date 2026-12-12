@@ -87,7 +87,7 @@ fn fixture_with_holiday(victim_role: i8, active_holiday: i32) -> Option<Fixture>
             .unwrap();
         session.on_player_added(conn);
     }
-    session.force_start(&mut world);
+    session.force_start(&mut world, 0.0);
     let mut rng = rand::thread_rng();
     for conn in [1, 2] {
         session.set_role(
@@ -443,6 +443,7 @@ fn marshmallow_kill(f: &Fixture) -> DamageHandler {
             player_id: owner.player_id,
             nickname: "owner".to_owned(),
             role: role::CLASS_D,
+            unit_name_id: 0,
         }),
         damage: 90.0,
         kind: Kind::Marshmallow,
@@ -477,6 +478,106 @@ fn marshmallow_death_of_a_human_does_not_queue_a_termination_announcement() {
             .kill(2, &handler, &f.players, &mut f.world, &mut f.server, 0.7)
     );
     assert_eq!(f.session.cassie_pending(), 0);
+}
+
+#[test]
+fn scp_death_from_universal_damage_and_warhead_queues_termination() {
+    for handler in [
+        DamageHandler::universal(1000.0, translation::FALLDOWN),
+        DamageHandler {
+            attacker: None,
+            damage: 1000.0,
+            kind: Kind::Warhead,
+        },
+    ] {
+        let Some(mut f) = fixture(role::SCP_173) else {
+            assert_ne!(
+                std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+                Ok("1"),
+                "missing extracted fixtures"
+            );
+            return;
+        };
+        assert!(
+            f.session
+                .kill(2, &handler, &f.players, &mut f.world, &mut f.server, 0.7)
+        );
+        assert_eq!(f.session.cassie_pending(), 1, "handler: {handler:?}");
+    }
+}
+
+#[test]
+fn scp_killed_by_class_d_explosion_queues_termination() {
+    let Some(mut f) = fixture(role::SCP_173) else {
+        assert_ne!(
+            std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+            Ok("1"),
+            "missing extracted fixtures"
+        );
+        return;
+    };
+    let mut handler = marshmallow_kill(&f);
+    handler.kind = Kind::Explosion {
+        force: [0.0; 3],
+        explosion_type: 0,
+    };
+    assert!(
+        f.session
+            .kill(2, &handler, &f.players, &mut f.world, &mut f.server, 0.7)
+    );
+    assert_eq!(f.session.cassie_pending(), 1);
+}
+
+#[test]
+fn scp_killed_by_foundation_explosion_queues_unit_termination() {
+    let Some(mut f) = fixture(role::SCP_173) else {
+        assert_ne!(
+            std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+            Ok("1"),
+            "missing extracted fixtures"
+        );
+        return;
+    };
+    let mut handler = marshmallow_kill(&f);
+    handler.kind = Kind::Explosion {
+        force: [0.0; 3],
+        explosion_type: 0,
+    };
+    handler.attacker.as_mut().unwrap().role = role::NTF_PRIVATE;
+    assert!(
+        f.session
+            .kill(2, &handler, &f.players, &mut f.world, &mut f.server, 0.7)
+    );
+    assert_eq!(f.session.cassie_pending(), 1);
+}
+
+#[test]
+fn scp_killed_by_scp_or_unset_explosion_attacker_queues_termination() {
+    for role in [Some(role::SCP_939), None] {
+        let Some(mut f) = fixture(role::SCP_173) else {
+            assert_ne!(
+                std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+                Ok("1"),
+                "missing extracted fixtures"
+            );
+            return;
+        };
+        let mut handler = marshmallow_kill(&f);
+        handler.kind = Kind::Explosion {
+            force: [0.0; 3],
+            explosion_type: 0,
+        };
+        if let Some(role) = role {
+            handler.attacker.as_mut().unwrap().role = role;
+        } else {
+            handler.attacker = None;
+        }
+        assert!(
+            f.session
+                .kill(2, &handler, &f.players, &mut f.world, &mut f.server, 0.7)
+        );
+        assert_eq!(f.session.cassie_pending(), 1);
+    }
 }
 
 #[test]

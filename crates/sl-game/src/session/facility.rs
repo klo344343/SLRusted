@@ -178,7 +178,16 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) -> usize {
-        self.searches.destroy_scp244_pickups(world, server, now)
+        self.searches
+            .destroy_scp244_pickups(world, server, now, &self.waypoints, |id, serial| {
+                Self::retire_pickup_state(
+                    &mut self.inventories,
+                    &mut self.lockers,
+                    &mut self.pocket_dimension,
+                    id,
+                    serial,
+                );
+            })
     }
 
     /// Flushes any `DoorOp`s queued during firearm/throwable/Micro-HID/Jailbird/SCP-079 updates
@@ -244,6 +253,12 @@ impl Session {
                 crate::doors::DoorOp::SetOpen { door, open } => {
                     doors.set_open(world, door, open);
                 }
+                crate::doors::DoorOp::PryGate { door } => {
+                    let Some(server) = server.as_deref_mut() else {
+                        continue;
+                    };
+                    doors.try_pry_gate(world, server, door, now);
+                }
                 crate::doors::DoorOp::Scp079Interact { owner, door } => {
                     let Some(server) = server.as_deref_mut() else {
                         continue;
@@ -281,7 +296,8 @@ impl Session {
         let ops = std::mem::take(&mut self.pending_door_ops);
         for op in ops {
             match op {
-                crate::doors::DoorOp::Scp079Interact { .. } => {
+                crate::doors::DoorOp::Scp079Interact { .. }
+                | crate::doors::DoorOp::PryGate { .. } => {
                     self.pending_door_ops.push(op);
                 }
                 crate::doors::DoorOp::DamageByNetId {

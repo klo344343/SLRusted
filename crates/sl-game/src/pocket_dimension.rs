@@ -168,6 +168,12 @@ impl PocketDimension {
         self.results.push((conn, ResultKind::Captured));
     }
 
+    /// Clear the old role/connection without claiming that the player died.
+    pub(crate) fn forget(&mut self, conn: ConnectionId) {
+        self.captives.remove(&conn);
+        self.inside.retain(|(player, _)| *player != conn);
+    }
+
     pub fn captive(&self, conn: ConnectionId) -> Option<Captive> {
         self.captives.get(&conn).copied()
     }
@@ -176,7 +182,7 @@ impl PocketDimension {
     pub fn take_damage_ticks(&mut self, now: f64) -> Vec<(ConnectionId, f32)> {
         let mut due = Vec::new();
         for (&conn, captive) in &mut self.captives {
-            while captive.next_damage <= now {
+            if captive.next_damage <= now {
                 due.push((conn, captive.damage));
                 captive.damage += POCKET_DAMAGE_PER_TICK;
                 captive.next_damage += POCKET_TICK_SECONDS;
@@ -253,15 +259,22 @@ impl PocketDimension {
         self.items.remove(&net_id);
     }
 
+    /// Whether a pickup is already tracked by the Pocket item manager.
+    pub fn tracks(&self, net_id: u32) -> bool {
+        self.items.contains_key(&net_id)
+    }
+
+    /// `Scp106PocketItemManager.Update` drops tracks that have left Pocket or been destroyed.
+    pub(crate) fn retain_items(&mut self, mut keep: impl FnMut(u32) -> bool) {
+        self.items.retain(|&id, _| keep(id));
+    }
+
     /// Emits a one-time warning three seconds before each recycle/return and the due action.
     pub fn take_item_actions(&mut self, now: f64) -> Vec<ItemAction> {
         let mut actions = Vec::new();
         for (&net_id, item) in &mut self.items {
             let remaining = item.trigger_time - now;
-            if (0.0..=ITEM_WARNING_SECONDS).contains(&remaining)
-                && !item.remove
-                && !item.warning_sent
-            {
+            if remaining <= ITEM_WARNING_SECONDS && !item.remove && !item.warning_sent {
                 item.warning_sent = true;
                 actions.push(ItemAction::Warn {
                     net_id,
@@ -354,6 +367,17 @@ mod tests {
     }
 
     #[test]
+    fn delayed_tick_does_not_burst_and_old_roles_are_forgotten() {
+        let mut pd = PocketDimension::default();
+        pd.capture(4, [0.0; 3], 10.0);
+        assert_eq!(pd.take_damage_ticks(30.0), vec![(4, 1.0)]);
+        assert_eq!(pd.take_damage_ticks(30.1), vec![(4, 1.15)]);
+        pd.forget(4);
+        assert!(pd.take_damage_ticks(31.0).is_empty());
+        assert!(!pd.is_captive(4));
+    }
+
+    #[test]
     fn extra_rare_items_are_returned_after_the_vanilla_timer_window() {
         let mut pd = PocketDimension::default();
         pd.add_item(77, 2, [20.0, 1.0, 30.0], 0.0);
@@ -368,6 +392,10 @@ mod tests {
                 position: [20.0, 1.0, 30.0]
             }
         )));
+        assert!(matches!(
+            actions.first(),
+            Some(ItemAction::Warn { net_id: 77, .. })
+        ));
         assert!(
             !actions
                 .iter()

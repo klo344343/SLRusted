@@ -12,6 +12,7 @@ fn usage() -> ! {
   protocol-replay replay --data DIR [--seed N] [--loss P] [--jitter-ms N] [--out REPORT.json] FIXTURE.json...
   protocol-replay compare HEX_A HEX_B
   protocol-replay record --data DIR [--seed N] [--seconds N] [--out FIXTURE.json]
+  protocol-replay scenario --data DIR [--binary PATH] [--out REPORT.json] SCENARIO.toml
 
 Replays allowed reference messages against the local decoders and a sans-IO server.
 Only synthetic fixtures or locally captured traffic from your own test server."
@@ -30,6 +31,7 @@ fn main() {
     let mut loss_probability = 0.0f64;
     let mut jitter_ms = 0.0f64;
     let mut out: Option<PathBuf> = None;
+    let mut binary: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut it = args[1..].iter();
     while let Some(arg) = it.next() {
@@ -60,12 +62,43 @@ fn main() {
                     .unwrap_or_else(|| usage());
             }
             "--out" => out = Some(it.next().map(PathBuf::from).unwrap_or_else(|| usage())),
+            "--binary" => binary = Some(it.next().map(PathBuf::from).unwrap_or_else(|| usage())),
             "--help" | "-h" => usage(),
             other if other.starts_with('-') => usage(),
             other => positional.push(other.to_string()),
         }
     }
     match mode {
+        "scenario" => {
+            if positional.len() != 1 {
+                usage();
+            }
+            let path = PathBuf::from(&positional[0]);
+            let scenario = sl_bot::Scenario::load(&path).unwrap_or_else(|e| {
+                eprintln!("scenario: {e}");
+                std::process::exit(2);
+            });
+            let report = sl_bot::scenario::run(&scenario, &data, binary);
+            if let Some(path) = out {
+                if path.canonicalize().ok() == PathBuf::from(&positional[0]).canonicalize().ok() {
+                    eprintln!("report must not overwrite the scenario");
+                    std::process::exit(2);
+                }
+                let json = serde_json::to_string_pretty(&report.to_json())
+                    .expect("serialize scenario report");
+                std::fs::write(path, json).unwrap_or_else(|e| {
+                    eprintln!("report write failed: {e}");
+                    std::process::exit(2);
+                });
+            }
+            eprintln!(
+                "{} {} ({} steps; offline sl-bot, not an original client)",
+                if report.ok { "PASS" } else { "FAIL" },
+                scenario.name,
+                report.steps.len()
+            );
+            std::process::exit(if report.ok { 0 } else { 1 });
+        }
         "replay" => {
             if positional.is_empty() {
                 usage();

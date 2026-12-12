@@ -47,14 +47,26 @@ pub enum ChannelError {
     Decrypt,
     #[error("replayed message (counter {got} <= {last})")]
     Replay { got: u32, last: u32 },
+    #[error("encrypted channel counter exhausted; reconnect to establish a new channel")]
+    Exhausted,
 }
 
 /// One side of a player's encrypted channel.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct EncryptedChannel {
     key: Option<[u8; 32]>,
     tx_counter: u32,
     rx_counter: u32,
+}
+
+impl std::fmt::Debug for EncryptedChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedChannel")
+            .field("has_key", &self.key.is_some())
+            .field("tx_counter", &self.tx_counter)
+            .field("rx_counter", &self.rx_counter)
+            .finish()
+    }
 }
 
 impl EncryptedChannel {
@@ -66,6 +78,10 @@ impl EncryptedChannel {
 
     pub fn has_key(&self) -> bool {
         self.key.is_some()
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.has_key() && (self.tx_counter == u32::MAX || self.rx_counter == u32::MAX)
     }
 
     /// The AES key, for the `enkey` debug command (`enable_crypto_debug` gates it).
@@ -81,6 +97,9 @@ impl EncryptedChannel {
     ) -> Result<(SecurityLevel, Vec<u8>), ChannelError> {
         if channel.requires_encryption() && self.key.is_none() {
             return Err(ChannelError::NoKey);
+        }
+        if self.exhausted() {
+            return Err(ChannelError::Exhausted);
         }
         if self.tx_counter == u32::MAX {
             self.tx_counter = 0;
@@ -123,8 +142,8 @@ impl EncryptedChannel {
             }
             return Ok((channel, plain[5..].to_vec()));
         }
-        if self.rx_counter == u32::MAX {
-            self.rx_counter = 0;
+        if self.exhausted() {
+            return Err(ChannelError::Exhausted);
         }
         if counter <= self.rx_counter {
             return Err(ChannelError::Replay {
@@ -168,6 +187,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_encrypted_counter_requires_a_fresh_channel() {
+        let mut sender = EncryptedChannel::default();
+        let mut receiver = EncryptedChannel::default();
+        sender.set_key([7; 32]);
+        receiver.set_key([7; 32]);
+        sender.tx_counter = u32::MAX - 1;
+        receiver.rx_counter = u32::MAX - 1;
+        let (level, final_packet) = sender.pack(Channel::RemoteAdmin, b"last").unwrap();
+        assert_eq!(receiver.unpack(level, &final_packet).unwrap().1, b"last");
+        assert!(receiver.exhausted());
+        assert_eq!(
+            sender.pack(Channel::RemoteAdmin, b"next"),
+            Err(ChannelError::Exhausted)
+        );
+    }
+
+    #[test]
+    fn debug_does_not_expose_the_channel_key() {
+        let mut channel = EncryptedChannel::default();
+        channel.set_key([42; 32]);
+        let debug = format!("{channel:?}");
+        assert!(debug.contains("has_key: true"));
+        assert!(!debug.contains("42"));
+    }
+
+    #[test]
     fn encrypted_round_trip_and_replay() {
         let (mut server, mut client) = (EncryptedChannel::default(), EncryptedChannel::default());
         assert_eq!(
@@ -184,6 +229,25 @@ mod tests {
         );
         assert!(matches!(
             client.unpack(level, &data),
+            Err(ChannelError::Replay { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_ciphertext_does_not_advance_the_receive_counter() {
+        let (mut sender, mut receiver) = (EncryptedChannel::default(), EncryptedChannel::default());
+        sender.set_key([7; 32]);
+        receiver.set_key([7; 32]);
+        let (level, packet) = sender.pack(Channel::RemoteAdmin, b"command").unwrap();
+        let mut tampered = packet.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            receiver.unpack(level, &tampered),
+            Err(ChannelError::Decrypt)
+        );
+        assert_eq!(receiver.unpack(level, &packet).unwrap().1, b"command");
+        assert!(matches!(
+            receiver.unpack(level, &packet),
             Err(ChannelError::Replay { .. })
         ));
     }

@@ -114,7 +114,12 @@ impl Session {
         if outcome.hit_player {
             let mut w = NetworkWriter::new();
             write_hitmarker(&mut w, 1.0);
-            server.send_packed(owner, &pack(self.hitmarker_id, w.as_bytes()), RELIABLE, now);
+            server.send_packed(
+                owner,
+                &pack(self.network.hitmarker_id, w.as_bytes()),
+                RELIABLE,
+                now,
+            );
             logs.push(format!(
                 "connection {owner} struck with SCP-1509 (serial {serial})"
             ));
@@ -173,7 +178,7 @@ impl Session {
         };
         let center = add(camera, scale(forward, HITREG_OFFSET));
         let linecast_mask = self.physics.as_ref().map(|p| {
-            p.layers
+            p.layers()
                 .mask(&["Default", "InvisibleCollider", "Fence", "Door", "Glass"])
         });
         let ff_on = self.config.friendly_fire;
@@ -243,7 +248,7 @@ impl Session {
         if !result.hit_player
             && let Some(p) = &self.physics
         {
-            let mask = p.layers.mask(&["Default", "Glass"]);
+            let mask = p.layers().mask(&["Default", "Glass"]);
             if p.raycast(camera, forward, HITREG_RADIUS, mask).is_some() {
                 result.hit_wall = true;
             }
@@ -419,7 +424,7 @@ impl Session {
         let position = match (victim_position, killer_position) {
             (Some(vp), kp) => {
                 let ground = self.physics.as_ref().is_some_and(|p| {
-                    let mask = p.layers.mask(&["Default"]);
+                    let mask = p.layers().mask(&["Default"]);
                     p.raycast(vp, [0.0, -1.0, 0.0], 1.0, mask).is_some()
                 });
                 if ground { vp } else { kp.unwrap_or(vp) }
@@ -432,8 +437,7 @@ impl Session {
         self.set_role_with_flags_and_context(
             revived,
             respawn_role,
-            false,
-            false,
+            crate::roles::spawn_flags::NONE,
             players,
             world,
             server,

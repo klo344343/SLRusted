@@ -17,19 +17,44 @@ sl-config = { path = "../sl-config" }
 sl-console = { path = "../sl-console" }
 sl-auth = { path = "../sl-auth" }
 sl-crypto = { path = "../sl-crypto" }
+sl-dependencies = { path = "../sl-dependencies" }
 sl-game = { path = "../sl-game" }
 sl-mapgen = { path = "../sl-mapgen" }
 sl-net = { path = "../sl-net" }
+sl-multirate = { path = "../sl-multirate" }
 sl-physics = { path = "../sl-physics" }
 sl-profiling = { path = "../sl-profiling", optional = true }
 sl-proto = { path = "../sl-proto" }
+sl-scheduler = { path = "../sl-scheduler" }
+sl-worker-pool = { path = "../sl-worker-pool" }
 sl-world = { path = "../sl-world" }
 sl-metrics = { path = "../sl-metrics" }
 sl-plugin-api = { path = "../sl-plugin-api" }
+sl-telemetry = { path = "../sl-telemetry" }
 slforge-inprocess = { path = "../slforge-inprocess" }
 slforge-modules = { path = "../slforge-modules" }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
 [features]
 default = []
+# Opt-in while owner assistance and cost-based admission await isolated acceptance.
+round4-runtime-experiment = []
+round4-pool-experiment = ["sl-worker-pool/round4-runtime-experiment"]
+adaptive-fixed-experiment = ["round4-runtime-experiment"]
+rapier-parallel = ["sl-physics/rapier-parallel"]
+phase-aware-cpu-experiment = ["rapier-parallel"]
+physics-profiler = ["sl-physics/physics-profiler"]
 # Enables exact opt-in spans and report export. Normal server builds stay unaffected.
-profiling = ["dep:sl-profiling", "sl-profiling/profiling"]
+profiling = [
+    "dep:sl-profiling",
+    "sl-profiling/profiling",
+    "litenet/profiling",
+    "mirror-proto/profiling",
+    "sl-net/profiling",
+    "sl-game/profiling",
+    "sl-physics/profiling",
+    "sl-plugin-api/profiling",
+]
+network-thread-experiment = ["sl-net/network-thread-experiment"]

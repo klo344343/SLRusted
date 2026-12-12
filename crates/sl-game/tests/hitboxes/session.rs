@@ -68,7 +68,7 @@ fn hitscan_uses_locomotion_poses_and_resets_on_teleport() {
         let time = f64::from(frame) / 60.0;
         session.record_position(2, [0.0, center[1], walk * (time - now) as f32], time);
         session.simulation_now = time;
-        session.update_hitbox_motion(time);
+        session.update_hitbox_motion(time, None);
     }
     session.roles.get_mut(&2).unwrap().position = center;
     let model = session.spawnpoints.model(i32::from(role::CLASS_D)).unwrap();
@@ -89,15 +89,29 @@ fn hitscan_uses_locomotion_poses_and_resets_on_teleport() {
     );
     let height = session.camera_height(1, role::FACILITY_GUARD);
     let shooter = [origin[0], origin[1] - height, origin[2]];
+    let toy = session
+        .waypoints
+        .add_toy_waypoint(
+            shooter,
+            crate::geometry::yaw_rotation(90.0),
+            [2.0; 3],
+            10.0,
+            false,
+        )
+        .unwrap();
     assert!(session.teleport(1, shooter, &mut server, now));
+    let owner_position = session.waypoints.relative(shooter);
+    assert_eq!(owner_position.waypoint, toy);
     let shot = Shot {
         serial: 1,
         item_type: item::GUN_FSP9,
         ammo_type: item::AMMO_9,
         bullets: 1,
         backtrack: Backtrack {
-            owner_position: session.waypoints.relative(shooter),
-            owner_rotation: [0.0, 0.0, 0.0, 1.0],
+            owner_position,
+            owner_rotation: session
+                .waypoints
+                .relative_rotation(toy, [0.0, 0.0, 0.0, 1.0]),
             target: 0,
             target_position: crate::waypoints::RelativePosition::NONE,
             created: now,
@@ -115,6 +129,12 @@ fn hitscan_uses_locomotion_poses_and_resets_on_teleport() {
     assert!(after_pose < health);
 
     assert!(session.teleport(2, center, &mut server, now));
+    assert_eq!(
+        session
+            .recent_bounds(2, center, 0.4, now)
+            .closest_point([0.0, center[1], -1.0]),
+        center
+    );
     session.fire(1, &shot, &players, &mut world, &mut server, now);
     assert_eq!(session.health(2).unwrap().health, after_pose);
 
@@ -122,7 +142,7 @@ fn hitscan_uses_locomotion_poses_and_resets_on_teleport() {
         session.fpc.get_mut(&2).unwrap().grounded = grounded;
         session.record_position(2, center, now);
         session.simulation_now = now;
-        session.update_hitbox_motion(now);
+        session.update_hitbox_motion(now, None);
     };
     update_pose(&mut session, 2.0, true);
     update_pose(&mut session, 3.0, true);
@@ -144,4 +164,49 @@ fn hitscan_uses_locomotion_poses_and_resets_on_teleport() {
     assert_eq!(session.hitbox_motion[&2].mode, Mode::StandingAirborne);
     update_pose(&mut session, 7.7, true);
     assert_eq!(session.hitbox_motion[&2].mode, Mode::StandingLanding(120));
+}
+
+#[test]
+fn shooter_backtrack_uses_recent_motion_and_requires_visibility_for_forecast() {
+    use sl_physics::{Layers, PhysicsWorld, Shape, math::Affine};
+
+    let mut session = super::super::view_yaw_tests::test_session();
+    let owner = 1;
+    let now = 1.0;
+    let current = [0.0, 1.0, 0.0];
+    session.record_position(owner, [-1.0, 1.0, 0.0], 0.8);
+    session.record_position(owner, [-0.1, 1.0, 0.0], 0.95);
+    session.record_position(owner, current, now);
+
+    let wall_group = 1;
+    let wall = Affine([
+        [0.1, 0.0, 0.0, 0.25],
+        [0.0, 3.0, 0.0, 1.5],
+        [0.0, 0.0, 1.0, 0.0],
+    ]);
+    session.physics = Some(PhysicsWorld::new(
+        Layers {
+            names: vec!["Default".to_owned()],
+            collision_matrix: vec![1],
+        },
+        Vec::new(),
+        vec![(Shape::Box, wall, 0, false, wall_group, 0)],
+    ));
+
+    let camera_height = 0.8;
+    let old = session.backtrack_shooter(owner, current, camera_height, [-1.0, 1.0, 0.0], now);
+    assert_eq!(old, [-0.1, 1.0, 0.0]);
+
+    let forward = [0.5, 1.0, 0.0];
+    let blocked = session.backtrack_shooter(owner, current, camera_height, forward, now);
+    assert_eq!(blocked, current);
+
+    session
+        .physics
+        .as_mut()
+        .unwrap()
+        .set_group_enabled(wall_group, false);
+    let visible = session.backtrack_shooter(owner, current, camera_height, forward, now);
+    assert!((visible[0] - 0.3).abs() < 1e-5, "forecast {visible:?}");
+    assert_eq!(visible[1..], current[1..]);
 }

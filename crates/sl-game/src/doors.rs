@@ -4,12 +4,13 @@
 //!
 //! Permissions come from the keycard the player holds; bypass mode opens everything.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use mirror_proto::{NetworkReader, NetworkWriter, RemoteCall, function_hash};
 use sl_net::server::RELIABLE;
 use sl_net::world::World;
 use sl_net::{ConnectionId, MirrorServer};
+use sl_physics::math::Affine;
 use sl_proto::{ObjectTemplate, Schema};
 
 use crate::geometry::Vec3;
@@ -32,6 +33,7 @@ const CHECKPOINT_BEEP: &str =
     "System.Void Interactables.Interobjects.CheckpointDoor::RpcPlayDeniedBeep()";
 const CHECKPOINT_DENIED_ANIMS: &str = "System.Void Interactables.Interobjects.CheckpointDoor::PlayDeniedButtonAnims(Interactables.Interobjects.DoorUtils.DoorPermissionFlags)";
 const AIRLOCK_ALARM: &str = "System.Void Interactables.Interobjects.AirlockController::RpcAlarm()";
+const PRY_GATE: &str = "System.Void Interactables.Interobjects.PryableDoor::RpcPryGate()";
 const WALLABLE_CONNECTOR: &str = "MapGeneration.RoomConnectors.WallableSmallNodeRoomConnector";
 
 /// `DoorPermissionFlags`.
@@ -87,7 +89,7 @@ pub(crate) const MAX_DISTANCE: f32 = 2.42 * 1.4;
 
 /// `SLRUSTED_INTERACT_TRACE=1`: log why a door or locker interaction was accepted or rejected
 /// (off by default), for reproducing a client report without a debugger.
-fn interact_trace() -> bool {
+pub(crate) fn interact_trace() -> bool {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *TRACE.get_or_init(|| {
         std::env::var("SLRUSTED_INTERACT_TRACE").is_ok_and(|v| !v.is_empty() && v != "0")
@@ -147,6 +149,16 @@ pub struct DoorAnim {
     /// e.g. the SCP-914 doors), so the extracted moveable rest must be shifted back by one
     /// closed -> open delta to reach the closed pose.
     pub rest_is_open: bool,
+    native: Option<NativeDoorAnimation>,
+}
+
+#[derive(Clone, Debug)]
+struct NativeDoorAnimation {
+    curves: sl_proto::templates::DoorCompiledCurves,
+    root: Affine,
+    moveable_path: String,
+    moveable_rest: Vec3,
+    stator_rest: Vec3,
 }
 
 impl DoorAnim {
@@ -189,6 +201,14 @@ struct Door {
     cooldown: f32,
     anim_cooldown: f32,
     denied_cooldown: f32,
+    /// `PryableDoor._blockPryingMask`: lock reasons that refuse a pry attempt.
+    pry_block_mask: u16,
+    /// `PryableDoor._pryAnimDuration`: the pry cooldown and animation length.
+    pry_anim_duration: f32,
+    /// `PryableDoor._remainingPryCooldown`.
+    pry_cooldown: f32,
+    /// `PryableDoor._isBeingPried`.
+    is_being_pried: bool,
     /// Seconds since the door was last told to open, while it stays open.
     open_for: Option<f32>,
     /// Has a `DoorEventOpenerExtension`.
@@ -218,6 +238,18 @@ struct Door {
     progress: f32,
     /// The pose the animation is heading to (`TargetState`), or `None` before the first change.
     anim_target: Option<bool>,
+    playback: Option<crate::door_curves::Playback>,
+    /// SyncVar indices of the two values the idle cache watches. `None` when the prefab has no
+    /// such SyncVar (for example a non-breakable door has no `_destroyed`).
+    target_state_index: Option<usize>,
+    destroyed_index: Option<usize>,
+    /// Last encoded SyncVar bytes observed in the world. Compared by value every tick so an
+    /// external mutation through `SyncVars::set` or a direct `sync_vars` replacement is detected.
+    cached_target_bytes: Option<Vec<u8>>,
+    cached_destroyed_bytes: Option<Vec<u8>>,
+    /// Values decoded from those bytes. Kept in sync by the mutators and by `poll_sync_state`.
+    target: bool,
+    destroyed: bool,
     /// `DoorVariant._collidersActivationPending`: closing keeps the colliders triggers until
     /// `AnticheatPassageApproved` stops approving passage.
     closing_trigger: bool,
@@ -240,7 +272,9 @@ impl Door {
         if let Some(a) = &self.anim
             && self.anim_target.is_some()
         {
-            let exact = a.exact_state(self.progress);
+            let exact = self
+                .native_exact_state(a)
+                .unwrap_or_else(|| a.exact_state(self.progress));
             if target {
                 if exact > 1.0 - a.interrupt {
                     return false;
@@ -250,6 +284,9 @@ impl Door {
             }
         }
         self.anim_target = Some(target);
+        if let Some(playback) = &mut self.playback {
+            playback.begin(target);
+        }
         self.anim_cooldown = self.cooldown;
         // DoorVariant.Update: closing turns the colliders into triggers until passage is no
         // longer approved; opening clears the closing reason and keeps them solid.
@@ -262,7 +299,9 @@ impl Door {
             return 1.0;
         }
         match &self.anim {
-            Some(a) => a.exact_state(self.progress),
+            Some(a) => self
+                .native_exact_state(a)
+                .unwrap_or_else(|| a.exact_state(self.progress)),
             // No extracted motion: the target state stands in for the settled pose.
             None => {
                 if self.anim_target.unwrap_or(false) {
@@ -272,6 +311,43 @@ impl Door {
                 }
             }
         }
+    }
+
+    fn native_exact_state(&self, animation: &DoorAnim) -> Option<f32> {
+        if animation.max_dis <= animation.min_dis {
+            return None;
+        }
+        let native = animation.native.as_ref()?;
+        let playback = self.playback.as_ref()?;
+        let (source_open, source_time, target_open, target_time, weight) =
+            playback.state(&native.curves);
+        let source = if source_open {
+            &native.curves.open
+        } else {
+            &native.curves.close
+        };
+        let target = if target_open {
+            &native.curves.open
+        } else {
+            &native.curves.close
+        };
+        let motion = crate::door_curves::leaf_motion(
+            native.root,
+            &native.curves.close,
+            source,
+            source_time,
+            target,
+            target_time,
+            weight,
+            &native.moveable_path,
+        )?;
+        let moveable = motion.point(native.root.point(native.moveable_rest));
+        let stator = native.root.point(native.stator_rest);
+        let distance = (0..3).map(|i| (moveable[i] - stator[i]).abs()).sum::<f32>();
+        Some(
+            ((distance - animation.min_dis) / (animation.max_dis - animation.min_dis))
+                .clamp(0.0, 1.0),
+        )
     }
 
     /// `BasicDoor.IsConsideredOpen`.
@@ -306,13 +382,23 @@ impl Door {
             return;
         };
         if let Some(a) = &self.anim {
-            let goal = a.pose(target);
-            let duration = if target { a.open_time } else { a.close_time };
-            let step = dt / duration;
-            if self.progress < goal {
-                self.progress = (self.progress + step).min(goal);
-            } else if self.progress > goal {
-                self.progress = (self.progress - step).max(goal);
+            if let (Some(native), Some(playback)) = (&a.native, &mut self.playback) {
+                playback.advance(&native.curves, dt);
+                let (_, _, target_open, time, _) = playback.state(&native.curves);
+                self.progress = if target_open {
+                    time.clamp(0.0, 1.0)
+                } else {
+                    1.0 - time.clamp(0.0, 1.0)
+                };
+            } else {
+                let goal = a.pose(target);
+                let duration = if target { a.open_time } else { a.close_time };
+                let step = dt / duration;
+                if self.progress < goal {
+                    self.progress = (self.progress + step).min(goal);
+                } else if self.progress > goal {
+                    self.progress = (self.progress - step).max(goal);
+                }
             }
         } else {
             self.progress = if target { 1.0 } else { 0.0 };
@@ -321,6 +407,36 @@ impl Door {
         if self.closing_trigger && !self.passage_approved(false) {
             self.closing_trigger = false;
         }
+    }
+
+    /// Whether `Update` still has animation work for this door. Timers are advanced for every
+    /// door in `Doors::update`, so a settled door only has to skip `step_animation` here.
+    fn needs_update(&self) -> bool {
+        if self.destroyed {
+            // BreakableDoor.TargetStateChanged does nothing while destroyed. Ignoring the pose
+            // mismatch here prevents a destroyed closed door from staying active forever.
+            return self.anim_cooldown > 0.0
+                || self.denied_cooldown > 0.0
+                || self.pry_cooldown > 0.0
+                || self.is_being_pried;
+        }
+        let target = self.anim_target.unwrap_or(self.target);
+        let goal = self
+            .anim
+            .as_ref()
+            .map_or(if target { 1.0 } else { 0.0 }, |a| a.pose(target));
+        self.anim_cooldown > 0.0
+            || self.denied_cooldown > 0.0
+            || self.pry_cooldown > 0.0
+            || self.is_being_pried
+            || self.anim_pending
+            || self.closing_trigger
+            || self.anim_target != Some(self.target)
+            || self.progress != goal
+            || self
+                .playback
+                .as_ref()
+                .is_some_and(|p| !p.settled_at_target())
     }
 
     /// Whether the door's colliders are triggers right now (`DoorVariant.SetColliders`).
@@ -350,6 +466,23 @@ struct BlastDoorAnim {
     open_time: f32,
     close_time: f32,
     panels: Vec<PanelMotion>,
+}
+
+/// A `PryableDoor` named by a `WriteNetworkBehaviour` command payload. The command is validated
+/// against the server's door state before the pry is allowed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PryableGate {
+    pub net_id: u32,
+    pub component: u8,
+    /// `DoorVariant.transform.position`.
+    pub position: [f32; 3],
+    /// `NetworkTargetState` (`TargetState`).
+    pub target_state: bool,
+    /// `BasicDoor.GetExactState()` at this instant.
+    pub exact_state: f32,
+    /// `PryableDoor.TryPryGate` would accept this door right now: its block mask allows the
+    /// interaction and neither its pry nor animation cooldown is running.
+    pub can_pry: bool,
 }
 
 /// A door as the Remote Admin door commands see it (`DoorVariant.AllDoors`).
@@ -474,6 +607,11 @@ pub struct Doors {
     templates: HashMap<u32, ObjectTemplate>,
     checkpoints: HashMap<(u32, usize), Checkpoint>,
     hash: u16,
+    /// How many animation visits `update` has performed. Diagnostic for the idle regression test.
+    door_update_steps: u64,
+    /// Doors with pending animation work. Sorted by `(net_id, component)` so physics writes keep
+    /// the same stable order as `Session::sync_door_physics`.
+    active_doors: BTreeSet<(u32, usize)>,
     /// Door objects whose `TargetState` changed since `take_changed`.
     changed: Vec<u32>,
     /// The two leaf identities of an airlock; parent copies share the same scene components.
@@ -573,6 +711,10 @@ pub enum DoorOp {
         owner: ConnectionId,
         door: u32,
     },
+    /// `PryableDoor.TryPryGate`: start the pry animation and the door's pry cooldown.
+    PryGate {
+        door: (u32, usize),
+    },
 }
 
 fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
@@ -642,13 +784,16 @@ fn interrupt_of(schema: &Schema, script: &str) -> f32 {
 /// Builds the world-space animation model from the extracted identity-root-space data.
 /// `spawn_open` is the serialized initial `TargetState`: the authored pose is the open pose for
 /// doors that spawn open (SCP-914), so the moveable rest is shifted back to the closed pose.
+#[allow(clippy::too_many_arguments)]
 fn build_anim(
     schema: &Schema,
     script: &str,
     d: &sl_proto::templates::DoorData,
+    world_position: [f32; 3],
     world_rotation: [f32; 4],
     world_scale: [f32; 3],
     spawn_open: bool,
+    native_lcz: bool,
 ) -> Option<DoorAnim> {
     let a = d.animation.as_ref()?;
     let rot = |v: [f32; 3]| world_delta(world_rotation, world_scale, v);
@@ -671,6 +816,27 @@ fn build_anim(
         max_dis: state.max_dis,
         interrupt: interrupt_of(schema, script),
         rest_is_open: spawn_open,
+        native: if native_lcz && !spawn_open {
+            a.compiled_curves.as_ref().and_then(|curves| {
+                let path = &state.moveable;
+                let supported = [&curves.open, &curves.close].iter().all(|clip| {
+                    a.panels.iter().all(|panel| {
+                        crate::door_curves::position(clip, &panel.path, 0.0).is_some()
+                            && crate::door_curves::rotation(clip, &panel.path, 0.0).is_some()
+                    })
+                });
+                supported.then(|| NativeDoorAnimation {
+                    curves: curves.clone(),
+                    root: Affine::from_pose(world_position, world_rotation)
+                        .then(&Affine::scaling(world_scale)),
+                    moveable_path: path.clone(),
+                    moveable_rest: state.moveable_rest,
+                    stator_rest: state.stator_rest,
+                })
+            })
+        } else {
+            None
+        },
     })
 }
 
@@ -696,6 +862,8 @@ impl Doors {
             templates: HashMap::new(),
             checkpoints: HashMap::new(),
             hash: function_hash(CMD_SERVER_INTERACT),
+            door_update_steps: 0,
+            active_doors: BTreeSet::new(),
             changed: Vec::new(),
             airlocks: Vec::new(),
             names: HashMap::new(),
@@ -876,18 +1044,34 @@ impl Doors {
             any = true;
             // `BasicDoor.Start` applies the serialized TargetState to the Animator immediately,
             // so a door spawns settled at its initial pose (no opening animation on spawn).
-            let initial_open = b
-                .sync_var_index("TargetState")
-                .and_then(|idx| b.state.sync_vars.get(idx).first().copied())
-                .is_some_and(|v| v != 0);
+            let target_state_index = b.sync_var_index("TargetState");
+            let destroyed_index = b.sync_var_index("_destroyed");
+            let cached_target_bytes = target_state_index
+                .filter(|&idx| idx < b.state.sync_vars.len())
+                .map(|idx| b.state.sync_vars.get(idx).to_vec());
+            let cached_destroyed_bytes = destroyed_index
+                .filter(|&idx| idx < b.state.sync_vars.len())
+                .map(|idx| b.state.sync_vars.get(idx).to_vec());
+            let initial_open = cached_target_bytes
+                .as_deref()
+                .is_some_and(|bytes| bytes.first().is_some_and(|v| *v != 0));
+            let initial_destroyed = cached_destroyed_bytes
+                .as_deref()
+                .is_some_and(|bytes| bytes.first() == Some(&1));
             let anim = build_anim(
                 &self.schema,
                 &b.script,
                 d,
+                world_position,
                 world_rotation,
                 t.local_scale,
                 initial_open,
+                t.object == "LCZ BreakableDoor",
             );
+            let playback = anim
+                .as_ref()
+                .and_then(|a| a.native.as_ref())
+                .map(|_| crate::door_curves::Playback::settled(initial_open));
             self.doors.insert(
                 (net_id, i),
                 Door {
@@ -897,6 +1081,10 @@ impl Doors {
                     cooldown: d.cooldown,
                     anim_cooldown: 0.0,
                     denied_cooldown: 0.0,
+                    pry_block_mask: d.pry_block_mask,
+                    pry_anim_duration: d.pry_anim_duration,
+                    pry_cooldown: 0.0,
+                    is_being_pried: false,
                     open_for: initial_open.then_some(f32::INFINITY),
                     event_opener: d.event_opener,
                     bypass_2176: d.bypass_2176,
@@ -916,6 +1104,13 @@ impl Doors {
                     spawn_open: initial_open,
                     progress: if initial_open { 1.0 } else { 0.0 },
                     anim_target: Some(initial_open),
+                    playback,
+                    target_state_index,
+                    destroyed_index,
+                    cached_target_bytes,
+                    cached_destroyed_bytes,
+                    target: initial_open,
+                    destroyed: initial_destroyed,
                     closing_trigger: false,
                     anim_pending: false,
                 },
@@ -993,6 +1188,14 @@ impl Doors {
             let offset = rotate(world_rotation, scaled);
             std::array::from_fn(|k| world_position[k] + offset[k])
         };
+        let collider_id = |c: &sl_proto::templates::ColliderData| {
+            c.elevator_panel
+                .as_ref()
+                .filter(|panel| !panel.internal)
+                .map_or(c.collider_id, |panel| {
+                    crate::elevators::exterior_panel_id(world_point(panel.position)[1])
+                })
+        };
         let colliders = t
             .colliders
             .iter()
@@ -1003,7 +1206,7 @@ impl Doors {
                         && b.path.rsplit('/').next() == Some(target.object.as_str())
                 })?;
                 Some(Collider {
-                    id: c.collider_id,
+                    id: collider_id(c),
                     component,
                     point: world_point(c.point),
                 })
@@ -1016,7 +1219,7 @@ impl Doors {
             .filter_map(|c| {
                 let target = c.target.as_ref()?;
                 Some(InteractCollider {
-                    id: c.collider_id,
+                    id: collider_id(c),
                     script: target.script.clone(),
                     object: target.object.clone(),
                     point: world_point(c.point),
@@ -1145,11 +1348,8 @@ impl Doors {
             self.changed.push(key.0);
         }
         // The broken door's panels are gone: the pose reads fully open and nothing triggers.
-        if let Some(d) = self.doors.get_mut(&key) {
-            d.progress = d.anim.as_ref().map_or(1.0, |a| a.pose(true));
-            d.closing_trigger = false;
-            d.anim_pending = false;
-        }
+        // `poll_sync_state` mirrors the byte into the cache and applies exactly those rules.
+        self.poll_sync_state(world, key);
         for airlock in &mut self.airlocks {
             if airlock.doors.iter().flatten().any(|&door| door == key) {
                 airlock.disabled = true;
@@ -1219,16 +1419,9 @@ impl Doors {
             self.changed.push(key.0);
         }
         self.remaining_health.insert(key, max_health);
-        // The repaired door returns to its target pose; a closing target re-arms the trigger
-        // phase through the next animation application.
-        if let Some(d) = self.doors.get_mut(&key) {
-            let target = d.anim_target.unwrap_or(false);
-            d.progress = d
-                .anim
-                .as_ref()
-                .map_or(if target { 1.0 } else { 0.0 }, |a| a.pose(target));
-            d.closing_trigger = false;
-        }
+        // The repaired door returns to its target pose; a target that was ignored while broken
+        // is retried by `poll_sync_state` re-arming `anim_pending`.
+        self.poll_sync_state(world, key);
     }
 
     /// Damage the root `IDamageableDoor` component on `net_id` (used by physics collider `owner`
@@ -1498,7 +1691,122 @@ impl Doors {
     /// The world point the server verifies an interact collider against, when the collider is
     /// registered by the door it targets (diagnostics and tests).
     pub fn interaction_point(&self, net_id: u32, collider_id: u8) -> Option<[f32; 3]> {
-        self.colliders_by_door.get(&(net_id, collider_id)).copied()
+        self.colliders_by_door
+            .get(&(net_id, collider_id))
+            .copied()
+            .or_else(|| {
+                self.colliders
+                    .get(&net_id)?
+                    .iter()
+                    .find(|c| c.id == collider_id)
+                    .map(|c| c.point)
+            })
+    }
+
+    pub(crate) fn nearest_interaction_id(&self, net_id: u32, player: [f32; 3]) -> Option<u8> {
+        self.colliders_by_door
+            .iter()
+            .filter_map(|(&(owner, id), &point)| (owner == net_id).then_some((id, point)))
+            .chain(
+                self.colliders
+                    .get(&net_id)
+                    .into_iter()
+                    .flatten()
+                    .map(|c| (c.id, c.point)),
+            )
+            .min_by(|a, b| {
+                crate::geometry::sqr_distance(player, a.1)
+                    .total_cmp(&crate::geometry::sqr_distance(player, b.1))
+            })
+            .map(|(id, _)| id)
+    }
+
+    /// Reads the `(net id, component)` written by `NetworkWriterExtensions.WriteNetworkBehaviour`.
+    /// A null reference or trailing bytes are refused.
+    pub fn pry_gate_ref(payload: &[u8]) -> Option<(u32, usize)> {
+        let mut r = NetworkReader::new(payload);
+        let net_id = r.read_u32().ok()?;
+        if net_id == 0 {
+            return None;
+        }
+        let component = r.read_u8().ok()?;
+        if r.remaining() != 0 {
+            return None;
+        }
+        Some((net_id, usize::from(component)))
+    }
+
+    /// Snapshot of a spawned `PryableDoor` for the `Scp096PrygateAbility` command and its
+    /// `TryPryGate` call. The caller holds `Session`, not `Doors`, so it validates against this.
+    pub fn pryable_gate_at(&self, world: &World, key: (u32, usize)) -> Option<PryableGate> {
+        let door = self.doors.get(&key)?;
+        let behaviour = self.templates.get(&key.0)?.behaviours.get(key.1)?;
+        if !self
+            .schema
+            .hierarchy(&behaviour.script)
+            .iter()
+            .any(|c| c.name == "Interactables.Interobjects.PryableDoor")
+        {
+            return None;
+        }
+        Some(PryableGate {
+            net_id: key.0,
+            component: key.1 as u8,
+            position: door.position,
+            target_state: self.target_state(world, key),
+            exact_state: door.exact_state(self.destroyed(world, key)),
+            can_pry: self.can_pry_gate(world, key),
+        })
+    }
+
+    /// Every spawned `PryableDoor`, for the `Session` cache used by SCP-096's pry command.
+    pub fn pryable_gates<'a>(&'a self, world: &'a World) -> impl Iterator<Item = PryableGate> + 'a {
+        self.doors
+            .keys()
+            .filter_map(|&key| self.pryable_gate_at(world, key))
+    }
+
+    /// Resolve a `PryableDoor` reference written by `NetworkWriterExtensions.WriteNetworkBehaviour`
+    /// and snapshot the state `Scp096PrygateAbility.ServerProcessCmd` validates. A null reference,
+    /// a wrong component index, a non-pryable door or trailing bytes are refused.
+    pub fn pryable_gate(&self, world: &World, payload: &[u8]) -> Option<PryableGate> {
+        Self::pry_gate_ref(payload).and_then(|key| self.pryable_gate_at(world, key))
+    }
+
+    fn can_pry_gate(&self, world: &World, key: (u32, usize)) -> bool {
+        let Some(door) = self.doors.get(&key) else {
+            return false;
+        };
+        if door.pry_block_mask != 0 && self.locks_of(world, key) & door.pry_block_mask != 0 {
+            return false;
+        }
+        // PryableDoor.AllowInteracting defers to BasicDoor while its own cooldown is idle.
+        door.pry_cooldown <= 0.0 && door.anim_cooldown <= 0.0
+    }
+
+    /// `PryableDoor.TryPryGate`: check the serialized block mask and `AllowInteracting(null, 0)`,
+    /// then send `RpcPryGate` and start the door's pry cooldown.
+    pub fn try_pry_gate(
+        &mut self,
+        world: &mut World,
+        server: &mut MirrorServer,
+        key: (u32, usize),
+        now: f64,
+    ) -> bool {
+        if !self.can_pry_gate(world, key) {
+            return false;
+        }
+        let Some(door) = self.doors.get(&key) else {
+            return false;
+        };
+        let duration = door.pry_anim_duration;
+        let Some(door) = self.doors.get_mut(&key) else {
+            return false;
+        };
+        door.pry_cooldown = duration;
+        door.is_being_pried = duration > 0.0;
+        self.rpc(world, server, key, PRY_GATE, Vec::new(), now);
+        true
     }
 
     /// Doors with these permissions: net id, collider id, and verification point.
@@ -2108,6 +2416,54 @@ impl Doors {
         out
     }
 
+    /// Evaluated LCZ panel motions, when complete locally extracted native curves are available.
+    pub fn native_panel_affines(&self, net_id: u32) -> Option<Vec<(String, Affine)>> {
+        let (&key, door) = self
+            .doors
+            .iter()
+            .find(|((id, _), door)| *id == net_id && door.playback.is_some())?;
+        let anim = door.anim.as_ref()?;
+        let native = anim.native.as_ref()?;
+        let (source_open, source_time, target_open, target_time, weight) =
+            door.playback.as_ref()?.state(&native.curves);
+        let source = if source_open {
+            &native.curves.open
+        } else {
+            &native.curves.close
+        };
+        let target = if target_open {
+            &native.curves.open
+        } else {
+            &native.curves.close
+        };
+        let template = self.templates.get(&net_id)?;
+        let behaviour_path = &template.behaviours[key.1].path;
+        let prefix = match self
+            .object_paths
+            .get(&net_id)
+            .and_then(|p| p.rsplit_once('/'))
+        {
+            Some((parent, _)) => format!("{parent}/{behaviour_path}"),
+            None => behaviour_path.clone(),
+        };
+        anim.panels
+            .iter()
+            .map(|panel| {
+                let motion = crate::door_curves::leaf_motion(
+                    native.root,
+                    &native.curves.close,
+                    source,
+                    source_time,
+                    target,
+                    target_time,
+                    weight,
+                    &panel.path,
+                )?;
+                Some((format!("{prefix}/{}", panel.path), motion))
+            })
+            .collect()
+    }
+
     /// One door object's collision state for the physics world: whether its panels are triggers
     /// (closing), its animation progress, and whether the whole group is disabled (destroyed).
     /// A checkpoint combines its sub doors: the most-open leaf drives the shared panels.
@@ -2331,12 +2687,88 @@ impl Doors {
         self.doors.get(&key)?.anim.as_ref()
     }
 
+    /// Diagnostic counter: how many doors were visited for animation work by `update`.
+    pub fn door_update_steps(&self) -> u64 {
+        self.door_update_steps
+    }
+
     pub fn is_empty(&self) -> bool {
         self.doors.is_empty()
     }
 
+    /// Refresh the cached `TargetState`/`_destroyed` from encoded SyncVar bytes. Comparing bytes
+    /// rather than dirty bits covers every mutation path: the generated setters, direct writes to
+    /// the public `sync_vars` field and a full `SyncVars` replacement all change the bytes.
+    fn poll_sync_state(&mut self, world: &World, key: (u32, usize)) -> bool {
+        let indices = self
+            .doors
+            .get(&key)
+            .map(|d| (d.target_state_index, d.destroyed_index));
+        let (Some((target_index, destroyed_index)), Some(object)) = (indices, world.get(key.0))
+        else {
+            return false;
+        };
+        let Some(component) = object.components.get(key.1) else {
+            return false;
+        };
+        let vars = &component.state().sync_vars;
+        let target_bytes = target_index
+            .filter(|&i| i < vars.len())
+            .map(|i| vars.get(i));
+        let destroyed_bytes = destroyed_index
+            .filter(|&i| i < vars.len())
+            .map(|i| vars.get(i));
+        let target = target_bytes.is_some_and(|b| b.first().is_some_and(|v| *v != 0));
+        let destroyed = destroyed_bytes.is_some_and(|b| b.first() == Some(&1));
+
+        let mut woke = false;
+        if let Some(d) = self.doors.get_mut(&key) {
+            if d.cached_target_bytes.as_deref() != target_bytes {
+                d.cached_target_bytes = target_bytes.map(<[u8]>::to_vec);
+            }
+            if d.cached_destroyed_bytes.as_deref() != destroyed_bytes {
+                d.cached_destroyed_bytes = destroyed_bytes.map(<[u8]>::to_vec);
+            }
+            if d.target != target {
+                d.target = target;
+                woke = true;
+                d.open_for = target.then_some(0.0);
+                if d.anim_target != Some(target) {
+                    d.anim_pending = true;
+                }
+            }
+            if d.destroyed != destroyed {
+                d.destroyed = destroyed;
+                woke = true;
+                if destroyed {
+                    // BreakableDoor.TargetStateChanged ignores changes while destroyed.
+                    d.progress = d.anim.as_ref().map_or(1.0, |a| a.pose(true));
+                    d.closing_trigger = false;
+                    d.anim_pending = false;
+                } else {
+                    // Back from the dead: retry a target that was ignored during destruction.
+                    let pose = d.anim_target.unwrap_or(false);
+                    d.progress = d
+                        .anim
+                        .as_ref()
+                        .map_or(if pose { 1.0 } else { 0.0 }, |a| a.pose(pose));
+                    d.closing_trigger = false;
+                    if d.anim_target != Some(d.target) {
+                        d.anim_pending = true;
+                    }
+                }
+            }
+        }
+        if woke {
+            self.active_doors.insert(key);
+        }
+        woke
+    }
+
     /// Timers (`Update`): scheduled unlocks, animation and denial cooldowns.
     pub fn update(&mut self, world: &mut World, dt: f32) {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::DOORS);
         if !self.scheduled_unlocks.is_empty() {
             let mut due = Vec::new();
             self.scheduled_unlocks.retain(|&key, (remaining, flags)| {
@@ -2353,17 +2785,43 @@ impl Doors {
                 self.change_lock_of(world, key, flags, false);
             }
         }
-        let anim_keys: Vec<(u32, usize)> = self.doors.keys().copied().collect();
-        for key in anim_keys {
-            let target = self.target_state(world, key);
-            let destroyed = self.destroyed(world, key);
-            let d = self.doors.get_mut(&key).unwrap();
+        let keys: Vec<(u32, usize)> = self.doors.keys().copied().collect();
+        for key in keys {
+            self.poll_sync_state(world, key);
+            let Some(d) = self.doors.get_mut(&key) else {
+                continue;
+            };
+            // Timers keep running for every door: a cooldown or `open_for` must not freeze just
+            // because the animation has settled.
             d.anim_cooldown = (d.anim_cooldown - dt).max(0.0);
             d.denied_cooldown = (d.denied_cooldown - dt).max(0.0);
+            d.pry_cooldown = (d.pry_cooldown - dt).max(0.0);
+            if d.pry_cooldown == 0.0 {
+                d.is_being_pried = false;
+            }
             if let Some(t) = &mut d.open_for {
                 *t += dt;
             }
-            d.step_animation(dt, Some(target), destroyed);
+            if d.needs_update() {
+                self.active_doors.insert(key);
+            } else {
+                self.active_doors.remove(&key);
+            }
+        }
+        let anim_keys: Vec<(u32, usize)> = self.active_doors.iter().copied().collect();
+        for key in anim_keys {
+            self.door_update_steps += 1;
+            let Some(d) = self.doors.get_mut(&key) else {
+                self.active_doors.remove(&key);
+                continue;
+            };
+            let (target, destroyed) = (d.target, d.destroyed);
+            if !destroyed {
+                d.step_animation(dt, Some(target), destroyed);
+            }
+            if !d.needs_update() {
+                self.active_doors.remove(&key);
+            }
         }
         // `BlastDoor` has no `TargetState`: its leaves move whenever `_isOpen` differs from the
         // pose they reached. The warhead only ever shuts them (until the round restarts).
@@ -2441,21 +2899,22 @@ impl Doors {
         value: bool,
     ) {
         if self.target_state(world, (net_id, component)) == value {
+            // A no-op still has to notice an external write that changed only the cached bytes.
+            self.poll_sync_state(world, (net_id, component));
             return;
         }
         self.set_var(world, net_id, component, "TargetState", vec![value as u8]);
         if !self.changed.contains(&net_id) {
             self.changed.push(net_id);
         }
-        let destroyed = self.destroyed(world, (net_id, component));
+        self.poll_sync_state(world, (net_id, component));
         if let Some(d) = self.doors.get_mut(&(net_id, component)) {
-            d.open_for = value.then_some(0.0);
             // `BasicDoor.TargetStateChanged` defers to Update's TryApplyNewStateAnimation;
-            // applying it here matches the same-frame Update order.
-            if !d.try_apply_animation(value, destroyed) {
-                d.anim_pending = true;
-            }
+            // applying it here matches the same-frame Update order. `poll_sync_state` armed
+            // `anim_pending`; a successful application consumes it.
+            d.anim_pending = !d.try_apply_animation(value, d.destroyed);
         }
+        self.active_doors.insert((net_id, component));
     }
 
     /// `CheckpointSequenceController.UpdateSequence`.
@@ -2932,7 +3391,109 @@ fn lock_allows(locks: u16, open: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use mirror_proto::component::{ComponentState, SyncVars};
+    use sl_net::ServerConfig;
+    use sl_proto::schema::Behaviour;
+    use sl_proto::templates::{BehaviourTemplate, DoorData};
+    use sl_proto::{ObjectTemplate, Schema};
+
     use super::*;
+
+    fn test_schema() -> Arc<Schema> {
+        Arc::new(Schema {
+            game_version: None,
+            messages: Vec::new(),
+            behaviours: Vec::new(),
+            writers: HashMap::new(),
+            generated_writers: HashMap::new(),
+            status_effects: HashMap::new(),
+            central_master_key_pem: None,
+            enums: Vec::new(),
+        })
+    }
+
+    /// A synthetic `BasicDoor` with no extracted animation: one step reaches the target pose.
+    fn test_template() -> ObjectTemplate {
+        let sync_vars = vec![
+            ("TargetState".to_owned(), "bool".to_owned()),
+            ("ActiveLocks".to_owned(), "ushort".to_owned()),
+            ("_destroyed".to_owned(), "bool".to_owned()),
+        ];
+        let values = vec![vec![0], vec![0, 0], vec![0]];
+        let behaviour = BehaviourTemplate {
+            script: "TestDoor".to_owned(),
+            path: "Door".to_owned(),
+            enabled: true,
+            state: ComponentState::new(SyncVars::new(vec![3], values), 0),
+            custom_serialize: None,
+            unset: Vec::new(),
+            sync_vars,
+            effects: Vec::new(),
+            settings: HashMap::new(),
+            door: Some(DoorData {
+                max_health: Some(100.0),
+                ignored_damage_sources: 0,
+                damageable: true,
+                permissions: 0,
+                require_all: false,
+                cooldown: 1.0,
+                local_position: [0.0; 3],
+                open_loop_time: 0.0,
+                warning_time: 0.0,
+                sub_doors: Vec::new(),
+                event_opener: false,
+                bypass_2176: false,
+                ignore_lockdowns: false,
+                animation: None,
+                scp106_passable: false,
+                scp106_restrict_locked: false,
+                pry_block_mask: 0,
+                pry_anim_duration: 0.0,
+            }),
+            blast: None,
+            elevator: None,
+            airlock: None,
+            decontamination: Vec::new(),
+        };
+        ObjectTemplate {
+            scene_id: 0,
+            asset_id: 0,
+            server_only: false,
+            object: "TestDoor".to_owned(),
+            local_scale: [1.0; 3],
+            local_position: [0.0; 3],
+            local_rotation: [0.0, 0.0, 0.0, 1.0],
+            net_id_waypoint: false,
+            colliders: Vec::new(),
+            behaviours: vec![behaviour],
+        }
+    }
+
+    fn fixture() -> (Doors, World, u32, (u32, usize)) {
+        let schema = test_schema();
+        let template = test_template();
+        let mut server = sl_net::MirrorServer::new(ServerConfig::default());
+        let mut world = World::new();
+        let id = world.spawn(
+            &mut server,
+            crate::objects::instantiate(&template),
+            None,
+            0.0,
+        );
+        let mut doors = Doors::new(schema);
+        doors.add(id, &template, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        (doors, world, id, (id, 0))
+    }
+
+    /// Direct replacement of the whole `SyncVars` value: no generated setter, no dirty bit.
+    fn replace_sync_vars(world: &mut World, id: u32, target: u8, destroyed: u8) {
+        let vars = SyncVars::new(vec![3], vec![vec![target], vec![0, 0], vec![destroyed]]);
+        world.get_mut(id).unwrap().components[0]
+            .state_mut()
+            .sync_vars = vars;
+    }
 
     #[test]
     fn lock_modes() {
@@ -2945,5 +3506,253 @@ mod tests {
         assert!(lock_allows(lock::DECONT_EVACUATE, false));
         assert!(!lock_allows(lock::DECONT_EVACUATE, true));
         assert!(!lock_allows(lock::DECONT_LOCKDOWN, false));
+    }
+
+    /// A settled door must cost no animation steps on later ticks. Each legitimate state change
+    /// (target, destruction, repair) wakes it before the next update.
+    #[test]
+    fn settled_doors_skip_updates_until_a_state_change_wakes_them() {
+        let (mut doors, mut world, id, key) = fixture();
+
+        doors.update(&mut world, 10.0);
+        let settled = doors.door_update_steps();
+        assert!(doors.active_doors.is_empty());
+        for _ in 0..600 {
+            doors.update(&mut world, 1.0 / 60.0);
+        }
+        assert_eq!(
+            doors.door_update_steps(),
+            settled,
+            "a settled door must not be stepped on idle ticks"
+        );
+
+        doors.set_open(&mut world, id, true);
+        assert!(
+            doors.active_doors.contains(&key),
+            "TargetState must wake the door"
+        );
+        assert_eq!(doors.target_states(&world, id), vec![true]);
+        doors.update(&mut world, 10.0);
+        let after_target = doors.door_update_steps();
+        assert!(after_target > settled);
+        for _ in 0..600 {
+            doors.update(&mut world, 1.0 / 60.0);
+        }
+        assert_eq!(doors.door_update_steps(), after_target);
+
+        assert_eq!(
+            doors.apply_damage(&mut world, id, 0, 100.0, damage_type::PARTICLE_DISRUPTOR),
+            DoorDamageResult::Destroyed
+        );
+        assert!(
+            doors.active_doors.contains(&key),
+            "destruction must wake the door"
+        );
+        doors.update(&mut world, 10.0);
+        assert!(
+            doors.active_doors.is_empty(),
+            "a destroyed door settles too"
+        );
+
+        assert!(doors.repair(&mut world, id, 0));
+        assert!(
+            doors.active_doors.contains(&key),
+            "repair must wake the door"
+        );
+        doors.update(&mut world, 10.0);
+        assert!(doors.active_doors.is_empty());
+    }
+
+    /// Cached `TargetState`/`_destroyed` must follow every public mutation.
+    #[test]
+    fn cached_door_state_follows_the_network_state() {
+        let (mut doors, mut world, id, key) = fixture();
+
+        assert!(!doors.doors[&key].target);
+        assert!(!doors.doors[&key].destroyed);
+        doors.set_open(&mut world, id, true);
+        assert!(doors.doors[&key].target);
+        assert!(doors.target_state(&world, key));
+        assert_eq!(doors.take_changed(&world), vec![(id, true)]);
+
+        doors.apply_damage(&mut world, id, 0, 100.0, damage_type::WEAPON);
+        assert!(doors.doors[&key].destroyed);
+        assert!(doors.destroyed(&world, key));
+        assert_eq!(doors.take_changed(&world), vec![(id, true)]);
+
+        doors.repair(&mut world, id, 0);
+        assert!(!doors.doors[&key].destroyed);
+        assert!(!doors.destroyed(&world, key));
+        assert_eq!(doors.take_changed(&world), vec![(id, true)]);
+    }
+
+    /// A destroyed closed door has a pose mismatch (broken panels read fully open) but no
+    /// animation work to do. Treating that mismatch as pending would keep it active forever.
+    #[test]
+    fn destroyed_closed_door_does_not_stay_active() {
+        let (mut doors, mut world, id, key) = fixture();
+        assert_eq!(
+            doors.apply_damage(&mut world, id, 0, 100.0, damage_type::WEAPON),
+            DoorDamageResult::Destroyed
+        );
+        doors.update(&mut world, 10.0);
+        let settled = doors.door_update_steps();
+        assert!(doors.active_doors.is_empty());
+        for _ in 0..600 {
+            doors.update(&mut world, 1.0 / 60.0);
+        }
+        assert_eq!(doors.door_update_steps(), settled);
+        assert!(!doors.doors[&key].closing_trigger);
+    }
+
+    /// External SyncVar writes must wake a settled door. Replacing the whole `SyncVars` value
+    /// bypasses dirty bits, so only byte polling can see it.
+    #[test]
+    fn external_door_syncvar_changes_wake_the_cache() {
+        let (mut doors, mut world, id, key) = fixture();
+        doors.update(&mut world, 10.0);
+        let settled = doors.door_update_steps();
+
+        replace_sync_vars(&mut world, id, 1, 0);
+        doors.update(&mut world, 0.1);
+        assert!(doors.doors[&key].target);
+        assert_eq!(doors.target_states(&world, id), vec![true]);
+        assert!(doors.door_update_steps() > settled);
+        for _ in 0..600 {
+            doors.update(&mut world, 1.0 / 60.0);
+        }
+        assert!(doors.active_doors.is_empty());
+
+        // A closed door ignores a target change while broken; the external repair must retry it.
+        let (mut doors, mut world, id, key) = fixture();
+        doors.update(&mut world, 10.0);
+        replace_sync_vars(&mut world, id, 0, 1);
+        doors.update(&mut world, 0.1);
+        assert!(doors.doors[&key].destroyed);
+        assert!(!doors.physics_state(&world, id).enabled);
+        replace_sync_vars(&mut world, id, 1, 1);
+        doors.update(&mut world, 0.1);
+        assert!(doors.doors[&key].target);
+        assert_eq!(doors.doors[&key].anim_target, Some(false));
+        let before_repair = doors.door_update_steps();
+        replace_sync_vars(&mut world, id, 1, 0);
+        doors.update(&mut world, 0.1);
+        assert!(!doors.doors[&key].destroyed);
+        assert_eq!(doors.doors[&key].anim_target, Some(true));
+        assert!(doors.door_update_steps() > before_repair);
+    }
+
+    /// A schema that lets `pryable_gate` resolve a `PryableDoor` component by class chain.
+    fn pryable_schema() -> Arc<Schema> {
+        let behaviour = |name: &str, base: Option<&str>| Behaviour {
+            name: name.to_owned(),
+            base: base.map(str::to_owned),
+            is_abstract: false,
+            overrides_on_serialize: false,
+            overrides_serialize_sync_vars: false,
+            sync_vars: Vec::new(),
+            sync_objects: Vec::new(),
+            remote_calls: Vec::new(),
+        };
+        Arc::new(Schema {
+            game_version: None,
+            messages: Vec::new(),
+            behaviours: vec![
+                behaviour("Mirror.NetworkBehaviour", None),
+                behaviour(
+                    "Interactables.Interobjects.BasicDoor",
+                    Some("Mirror.NetworkBehaviour"),
+                ),
+                behaviour(
+                    "Interactables.Interobjects.PryableDoor",
+                    Some("Interactables.Interobjects.BasicDoor"),
+                ),
+            ],
+            writers: HashMap::new(),
+            generated_writers: HashMap::new(),
+            status_effects: HashMap::new(),
+            central_master_key_pem: None,
+            enums: Vec::new(),
+        })
+    }
+
+    /// `PryableDoor.TryPryGate`: the serialized block mask and the two cooldowns both refuse.
+    #[test]
+    fn pry_gate_respects_the_block_mask_and_cooldown() {
+        let (mut doors, mut world, _id, key) = fixture();
+        let mut server = sl_net::MirrorServer::new(sl_net::ServerConfig::default());
+        doors.doors.get_mut(&key).unwrap().pry_anim_duration = 2.0;
+
+        assert!(doors.try_pry_gate(&mut world, &mut server, key, 1.0));
+        assert!(doors.doors[&key].is_being_pried);
+        assert_eq!(doors.doors[&key].pry_cooldown, 2.0);
+        assert!(!doors.try_pry_gate(&mut world, &mut server, key, 1.1));
+
+        doors.update(&mut world, 2.0);
+        assert_eq!(doors.doors[&key].pry_cooldown, 0.0);
+        assert!(!doors.doors[&key].is_being_pried);
+        assert!(doors.try_pry_gate(&mut world, &mut server, key, 3.1));
+
+        let (mut doors, mut world, _id, key) = fixture();
+        let mut server = sl_net::MirrorServer::new(sl_net::ServerConfig::default());
+        doors.doors.get_mut(&key).unwrap().pry_block_mask = lock::WARHEAD;
+        doors.change_lock_of(&mut world, key, lock::WARHEAD, true);
+        assert!(!doors.try_pry_gate(&mut world, &mut server, key, 1.0));
+    }
+
+    /// A `WriteNetworkBehaviour` payload must name a live pryable door exactly.
+    #[test]
+    fn pryable_gate_validates_the_network_behaviour_reference() {
+        let schema = pryable_schema();
+        let template = test_template();
+        let mut server = sl_net::MirrorServer::new(sl_net::ServerConfig::default());
+        let mut world = World::new();
+        let id = world.spawn(
+            &mut server,
+            crate::objects::instantiate(&template),
+            None,
+            0.0,
+        );
+        let mut doors = Doors::new(schema);
+        doors.add(id, &template, [1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]);
+
+        let mut w = NetworkWriter::new();
+        w.write_u32(id).write_u8(0);
+        let payload = w.into_bytes();
+        assert!(
+            doors.pryable_gate(&world, &payload).is_none(),
+            "not a PryableDoor"
+        );
+
+        let mut pry_template = template.clone();
+        pry_template.behaviours[0].script = "Interactables.Interobjects.PryableDoor".to_owned();
+        let mut doors = Doors::new(pryable_schema());
+        doors.add(id, &pry_template, [1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]);
+        doors.doors.get_mut(&(id, 0)).unwrap().pry_anim_duration = 2.0;
+        let gate = doors.pryable_gate(&world, &payload).unwrap();
+        assert_eq!(gate.net_id, id);
+        assert_eq!(gate.position, [1.0, 2.0, 3.0]);
+        assert!(!gate.target_state);
+        assert_eq!(gate.exact_state, 0.0);
+        assert!(gate.can_pry);
+        assert!(doors.pryable_gates(&world).eq([gate]));
+
+        assert!(doors.try_pry_gate(&mut world, &mut server, (id, 0), 1.0));
+        assert!(!doors.pryable_gate_at(&world, (id, 0)).unwrap().can_pry);
+        doors.update(&mut world, 3.0);
+        assert!(doors.pryable_gate_at(&world, (id, 0)).unwrap().can_pry);
+        doors.doors.get_mut(&(id, 0)).unwrap().pry_block_mask = lock::WARHEAD;
+        doors.change_lock_of(&mut world, (id, 0), lock::WARHEAD, true);
+        assert!(!doors.pryable_gate_at(&world, (id, 0)).unwrap().can_pry);
+
+        let mut wrong = NetworkWriter::new();
+        wrong.write_u32(id).write_u8(1);
+        assert!(doors.pryable_gate(&world, wrong.as_bytes()).is_none());
+        let mut null = NetworkWriter::new();
+        null.write_u32(0);
+        assert!(doors.pryable_gate(&world, null.as_bytes()).is_none());
+        let mut trailing = NetworkWriter::new();
+        trailing.write_u32(id).write_u8(0).write_u8(0);
+        assert!(doors.pryable_gate(&world, trailing.as_bytes()).is_none());
     }
 }

@@ -19,47 +19,56 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mirror_proto::message_id;
 use rand::{SeedableRng, rngs::StdRng};
-use sl_game::collision::{Extras, build_collisions};
+use sl_game::collision::{Extras, build_collisions_with_executor};
 use sl_game::doors::{Doors, Interactor};
 use sl_game::elevators::{ElevatorData, Elevators};
 use sl_game::fpc::SyncData;
-use sl_game::inventory::{Inventories, ItemData};
+use sl_game::inventory::{Inventories, ItemData, item};
 use sl_game::map::{apply_spawn_state, map_objects};
 use sl_game::player::{PlayerConfig, PlayerFactory};
 use sl_game::players::Players;
 use sl_game::roles::role;
-use sl_game::session::{Session, SessionConfig};
+use sl_game::session::{GameplayPreparation, Session, SessionConfig};
 use sl_game::spawnpoints::{HumanRoleData, RoleSpawnpoints};
 use sl_game::waypoints::Waypoints;
+
+#[path = "session_stress/mod.rs"]
+mod stress;
 use sl_mapgen::pickups::{PickupSource, SpawnedPickup};
 use sl_mapgen::{MapGenData, MapGenerator};
 use sl_metrics::{Histogram, Metrics, Probe};
 use sl_net::world::World;
 use sl_net::{ConnectionId, MirrorServer, ServerConfig};
 use sl_physics::data::ColliderFile;
+use sl_physics::dynamics::{PhysicsExecutor, PhysicsMode};
 use sl_proto::{Schema, Templates};
 
 const SEED: i32 = 12345;
 const ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-struct Args {
+pub(crate) struct Args {
     players: usize,
     ticks: usize,
     pickups: usize,
     physics: bool,
+    crouch: bool,
     scenario: String,
-    tickrate: u32,
+    stress: stress::Settings,
+    pub(crate) tickrate: u32,
 }
 
 impl Args {
-    fn parse() -> Result<Self, String> {
+    pub(crate) fn parse() -> Result<Self, String> {
         let mut a = Self {
             players: 10,
             ticks: 1200,
             pickups: 0,
             physics: false,
+            crouch: false,
             scenario: "session".into(),
+            stress: stress::Settings::default(),
             tickrate: 60,
         };
         let mut it = std::env::args().skip(1);
@@ -71,18 +80,46 @@ impl Args {
                 "--pickups" => a.pickups = value()?.parse().map_err(|e| format!("{e}"))?,
                 "--tickrate" => a.tickrate = value()?.parse().map_err(|e| format!("{e}"))?,
                 "--scenario" => a.scenario = value()?,
+                "--dummies" => {
+                    a.stress.dummies = value()?.parse::<usize>().map_err(|e| e.to_string())?
+                }
+                "--scp018" => {
+                    a.stress.scp018 = value()?.parse::<usize>().map_err(|e| e.to_string())?
+                }
+                "--he" => a.stress.he = value()?.parse::<usize>().map_err(|e| e.to_string())?,
+                "--settle-ticks" => {
+                    a.stress.settle = value()?.parse::<usize>().map_err(|e| e.to_string())?
+                }
+                "--recovery-ticks" => {
+                    a.stress.recovery = value()?.parse::<usize>().map_err(|e| e.to_string())?
+                }
+                "--dense" => a.stress.dense = true,
+                "--rapier-counters" => a.stress.rapier_counters = true,
+                "--shooters" => {
+                    a.stress.shooters = value()?.parse::<usize>().map_err(|e| e.to_string())?
+                }
+                "--gun" => a.stress.gun = value()?,
+                "--scp1853" => {
+                    a.stress.scp1853 = value()?.parse::<usize>().map_err(|e| e.to_string())?
+                }
                 "--physics" => a.physics = true,
+                "--crouch" => a.crouch = true,
                 other => return Err(format!("unknown argument {other}")),
             }
         }
         if !matches!(
             a.scenario.as_str(),
-            "session" | "doors" | "elevator" | "restart"
+            "session" | "doors" | "elevator" | "restart" | "stress"
         ) {
-            return Err("--scenario must be session|doors|elevator|restart".into());
+            return Err("--scenario must be session|doors|elevator|restart|stress".into());
         }
         if a.ticks == 0 || a.tickrate == 0 {
             return Err("--ticks and --tickrate must be positive".into());
+        }
+        if a.scenario == "stress" {
+            a.stress.validate(&a)?;
+        } else if a.stress != stress::Settings::default() {
+            return Err("stress options require --scenario stress".into());
         }
         Ok(a)
     }
@@ -141,12 +178,21 @@ struct Round {
     players: Players,
     doors: Doors,
     ready: Vec<(ConnectionId, String)>,
+    adaptive_physics: bool,
+    movement_wire: u64,
+    record_movement: bool,
     /// Room centers, for pickup placement and movement targets.
     rooms: Vec<[f32; 3]>,
+    /// Hitscan log lines seen by the diagnostic shooter workload.
+    shots: usize,
 }
 
 impl Round {
-    fn build(f: &Fixture, args: &Args) -> Result<Self, String> {
+    fn build(
+        f: &Fixture,
+        args: &Args,
+        physics_executor: Option<&PhysicsExecutor>,
+    ) -> Result<Self, String> {
         let mut rng = StdRng::seed_from_u64(7);
         let mut server = MirrorServer::new(ServerConfig {
             send_rate: args.tickrate,
@@ -205,6 +251,12 @@ impl Round {
         session.set_inventories(Inventories::new(
             ItemData::parse(&f.items_json).map_err(|e| e.to_string())?,
         ));
+        if args.scenario == "stress"
+            && args.stress.has_projectiles()
+            && session.set_grenade_templates(&f.templates) == 0
+        {
+            return Err("projectile templates are missing, regenerate items.json".into());
+        }
         // Pickup templates for the five representative kinds (as physics_bench).
         let db = sl_world::ItemDatabase::load(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/items.json"),
@@ -241,7 +293,7 @@ impl Round {
 
         if args.physics {
             let data = ColliderFile::load(&f.collider_path).map_err(|e| e.to_string())?;
-            let (physics, missing) = build_collisions(
+            let (physics, missing) = build_collisions_with_executor(
                 &data,
                 &f.facility,
                 &owners,
@@ -250,6 +302,7 @@ impl Round {
                     door_panels: Some(&doors.panel_motions()),
                     ..Extras::default()
                 },
+                physics_executor,
             )
             .map_err(|e| e.to_string())?;
             assert!(missing.is_empty(), "missing colliders: {missing:?}");
@@ -270,7 +323,9 @@ impl Round {
             ready.push((conn, format!("ID_Offline_{conn}")));
         }
         session.update(&players, &mut world, &mut server, &ready, 0.0);
-        session.force_start(&mut world);
+        if args.scenario != "stress" || std::env::var_os("SLRUSTED_P1B_MOVING").is_none() {
+            session.force_start(&mut world, 0.0);
+        }
         session.update(&players, &mut world, &mut server, &ready, 1.0);
         // Everyone alive as a human so movement, stats and inventory run (forceclass path).
         for i in 0..args.players {
@@ -292,14 +347,23 @@ impl Round {
             players,
             doors,
             ready,
+            adaptive_physics: args.physics
+                && physics_executor.is_some_and(|executor| {
+                    matches!(executor.mode(), PhysicsMode::Parallel { .. })
+                }),
             rooms,
+            movement_wire: 0xcbf29ce484222325,
+            record_movement: std::env::var_os("SLRUSTED_P1B_MOVING").is_some(),
+            shots: 0,
         };
-        round.place_pickups(args.pickups, 1.02)?;
+        if args.scenario != "stress" {
+            round.place_pickups(args.pickups, 1.02, false)?;
+        }
         round.send_tick(1.02, &Metrics::default());
         Ok(round)
     }
 
-    fn place_pickups(&mut self, count: usize, now: f64) -> Result<(), String> {
+    fn place_pickups(&mut self, count: usize, now: f64, dense: bool) -> Result<(), String> {
         if count == 0 {
             return Ok(());
         }
@@ -311,8 +375,12 @@ impl Round {
             sl_game::inventory::item::GUN_COM15,
         ];
         for i in 0..count {
-            let room = self.rooms[i % self.rooms.len()];
-            let offset = ((i / self.rooms.len()) % 5) as f32 * 0.4 - 0.8;
+            let room = self.rooms[if dense { 0 } else { i % self.rooms.len() }];
+            let offset = if dense {
+                0.0
+            } else {
+                ((i / self.rooms.len()) % 5) as f32 * 0.4 - 0.8
+            };
             let pickup = SpawnedPickup {
                 item_type: kinds[i % kinds.len()],
                 position: [room[0] + offset, room[1] + 0.5, room[2] + offset],
@@ -330,8 +398,18 @@ impl Round {
     }
 
     /// One gameplay frame at `now` with step `dt`, the way the server's main loop runs it.
-    fn step(&mut self, now: f64, dt: f64, metrics: &Metrics) {
+    fn step(
+        &mut self,
+        now: f64,
+        dt: f64,
+        metrics: &Metrics,
+        preparation: &mut Option<&mut dyn GameplayPreparation>,
+    ) {
         let start = Instant::now();
+        if self.adaptive_physics {
+            self.session
+                .set_pickup_physics_deadline(start + Duration::from_secs_f64(dt));
+        }
         self.players.update(&mut self.world, now).unwrap();
         self.doors.update(&mut self.world, dt as f32);
         self.session
@@ -340,18 +418,26 @@ impl Round {
         if !changed.is_empty() {
             self.session.sync_doors(changed);
         }
-        for l in self.session.update_with_doors(
+        let mut shots = 0;
+        for l in self.session.update_with_doors_and_los(
             &self.players,
             &mut self.world,
             &mut self.server,
             &self.ready,
             Some(&self.doors),
+            preparation
+                .as_mut()
+                .map(|executor| &mut **executor as &mut dyn GameplayPreparation),
             now,
             now,
             dt,
         ) {
+            if l.contains(" shot connection ") {
+                shots += 1;
+            }
             std::hint::black_box(l);
         }
+        self.shots += shots;
         self.session
             .flush_door_ops(&mut self.world, &mut self.doors);
         metrics.record(Probe::GameTick, start.elapsed());
@@ -366,14 +452,32 @@ impl Round {
         let mut bytes = 0;
         while let Some(t) = self.server.poll_transmit() {
             bytes += t.data.len();
+            if self.record_movement
+                && let Ok((_, messages)) = mirror_proto::unbatch(&t.data)
+            {
+                for bytes in messages {
+                    if let Ok((id, _)) = mirror_proto::unpack(bytes)
+                        && matches!(id, id if id == message_id(sl_game::fpc::FPC_POSITION)
+                            || id == message_id("PlayerRoles.FirstPersonControl.NetworkMessages.FpcPositionOverrideMessage"))
+                    {
+                        replay_hash(&mut self.movement_wire, bytes);
+                    }
+                }
+            }
         }
         metrics.record(Probe::NetSend, start.elapsed());
         bytes
     }
 
     /// Feeds each player a small walking FPC delta around its current relative position.
-    fn move_players(&mut self, tick: usize) {
-        for (i, &(conn, _)) in self.ready.iter().enumerate() {
+    fn move_players(&mut self, tick: usize, crouch: bool) {
+        for (i, conn) in self
+            .ready
+            .iter()
+            .map(|(conn, _)| *conn)
+            .chain(self.players.dummies().iter().copied())
+            .enumerate()
+        {
             let Some(state) = self.session.fpc_state(conn) else {
                 continue;
             };
@@ -392,9 +496,13 @@ impl Round {
             position.x = position.x.saturating_add(dx);
             position.z = position.z.saturating_add(dz);
             let data = SyncData {
-                movement_state: 2, // walking
+                movement_state: if crouch && (tick / 15).is_multiple_of(2) {
+                    sl_game::motor::state::CROUCHING
+                } else {
+                    sl_game::motor::state::WALKING
+                },
                 position: Some(position),
-                rotation: Some(((tick as u16 * 97) % 65535, 32768)),
+                rotation: Some(((tick as u16).wrapping_mul(97) % 65535, 32768)),
                 custom: false,
             };
             let mut w = mirror_proto::NetworkWriter::new();
@@ -417,7 +525,14 @@ fn report(name: &str, h: &Histogram) {
 }
 
 fn main() -> Result<(), String> {
-    let args = Args::parse()?;
+    run(Args::parse()?, None, None)
+}
+
+pub(crate) fn run(
+    args: Args,
+    mut preparation: Option<&mut dyn GameplayPreparation>,
+    physics_executor: Option<&PhysicsExecutor>,
+) -> Result<(), String> {
     let f = Fixture::load()?;
     println!(
         "session_bench: scenario={} players={} ticks={} pickups={} physics={} tickrate={} seed={SEED}",
@@ -425,7 +540,7 @@ fn main() -> Result<(), String> {
     );
     println!("SIMULATED sessions (no Unity clients, no UDP transport, no authentication)");
     let build_start = Instant::now();
-    let mut round = Round::build(&f, &args)?;
+    let mut round = Round::build(&f, &args, physics_executor)?;
     println!(
         "round built in {:.1} ms: {} net objects, {} doors, {} players",
         build_start.elapsed().as_secs_f64() * 1e3,
@@ -433,6 +548,9 @@ fn main() -> Result<(), String> {
         round.doors.object_ids().count(),
         args.players
     );
+    if args.scenario == "stress" {
+        return stress::run(&mut round, &f, &args, &mut preparation);
+    }
     let metrics = Metrics::default();
     metrics.set_enabled(true);
     let dt = 1.0 / args.tickrate as f64;
@@ -445,8 +563,8 @@ fn main() -> Result<(), String> {
             for tick in 0..args.ticks {
                 let start = Instant::now();
                 t += dt;
-                round.move_players(tick);
-                round.step(t, dt, &metrics);
+                round.move_players(tick, args.crouch);
+                round.step(t, dt, &metrics, &mut preparation);
                 frame.record(start.elapsed());
                 bytes_total += round.send_tick(t, &metrics);
             }
@@ -480,7 +598,7 @@ fn main() -> Result<(), String> {
                         std::hint::black_box(result);
                     }
                 }
-                round.step(t, dt, &metrics);
+                round.step(t, dt, &metrics, &mut preparation);
                 frame.record(start.elapsed());
                 bytes_total += round.send_tick(t, &metrics);
             }
@@ -516,7 +634,7 @@ fn main() -> Result<(), String> {
                 if accepted {
                     calls += 1;
                 }
-                round.step(t, dt, &metrics);
+                round.step(t, dt, &metrics, &mut preparation);
                 let sequence = round.session.elevators().states()[0].1;
                 if sequence == sl_game::elevators::Sequence::MovingAway {
                     moving_frames += 1;
@@ -537,13 +655,13 @@ fn main() -> Result<(), String> {
             for _tick in 0..args.ticks {
                 let start = Instant::now();
                 t += dt;
-                round.step(t, dt, &metrics);
+                round.step(t, dt, &metrics, &mut preparation);
                 frame.record(start.elapsed());
                 bytes_total += round.send_tick(t, &metrics);
             }
             let start = Instant::now();
             round.world.clear_scene();
-            let rebuilt = Round::build(&f, &args)?;
+            let rebuilt = Round::build(&f, &args, physics_executor)?;
             let build = start.elapsed();
             println!(
                 "scene clear + rebuild: {:.1} ms ({} objects)",
@@ -577,7 +695,17 @@ fn main() -> Result<(), String> {
             physics.dynamics().map_or(0, |d| d.body_count()),
             physics.dynamics().map_or(0, |d| d.active_body_count())
         );
+        if let Some(dynamics) = physics.dynamics() {
+            println!("Rapier fixed steps: {:?}", dynamics.step_counts());
+        }
     }
     let _ = Duration::ZERO;
     Ok(())
+}
+
+fn replay_hash(hash: &mut u64, data: &[u8]) {
+    // Prefix each field with its byte count to keep exact packet boundaries.
+    for &byte in data.len().to_le_bytes().iter().chain(data) {
+        *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+    }
 }

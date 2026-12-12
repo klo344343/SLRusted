@@ -6,23 +6,89 @@
 //! movable waypoints of elevator chambers (`ElevatorWaypoint`), whose ids are synced and which
 //! take every position inside the chamber's bounds.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
 use mirror_proto::{NetworkReader, NetworkWriter, ReadError};
 use sl_physics::dynamics::Motion;
+use sl_physics::math::{Affine, q_from_affine};
 
-use crate::geometry::{add, multiply, sub};
+use crate::geometry::{Vec3, add, multiply, normalize_quaternion, sub};
 
 /// `NetIdWaypoint.Offset`.
 const FIRST_ID: u8 = 32;
 /// `RelativePosition.Accuracy`.
 const ACCURACY: f32 = 256.0;
+/// `AdminToyWaypoint.BacktrackFrameCount` and `BacktrackFixedUpdateCooldown + 1`.
+const TOY_POSE_SAMPLES: usize = 15;
+const TOY_SAMPLE_STEPS: f64 = 4.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct Waypoints {
     /// (waypoint id, world position).
     list: Vec<(u8, [f32; 3])>,
     movable: Vec<Movable>,
+    lockers: BTreeMap<u8, (LockerFrame, bool)>,
     /// `AdminToyWaypoint`s of spawned `WaypointToy`s.
     toy: Vec<AdminToyWaypoint>,
+    toy_history: HashMap<u8, VecDeque<ToyPose>>,
+    toy_sample_slot: Option<u64>,
+    toy_sample_period: f64,
+}
+
+/// `LockerWaypoint`: a moving transform with a pickup-selection AABB, not an elevator.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LockerFrame {
+    pub pose: Affine,
+    pub center: Vec3,
+    pub extents: Vec3,
+}
+
+impl LockerFrame {
+    pub(crate) fn bounds(self) -> (Vec3, Vec3) {
+        let rotation = q_from_affine(&self.pose);
+        let center = add(self.pose.point([0.0; 3]), rotate(rotation, self.center));
+        // Unity's LockerWaypoint rotates the extent vector, then takes its component-wise abs.
+        let extent = rotate(rotation, self.extents).map(f32::abs);
+        (center, extent)
+    }
+
+    pub(crate) fn contains(self, position: Vec3) -> bool {
+        let (center, extent) = self.bounds();
+        sub(position, center)
+            .into_iter()
+            .zip(extent)
+            .all(|(v, e)| v.abs() <= e)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ToyPose {
+    position: Vec3,
+    rotation: [f32; 4],
+}
+
+impl ToyPose {
+    fn interpolate(self, older: Self, fraction: f32) -> Self {
+        let facing: f32 = self
+            .rotation
+            .into_iter()
+            .zip(older.rotation)
+            .map(|(a, b)| a * b)
+            .sum();
+        let older_rotation = if facing < 0.0 {
+            older.rotation.map(|v| -v)
+        } else {
+            older.rotation
+        };
+        Self {
+            position: std::array::from_fn(|i| {
+                self.position[i] + (older.position[i] - self.position[i]) * fraction
+            }),
+            rotation: normalize_quaternion(std::array::from_fn(|i| {
+                self.rotation[i] + (older_rotation[i] - self.rotation[i]) * fraction
+            })),
+        }
+    }
 }
 
 /// An `AdminToyWaypoint`: the waypoint of a `WaypointToy`, with the toy's bounds, priority and
@@ -174,8 +240,7 @@ impl Waypoints {
             .collect();
         Self {
             list,
-            movable: Vec::new(),
-            toy: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -184,16 +249,18 @@ impl Waypoints {
         self.list.iter().any(|(i, _)| *i == id)
             || self.movable.iter().any(|m| m.id == id)
             || self.toy.iter().any(|t| t.id == id)
+            || self.lockers.contains_key(&id)
     }
 
     /// `WaypointBase.FindFreeId`: the first id in 1..=254 no waypoint holds. `AssignSelfToList`
     /// limits the table to 254 waypoints, so one is always free.
     pub fn claim_id(&self) -> Option<u8> {
-        (1..=254u8).find(|id| {
-            !self.list.iter().any(|(i, _)| i == id)
-                && !self.movable.iter().any(|m| m.id == *id)
-                && !self.toy.iter().any(|t| t.id == *id)
-        })
+        (1..=254u8).find(|&id| !self.has(id))
+    }
+
+    pub(crate) fn set_locker_frame(&mut self, id: u8, frame: LockerFrame, active: bool) {
+        // Keep the ID reserved after the zero assignment, as LockerWaypoint does.
+        self.lockers.insert(id, (frame, active));
     }
 
     /// `AdminToyWaypoint.ServerAssignId`: claims an id and adds the toy's waypoint.
@@ -221,12 +288,16 @@ impl Waypoints {
     pub fn remove_toy_waypoint(&mut self, id: u8) -> bool {
         let before = self.toy.len();
         self.toy.retain(|t| t.id != id);
+        self.toy_history.remove(&id);
         self.toy.len() != before
     }
 
     /// `AdminToyWaypoint.IsStatic`/`Priority` changes (the toy's `LateUpdate`).
     pub fn set_toy_waypoint_params(&mut self, id: u8, priority: f32, is_static: bool) {
         if let Some(t) = self.toy.iter_mut().find(|t| t.id == id) {
+            if t.is_static != is_static {
+                self.toy_history.remove(&id);
+            }
             t.priority = priority;
             t.is_static = is_static;
         }
@@ -247,6 +318,54 @@ impl Waypoints {
         }
     }
 
+    /// Sample movable admin toy transforms on the cadence of `AdminToyWaypoint.FixedUpdate`.
+    pub(crate) fn sample_toy_history(&mut self, simulation_now: f64, fixed_step: f64) {
+        if self.toy.is_empty() {
+            return;
+        }
+        let period = fixed_step * TOY_SAMPLE_STEPS;
+        let slot = (simulation_now / period + 1e-6) as u64;
+        if self.toy_sample_slot == Some(slot) {
+            return;
+        }
+        self.toy_sample_period = period;
+        self.toy_sample_slot = Some(slot);
+        for toy in self.toy.iter().filter(|toy| !toy.is_static) {
+            let history = self.toy_history.entry(toy.id).or_default();
+            if history.len() == TOY_POSE_SAMPLES {
+                history.pop_back();
+            }
+            history.push_front(ToyPose {
+                position: toy.position,
+                rotation: toy.rotation,
+            });
+        }
+    }
+
+    /// `WaypointBacktracker`: only admin toys keep a negative-time transform. Resolve in that
+    /// frame for the shot without changing the live transform used by movement or replication.
+    pub(crate) fn shot_frame(
+        &self,
+        relative: &RelativePosition,
+        rotation: [f32; 4],
+        lag: f64,
+    ) -> (Vec3, [f32; 4]) {
+        let Some(history) = self.toy_history.get(&relative.waypoint) else {
+            return (
+                self.world(relative),
+                self.world_rotation(relative.waypoint, rotation),
+            );
+        };
+        let age = (lag / self.toy_sample_period).clamp(0.0, (history.len() - 1) as f64);
+        let frame = age.floor() as usize;
+        let older = (frame + 1).min(history.len() - 1);
+        let pose = history[frame].interpolate(history[older], (age - frame as f64) as f32);
+        (
+            add(pose.position, rotate(pose.rotation, relative.offset())),
+            multiply(pose.rotation, rotation),
+        )
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -263,6 +382,14 @@ impl Waypoints {
     /// `ElevatorChamber.WorldspaceBounds.Contains`, including the surface cabins.
     pub fn inside_elevator(&self, position: [f32; 3]) -> bool {
         self.movable.iter().any(|m| m.contains(position))
+    }
+
+    /// None for a non-cabin frame; a cabin's membership is determined by its actual bounds.
+    pub(crate) fn cabin_contains(&self, waypoint: u8, position: Vec3) -> Option<bool> {
+        self.movable
+            .iter()
+            .find(|m| m.id == waypoint)
+            .map(|m| m.contains(position))
     }
 
     /// Places a movable waypoint (an elevator chamber).
@@ -345,6 +472,31 @@ impl Waypoints {
         (motion, None)
     }
 
+    /// Pickup snapshots prefer the active locker frame. Do not change player/elevator routing.
+    pub(crate) fn relative_pickup(&self, pos: Vec3) -> RelativePosition {
+        self.locker_relative(pos)
+            .unwrap_or_else(|| self.relative(pos))
+    }
+
+    pub(crate) fn locker_relative(&self, pos: Vec3) -> Option<RelativePosition> {
+        self.lockers
+            .iter()
+            .rev()
+            .find_map(|(&id, &(frame, active))| {
+                if !active || !frame.contains(pos) {
+                    return None;
+                }
+                let [x, y, z] = frame.pose.inverse()?.point(pos).map(compress);
+                Some(RelativePosition {
+                    waypoint: id,
+                    x: x.0,
+                    y: y.0,
+                    z: z.0,
+                    out_of_range: !(x.1 && y.1 && z.1),
+                })
+            })
+    }
+
     /// `new RelativePosition(worldPos)`: the closest waypoint (the last of equals), or id 0; an
     /// elevator chamber the position is in comes first.
     pub fn relative(&self, pos: [f32; 3]) -> RelativePosition {
@@ -403,11 +555,10 @@ impl Waypoints {
 
     /// `RelativePosition.Position`.
     pub fn world(&self, rel: &RelativePosition) -> [f32; 3] {
-        let offset = [
-            rel.x as f32 / ACCURACY,
-            rel.y as f32 / ACCURACY,
-            rel.z as f32 / ACCURACY,
-        ];
+        let offset = rel.offset();
+        if let Some((frame, _)) = self.lockers.get(&rel.waypoint) {
+            return frame.pose.point(offset);
+        }
         if let Some(m) = self.movable.iter().find(|m| m.id == rel.waypoint) {
             return crate::geometry::add(m.position, rotate(m.rotation, offset));
         }
@@ -428,7 +579,7 @@ impl Waypoints {
     }
 
     /// `WaypointBase.GetWorldRotation`: movable waypoints and admin toys change orientation.
-    pub(crate) fn world_rotation(&self, id: u8, rotation: [f32; 4]) -> [f32; 4] {
+    pub fn world_rotation(&self, id: u8, rotation: [f32; 4]) -> [f32; 4] {
         self.frame_rotation(id)
             .map_or(rotation, |frame| crate::geometry::multiply(frame, rotation))
     }
@@ -439,6 +590,11 @@ impl Waypoints {
             .find(|m| m.id == id)
             .map(|m| m.rotation)
             .or_else(|| self.toy.iter().find(|t| t.id == id).map(|t| t.rotation))
+            .or_else(|| {
+                self.lockers
+                    .get(&id)
+                    .map(|(frame, _)| q_from_affine(&frame.pose))
+            })
     }
 
     /// `WaypointBase.GetWorldRotation(id, Quaternion.Euler(0, yaw, 0)).eulerAngles.y`.
@@ -472,6 +628,10 @@ impl RelativePosition {
         out_of_range: false,
     };
 
+    fn offset(&self) -> Vec3 {
+        [self.x, self.y, self.z].map(|value| f32::from(value) / ACCURACY)
+    }
+
     /// `ReadRelativePosition`.
     pub fn read(r: &mut NetworkReader) -> Result<Self, ReadError> {
         let waypoint = r.read_u8()?;
@@ -498,6 +658,32 @@ impl RelativePosition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_shots_use_the_sampled_toy_position_and_rotation() {
+        let mut waypoints = Waypoints::default();
+        let identity = crate::geometry::yaw_rotation(0.0);
+        let turned = crate::geometry::yaw_rotation(90.0);
+        let id = waypoints
+            .add_toy_waypoint([0.0; 3], identity, [20.0; 3], 0.0, false)
+            .unwrap();
+        let relative = waypoints.relative([0.0, 0.0, 1.0]);
+        let step = crate::grenades::PHYSICS_STEP;
+        waypoints.sample_toy_history(0.0, step);
+        waypoints.move_toy_waypoint(id, [4.0, 0.0, 0.0], turned);
+        waypoints.sample_toy_history(step * TOY_SAMPLE_STEPS, step);
+        let (position, aim) =
+            waypoints.shot_frame(&relative, identity, step * TOY_SAMPLE_STEPS / 2.0);
+        let root_half = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(crate::geometry::length(sub(position, [2.0 + root_half, 0.0, root_half])) < 1e-5);
+        assert!((crate::geometry::yaw_of(aim) - 45.0).abs() < 1e-4);
+        assert!(crate::geometry::length(sub(waypoints.world(&relative), [5.0, 0.0, 0.0])) < 1e-5);
+        waypoints.set_toy_waypoint_params(id, 0.0, true);
+        assert_eq!(
+            waypoints.shot_frame(&relative, identity, 0.08).0,
+            waypoints.world(&relative)
+        );
+    }
 
     #[test]
     fn closest_waypoint_by_net_id_order() {
@@ -547,6 +733,52 @@ mod tests {
         let relative_yaw = waypoints.relative_yaw(id, 30.0);
         assert!((relative_yaw - 300.0).abs() < 1e-3);
         assert!((waypoints.world_yaw(id, relative_yaw) - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn locker_waypoint_keeps_pickup_local_to_animated_frame() {
+        let mut w = Waypoints::from_net_ids(vec![(5, [10.0, 2.0, -4.0])]);
+        let id = w.claim_id().unwrap();
+        let closed = Affine::from_pose([10.0, 2.0, -4.0], crate::geometry::yaw_rotation(90.0));
+        let frame = LockerFrame {
+            pose: closed,
+            center: [0.0; 3],
+            extents: [2.0, 2.0, 2.0],
+        };
+        let local = [0.25, -0.5, 0.75];
+        w.set_locker_frame(id, frame, true);
+        let world = closed.point(local);
+        let relative = w.relative_pickup(world);
+        assert_eq!(relative.waypoint, id);
+        assert_eq!(w.world(&relative), world);
+        let actual = w.world_rotation(id, crate::geometry::yaw_rotation(0.0));
+        let expected = crate::geometry::multiply(
+            crate::geometry::yaw_rotation(90.0),
+            crate::geometry::yaw_rotation(0.0),
+        );
+        assert!(
+            crate::geometry::length(crate::geometry::sub(
+                [actual[0], actual[1], actual[2]],
+                [expected[0], expected[1], expected[2]],
+            )) < 1e-5
+        );
+
+        let open = LockerFrame {
+            pose: Affine::from_pose([12.0, 2.0, -4.0], crate::geometry::yaw_rotation(90.0)),
+            ..frame
+        };
+        w.set_locker_frame(id, open, true);
+        assert!(
+            crate::geometry::length(crate::geometry::sub(
+                w.world(&relative),
+                open.pose.point(local)
+            )) < 1e-5
+        );
+        w.set_locker_frame(id, open, false);
+        let world_position = open.pose.point(local);
+        let ordinary = w.relative_pickup(world_position);
+        assert_eq!(ordinary.waypoint, FIRST_ID);
+        assert!(crate::geometry::length(sub(w.world(&ordinary), world_position)) < 2.0 / 256.0);
     }
 
     #[test]

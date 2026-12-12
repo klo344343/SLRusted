@@ -463,6 +463,7 @@ mod tests {
             player_id: 4,
             nickname: "TKer".into(),
             role: 4,
+            unit_name_id: 0,
         }
     }
 

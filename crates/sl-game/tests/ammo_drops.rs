@@ -83,6 +83,134 @@ fn waypoints() -> sl_game::waypoints::Waypoints {
     sl_game::waypoints::Waypoints::default()
 }
 
+#[test]
+fn extracted_ammo_rest_on_support_without_blocking_players_at_each_tick_rate() {
+    use sl_game::geometry::yaw_rotation;
+    use sl_physics::{
+        Filter,
+        data::{ColliderData, ColliderFile, WorldBuilder},
+        dynamics::Motion,
+    };
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world");
+    if !root.join("items.json").exists() || !root.join("colliders.json").exists() {
+        return;
+    }
+    let items: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("items.json")).unwrap()).unwrap();
+    let mut colliders = ColliderFile::load(&root.join("colliders.json")).unwrap();
+    let default = colliders
+        .layers
+        .iter()
+        .position(|name| name == "Default")
+        .unwrap();
+    let support = |path, center, size| -> ColliderData {
+        serde_json::from_value(serde_json::json!({
+            "layer": default, "matrix": [1,0,0,0,0,1,0,0,0,0,1,0], "path": path,
+            "shape": "box", "center": center, "size": size,
+        }))
+        .unwrap()
+    };
+    let key = "test:ammo-support";
+    colliders.prefabs.insert(
+        key.into(),
+        vec![
+            support("floor", [0.0, -0.5, 0.0], [20.0, 1.0, 20.0]),
+            support("wall", [0.0, 1.0, 1.5], [20.0, 2.0, 0.1]),
+        ],
+    );
+    let ammo = [
+        item::AMMO_9,
+        item::AMMO_556,
+        item::AMMO_762,
+        item::AMMO_44CAL,
+        item::AMMO_12GAUGE,
+    ]
+    .map(|item| {
+        let entry = items["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["item_type"].as_i64() == Some(i64::from(item)))
+            .unwrap();
+        (item, entry["pickup"]["asset_id"].as_u64().unwrap() as u32)
+    });
+    let identity = yaw_rotation(0.0);
+    let mut reference = Vec::new();
+    for rate in [60, 120, 255] {
+        let mut builder = WorldBuilder::new(&colliders);
+        assert!(
+            builder
+                .add_prefab(key, [0.0; 3], identity, 0, |_| 0)
+                .unwrap()
+        );
+        let mut physics = builder.build_with_dynamics().unwrap();
+        let player = physics.layers().index("Player").unwrap();
+        let player_mask = physics.layers().colliding_with(player);
+        for &(_, asset) in &ammo {
+            for shape in &colliders.prefabs[&format!("pickup:{asset}")] {
+                assert_eq!(player_mask & (1 << shape.layer), 0);
+            }
+        }
+        let sim = physics.dynamics_mut().expect("regenerate colliders.json");
+        for (index, &(item_type, asset)) in ammo.iter().enumerate() {
+            let mut motion = Motion::at([index as f32 * 1.5, 0.85, 0.0], yaw_rotation(37.0));
+            motion.velocity = [0.0, 0.0, 6.0];
+            assert!(sim.spawn_item(
+                index as u32,
+                asset,
+                motion,
+                None,
+                true,
+                Some((item_type, 0))
+            ));
+        }
+        let mut updated = Vec::new();
+        let mut contacts = Vec::new();
+        let mut hit_wall = [false; 5];
+        let mut hit_floor = [false; 5];
+        for _ in 0..(5 * rate) {
+            sim.advance_with_contacts(1.0 / f64::from(rate), &mut updated, &mut contacts);
+            for contact in &contacts {
+                let i = contact.net_id as usize;
+                hit_wall[i] |= contact.normal[2] < -0.9 && contact.relative_velocity[2] > 4.0;
+                hit_floor[i] |= contact.normal[1] > 0.9;
+            }
+        }
+        assert!(
+            hit_wall.into_iter().all(|hit| hit),
+            "wall contacts at {rate} TPS: {hit_wall:?}"
+        );
+        assert!(
+            hit_floor.into_iter().all(|hit| hit),
+            "floor contacts at {rate} TPS: {hit_floor:?}"
+        );
+        let final_motion: Vec<_> = (0..ammo.len())
+            .map(|i| sim.motion(i as u32).unwrap())
+            .collect();
+        for (i, end) in final_motion.iter().enumerate() {
+            assert!(end.sleeping, "ammo {} at {rate} TPS: {end:?}", ammo[i].0);
+            assert!(
+                end.position[1].abs() < 0.15 && end.position[2] < 1.45,
+                "{end:?}"
+            );
+            let origin = [end.position[0], 1.0, end.position[2]];
+            let hit = physics
+                .raycast(origin, [0.0, -1.0, 0.0], 1.1, Filter::solid(player_mask))
+                .unwrap();
+            assert!(
+                hit.point[1].abs() < 1e-5,
+                "the pickup blocked a player query: {hit:?}"
+            );
+        }
+        if reference.is_empty() {
+            reference = final_motion;
+        } else {
+            assert_eq!(final_motion, reference, "fixed-step poses at {rate} TPS");
+        }
+    }
+}
+
 fn pickups(f: &Fixture, item_type: i32) -> Vec<u16> {
     let mut out: Vec<_> = f
         .searches
@@ -236,6 +364,53 @@ fn dropped_ammo_is_split_at_the_pickup_max_and_weighs_the_prefab_default() {
             "unexpected pickup weight {weight}"
         );
     }
+}
+
+#[test]
+fn an_unusable_pickup_template_keeps_the_ammo_in_reserve() {
+    let Some(mut f) = fixture() else {
+        return;
+    };
+    let mut broken = f
+        .templates
+        .prefabs
+        .values()
+        .find(|template| {
+            template
+                .behaviours
+                .iter()
+                .any(|b| b.sync_var_index("SavedAmmo").is_some())
+        })
+        .unwrap()
+        .clone();
+    broken
+        .behaviours
+        .retain(|b| b.sync_var_index("SavedAmmo").is_none());
+    f.searches.add_template(item::AMMO_9, broken, None);
+    f.inv.give(
+        1,
+        item::AMMO_9,
+        15,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        0.0,
+    );
+
+    let ids = f.searches.drop_ammo(
+        1,
+        item::AMMO_9,
+        15,
+        [0.0; 3],
+        &mut f.inv,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        0.0,
+        &waypoints(),
+    );
+    assert!(ids.is_empty());
+    assert_eq!(f.inv.reserve_ammo(1, item::AMMO_9), 15);
 }
 
 #[test]

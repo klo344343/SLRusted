@@ -207,10 +207,12 @@ impl Session {
         else {
             return true;
         };
-        if self.candy.eating.contains_key(&conn)
-            || self.is_disarmed(conn)
-            || self.has_severed_hands(conn)
-        {
+        // `Scp330NetworkHandler.ServerSelectCandy` has no eating-in-progress guard: a
+        // repeated selection replaces `CurrentUsable`, restarting the use timer with the
+        // new candy (the previous candy stays in the bag). The `Eating` insert below
+        // overwrites the pending entry; completion revalidates kind/index, so a candy
+        // dropped mid-eat is never applied.
+        if self.is_disarmed(conn) || self.has_severed_hands(conn) {
             return true;
         }
         let Some(inv) = self.inventories.as_ref() else {
@@ -654,7 +656,7 @@ impl Session {
         let Some(physics) = self.physics.as_ref() else {
             return;
         };
-        let mask = physics.layers.mask(&["Default"]);
+        let mask = physics.layers().mask(&["Default"]);
         let Some(hit) =
             physics.raycast(self.position_of(conn), [0.0, -1.0, 0.0], RAY_DISTANCE, mask)
         else {
@@ -865,7 +867,7 @@ impl Session {
         let Some(physics) = self.physics.as_ref() else {
             return;
         };
-        let mask = physics.layers.mask(&["Default"]);
+        let mask = physics.layers().mask(&["Default"]);
         let Some(hit) = physics.raycast(role.position, [0.0, -1.0, 0.0], RAY_DISTANCE, mask) else {
             return;
         };
@@ -1209,7 +1211,7 @@ impl Session {
         let Some(physics) = self.physics.as_ref() else {
             return;
         };
-        let mask = physics.layers.mask(&["Default", "Glass", "CCTV", "Door"]);
+        let mask = physics.layers().mask(&["Default", "Glass", "CCTV", "Door"]);
         let targets: Vec<ConnectionId> = self.order.clone();
         let mut hits = Vec::new();
         for target in targets {

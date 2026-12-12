@@ -469,6 +469,7 @@ fn toys_spawn_search_and_report_damage() {
             player_id: 1,
             nickname: "tester".into(),
             role: role::CLASS_D,
+            unit_name_id: 0,
         },
         25.0,
         1,

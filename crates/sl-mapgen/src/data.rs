@@ -482,6 +482,9 @@ pub struct ConnectorTemplate {
 pub struct IdentityData {
     /// Hierarchy path from the room root, e.g. `LCZ_ClassDSpawn/NewDoors/Prison BreakableDoor (14)`.
     pub path: String,
+    /// Serialized Unity component identity, distinguishing same-name siblings.
+    #[serde(default)]
+    pub source_key: Option<String>,
     pub object: String,
     /// Position relative to the room root (root rotation/position not applied).
     pub local_position: [f32; 3],

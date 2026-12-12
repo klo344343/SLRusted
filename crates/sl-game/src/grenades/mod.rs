@@ -14,9 +14,10 @@ use serde_json::json;
 use sl_mapgen::curve::AnimationCurve;
 use sl_mapgen::data::AnimationCurveData;
 use sl_mapgen::pickups::{PickupSource, SpawnedPickup};
+use sl_net::server::RELIABLE;
 use sl_net::{ConnectionId, MirrorServer, world::World};
-use sl_physics::PhysicsWorld;
 use sl_physics::dynamics::Motion;
+use sl_physics::{Filter, PhysicsWorld};
 use sl_proto::{ObjectTemplate, Schema, Templates};
 
 use crate::damage::Attacker;
@@ -25,8 +26,7 @@ use crate::geometry::{Vec3, add, dot, length, multiply, normalize_quaternion, ro
 use crate::inventory::item;
 use crate::objects::set_sync_var;
 use crate::pickups::{
-    MIN_PHYSICS_WEIGHT, MotionSync, PHYSICS_SYNC_INTERVAL, instantiate_pickup, publish_motion,
-    write_motion, write_relative_motion,
+    MIN_PHYSICS_WEIGHT, MotionSync, instantiate_pickup, publish_motion, write_relative_motion,
 };
 use crate::waypoints::{RelativePosition, Waypoints};
 
@@ -133,6 +133,10 @@ pub(crate) struct RawProjectile {
     pub(crate) dynamic_friction: f32,
     pub(crate) linear_damping: f32,
     pub(crate) angular_damping: f32,
+    #[serde(default)]
+    pub(crate) layer: Option<u8>,
+    #[serde(default)]
+    pub(crate) root_layer: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -421,6 +425,10 @@ pub(crate) struct Grenades {
     pub(crate) configs: HashMap<i32, Arc<Config>>,
     pub(crate) held: HashMap<ConnectionId, Held>,
     pub(crate) active: Vec<Projectile>,
+    /// Scratch reused by `Session::scp018_flyby`; taken out while damage is applied.
+    pub(crate) scp018_flyby_scratch: Vec<ConnectionId>,
+    /// Scratch reused by `Session::update_grenades_prepared` for `scp018_damaged` pruning.
+    pub(crate) scp018_active_scratch: std::collections::HashSet<u32>,
 }
 
 #[derive(Clone)]
@@ -437,10 +445,10 @@ pub(crate) struct Projectile {
     pub(crate) angular: Vec3,
     pub(crate) end: f64,
     pub(crate) simulated: f64,
-    pub(crate) next_sync: f64,
-    pub(crate) sequence: u8,
     pub(crate) resting: bool,
-    motion_sync: Option<MotionSync>,
+    rapier_body: bool,
+    throw_mass: Option<f32>,
+    motion_sync: MotionSync,
     pub(crate) scp018: Option<scp018::ProjectileState>,
     pub(crate) scp2176: Option<scp2176::ProjectileState>,
     /// The precomputed `TrajectoryPhysics` flight of a `FlybyDetectorProjectile`.
@@ -467,12 +475,13 @@ pub(crate) struct FlybyEvent {
     pub(crate) event: flyby::Event,
 }
 
-/// The layers a thrown projectile flies through: `Grenade`'s collision matrix row.
-pub(crate) fn flight_mask(physics: &PhysicsWorld) -> u32 {
-    physics
-        .layers
-        .index("Grenade")
-        .map(|i| physics.layers.colliding_with(i))
+/// Older asset exports only support the grenade-layer fallback.
+fn flight_mask(physics: &PhysicsWorld, source_layer: Option<u8>) -> u32 {
+    let layers = physics.layers();
+    source_layer
+        .filter(|&layer| usize::from(layer) < layers.collision_matrix.len())
+        .or_else(|| layers.index("Grenade"))
+        .map(|layer| layers.colliding_with(layer))
         .unwrap_or(u32::MAX)
 }
 
@@ -527,25 +536,25 @@ impl Grenades {
         let Some(config) = self.configs.get(&item) else {
             return false;
         };
-        let locked = !matches!(config.blast, Blast::Scp2176(_));
         let pickup = SpawnedPickup {
             item_type: item,
             position,
             rotation,
             weight,
-            locked,
+            // These throwable prefabs have `ThrowableItem._repickupable` disabled.
+            locked: true,
             source: PickupSource::Spawnpoint(String::new()),
             deferred: None,
         };
         let (end, scp018_state, scp2176_state, flyby_state) = match &config.blast {
-            Blast::Scp018(cfg) => (
-                cfg.initial_end(now, config.fuse),
+            Blast::Scp018(_) => (
+                now + config.fuse,
                 Some(scp018::ProjectileState::default()),
                 None,
                 None,
             ),
-            Blast::Scp2176(cfg) => (
-                cfg.initial_end(now, config.fuse),
+            Blast::Scp2176(_) => (
+                now + config.fuse,
                 None,
                 Some(scp2176::ProjectileState::default()),
                 None,
@@ -555,7 +564,8 @@ impl Grenades {
                 let (end_position, duration, vertical) = match physics.as_deref() {
                     Some(world) => flyby::flight(
                         world,
-                        flight_mask(world),
+                        cfg.collision_mask
+                            .unwrap_or_else(|| flight_mask(world, None)),
                         position,
                         velocity,
                         cfg.radius,
@@ -590,10 +600,10 @@ impl Grenades {
             angular,
             end,
             simulated: now,
-            next_sync: now + PHYSICS_SYNC_INTERVAL,
-            sequence: 0,
             resting: false,
-            motion_sync: None,
+            rapier_body: false,
+            throw_mass: weight,
+            motion_sync: MotionSync::after_spawn(),
             scp018: scp018_state,
             scp2176: scp2176_state,
             flyby: flyby_state,
@@ -605,35 +615,28 @@ impl Grenades {
             return false;
         };
         let component = config.component as usize;
-        let sync_end = if end.is_finite() { end } else { 0.0 };
-        projectile.synced_end = sync_end;
-        // `TimeGrenade.Network_syncTargetTime` only exists on the timed grenades; the flyby
-        // projectiles sync their whole flight through `PhysicsModuleSyncData` instead.
+        // `ThrowableItem.ServerThrow` spawns the prefab before calling `ServerActivate`.
+        // Keep the native unset fuse in the spawn, then publish the deadline as a SyncVar delta.
+        let script = &config.template.behaviours[component].script;
         if projectile.flyby.is_none()
             && set_sync_var(
                 schema,
                 &config.template,
                 &mut object,
-                &config.template.behaviours[component].script,
+                script,
                 "_syncTargetTime",
-                json!(sync_end),
+                json!(0.0),
             )
             .is_err()
         {
             return false;
         }
-        let bytes = match &projectile.flyby {
-            Some(flight) => Some(flyby::sync_data(flight, waypoints)),
-            None => projectile.snapshot(waypoints),
-        };
-        let Some(bytes) = bytes else {
+        if let Some(flight) = &projectile.flyby {
+            let list = &mut object.components[component].state_mut().lists[0];
+            list.reset_bytes(&flyby::sync_data(flight, waypoints));
+        } else if waypoints.relative(position).out_of_range {
             return false;
-        };
-        let state = object.components[component].state_mut();
-        let Some(list) = state.lists.first_mut() else {
-            return false;
-        };
-        list.reset_bytes(&bytes);
+        }
         projectile.net_id = world.spawn(server, object, None, now);
         let motion = waypoints.spawn_motion(projectile.motion());
         if matches!(config.blast, Blast::He(_) | Blast::Flash(_))
@@ -645,13 +648,27 @@ impl Grenades {
                 weight.unwrap_or_default().max(MIN_PHYSICS_WEIGHT),
             )
         {
-            projectile.motion_sync = Some(MotionSync::after_spawn(now));
+            projectile.rapier_body = true;
+        }
+        if projectile.flyby.is_none()
+            && end.is_finite()
+            && let Some(object) = world.get_mut(projectile.net_id)
+            && set_sync_var(
+                schema,
+                &config.template,
+                object,
+                script,
+                "_syncTargetTime",
+                json!(end),
+            )
+            .is_ok()
+        {
+            projectile.synced_end = end;
         }
         if sl_physics::dynamics::traced_item() == Some(projectile.net_id) {
             eprintln!(
                 "grenade trace spawn id={} time={now:.6} fuse={end:.6} rapier={} motion={motion:?}",
-                projectile.net_id,
-                projectile.motion_sync.is_some()
+                projectile.net_id, projectile.rapier_body
             );
         }
         self.active.push(projectile);
@@ -673,7 +690,6 @@ impl Grenades {
         Vec<Scp018Event>,
         Vec<FlybyEvent>,
     ) {
-        let flight_mask = physics.as_deref().map(flight_mask).unwrap_or(u32::MAX);
         let mut explosions = Vec::new();
         let mut scp_events = Vec::new();
         let mut flyby_events = Vec::new();
@@ -693,7 +709,7 @@ impl Grenades {
                 );
             }
             let dynamics = physics.as_deref_mut().and_then(PhysicsWorld::dynamics_mut);
-            let force_explode = if p.motion_sync.is_some() {
+            let force_explode = if p.rapier_body {
                 let Some(motion) = dynamics.as_deref().and_then(|d| d.motion(p.net_id)) else {
                     if trace {
                         eprintln!("grenade trace remove id={} time={now:.6} cause=missing_body", p.net_id);
@@ -707,44 +723,58 @@ impl Grenades {
                 p.angular = motion.angular_velocity;
                 p.resting = motion.sleeping;
                 false
+            } else if p.scp018.as_ref().is_some_and(|s| s.activated_at.is_some()) {
+                false
             } else {
+                let mask = physics.as_deref().map_or(u32::MAX, |world| {
+                    flight_mask(world, config.raw.projectile.layer)
+                });
                 p.simulate(
                     config,
                     physics.as_deref(),
-                    flight_mask,
+                    mask,
                     now.min(p.end),
                     simulation_scale,
                 )
             };
             if let (Blast::Scp018(cfg), Some(state)) = (&config.blast, p.scp018.as_mut()) {
+                // `Scp018Physics` builds its detection mask from the projectile root layer.
+                let mask = physics.as_deref().map_or(u32::MAX, |world| {
+                    flight_mask(world, config.raw.projectile.root_layer)
+                });
+                // `ProcessCollision` sends the sound before `SetupModule` can publish bounce data.
+                for speed_squared in state.bounce_sounds.drain(..) {
+                    world.send_rpc(
+                        server,
+                        scp018::bounce_rpc(p.net_id, config.component, speed_squared),
+                        true,
+                        RELIABLE,
+                        now,
+                    );
+                }
                 // `SetupModule` creates `Scp018Physics`, whose constructor precomputes the first
                 // bounce and whose server update keeps sending the following ones.
                 if state.prediction.is_none()
                     && let Some(activation) = state.activation.take()
+                    && let Some(activation_time) = state.activated_at
                     && let Some(physics) = physics.as_deref()
                 {
                     state.prediction = Some(scp018::Prediction::new(
                         cfg,
-                        config.raw.projectile.radius,
                         activation,
-                        now,
+                        activation_time,
                         waypoints,
                         physics,
-                        flight_mask,
+                        mask,
                     ));
-                    // `Update` seeds `_prevFlybyPos` and returns without sweeping on the first
-                    // frame after the module replacement.
-                    state.flyby_position = None;
-                    state.flyby_time = now;
                 }
                 if let Some(prediction) = state.prediction.as_mut()
                     && let Some(physics) = physics.as_deref()
                 {
                     prediction.advance(
                         cfg,
-                        config.raw.projectile.radius,
                         physics,
-                        flight_mask,
+                        mask,
                         waypoints,
                         world,
                         server,
@@ -756,20 +786,7 @@ impl Grenades {
                     // client read the transform from `Scp018Physics.Position`. Integrating with
                     // the standard solver as well made the ball drift away from its own RPCs.
                     let (position, bounce) = prediction.position(waypoints, now);
-                    let previous = state.flyby_position;
-                    let elapsed = now - state.flyby_time;
-                    let velocity = match previous {
-                        Some(from) if elapsed > 0.0 => {
-                            scale(sub(position, from), (1.0 / elapsed) as f32)
-                        }
-                        // `RecreatedVelocity` on the setup frame: keep the seeded rigidbody
-                        // velocity instead of dividing by a zero or frame-sized delta.
-                        _ => p.velocity,
-                    };
-                    state.flyby_position = Some(position);
-                    state.flyby_time = now;
                     p.position = position;
-                    p.velocity = velocity;
                     if let Some((speed, point)) = bounce {
                         // `Scp018Physics.Position` calls `RegisterBounce` once per frame in
                         // which the queue advanced; it sets `_lastVelocity` before the damage.
@@ -779,18 +796,10 @@ impl Grenades {
                             damage: cfg.damage_at(speed),
                         });
                     }
-                    if let Some(from) = previous
-                        && elapsed > 0.0
-                        && length(sub(position, from)) > f32::EPSILON
+                    if let Some(velocity) =
+                        state.update_flyby(cfg, position, waypoints, now, simulation_scale)
                     {
-                        state.events.push(scp018::Event::Flyby {
-                            from,
-                            to: position,
-                            velocity,
-                            damage: cfg.damage_at(state.last_velocity),
-                            ignore_ff: now
-                                > state.activated_at.unwrap_or(now) + cfg.friendly_fire_time,
-                        });
+                        p.velocity = velocity;
                     }
                 }
             }
@@ -837,7 +846,7 @@ impl Grenades {
                     });
                 }
             }
-            let (motion, relative) = if p.motion_sync.is_some() {
+            let (motion, relative) = if p.rapier_body {
                 waypoints.project_physics(p.motion())
             } else {
                 (p.motion(), waypoints.relative(p.position))
@@ -849,7 +858,7 @@ impl Grenades {
                 if trace {
                     eprintln!("grenade trace exit id={} time={now:.6} fuse={:.6} out_of_range={out_of_range} despawned={despawned} detonated={detonated} relative={relative:?} position={:?}", p.net_id, p.end, motion.position);
                 }
-                if p.motion_sync.is_some()
+                if p.rapier_body
                     && let Some(dynamics) =
                         physics.as_deref_mut().and_then(PhysicsWorld::dynamics_mut)
                 {
@@ -864,16 +873,19 @@ impl Grenades {
                 }
                 return false;
             }
-            if let Some(sync) = p.motion_sync.as_mut() {
-                if let Some(object) = world.get_mut(p.net_id) {
-                    object.position = motion.position;
-                    object.rotation = motion.rotation;
-                }
-                if let Some(delivery) = sync.observe(motion, now) {
+            if let Some(object) = world.get_mut(p.net_id) {
+                object.position = motion.position;
+                object.rotation = motion.rotation;
+            }
+            // After activation SCP-018's overriding RPC already carries custom bounce points.
+            if !custom_physics {
+                let is_scp018 = p.scp018.is_some();
+                let rpc = if is_scp018 { scp018::RPC_PHYSICS } else { PHYSICS_RPC };
+                if let Some(delivery) = p.motion_sync.observe_with_freeze_policy(motion, now, is_scp018) {
                     let mut snapshot = NetworkWriter::new();
                     write_relative_motion(
                         &mut snapshot,
-                        sync.next_sequence(),
+                        p.motion_sync.next_sequence(),
                         motion,
                         delivery.frozen,
                         waypoints,
@@ -884,32 +896,9 @@ impl Grenades {
                         server,
                         p.net_id,
                         config.component,
+                        rpc,
                         snapshot.as_bytes(),
                         delivery.snapshot_only,
-                        now,
-                    );
-                }
-            } else if custom_physics {
-                // The overridden RPC carries `Scp018Physics.BounceData`, not the rigidbody
-                // snapshot the base `ItemPickupBase` RPC expects.
-                if let Some(object) = world.get_mut(p.net_id) {
-                    object.position = p.position;
-                    object.rotation = p.rotation;
-                }
-            } else if now >= p.next_sync {
-                p.next_sync = now + PHYSICS_SYNC_INTERVAL;
-                if let Some(bytes) = p.snapshot(waypoints) {
-                    if let Some(object) = world.get_mut(p.net_id) {
-                        object.position = p.position;
-                        object.rotation = p.rotation;
-                    }
-                    publish_motion(
-                        world,
-                        server,
-                        p.net_id,
-                        config.component,
-                        &bytes,
-                        false,
                         now,
                     );
                 }
@@ -983,21 +972,6 @@ impl Projectile {
         world.destroy(server, self.net_id, now);
     }
 
-    pub(crate) fn snapshot(&mut self, waypoints: &Waypoints) -> Option<Vec<u8>> {
-        let mut w = NetworkWriter::new();
-        if !write_motion(
-            &mut w,
-            self.sequence,
-            self.motion(),
-            self.resting,
-            waypoints,
-        ) {
-            return None;
-        }
-        self.sequence = self.sequence.wrapping_add(1);
-        Some(w.into_bytes())
-    }
-
     fn motion(&self) -> Motion {
         Motion {
             position: self.position,
@@ -1017,9 +991,16 @@ impl Projectile {
         simulation_scale: f32,
     ) -> bool {
         let p = &config.raw.projectile;
-        while !self.resting && self.simulated + PHYSICS_STEP <= end + f64::EPSILON {
-            self.simulated += PHYSICS_STEP;
-            let dt = PHYSICS_STEP as f32 * simulation_scale;
+        let step = physics
+            .and_then(PhysicsWorld::dynamics)
+            .map_or(PHYSICS_STEP, sl_physics::dynamics::Dynamics::fixed_step);
+        // Use the same fixed-step clock tolerance as Rapier. At normal network timestamps,
+        // adding f64::EPSILON to `end` can round away and skip an exactly due step.
+        let clock_tolerance = step * 1e-6;
+        while !self.resting && self.simulated + step <= end + clock_tolerance {
+            let step_start = self.simulated;
+            self.simulated += step;
+            let dt = step as f32 * simulation_scale;
             let from = self.position;
             self.velocity = scale(
                 add(self.velocity, scale(GRAVITY, dt)),
@@ -1030,17 +1011,32 @@ impl Projectile {
             // `Collision.relativeVelocity` before the integrator's own response.
             let incoming = self.velocity;
             let hit = physics.and_then(|world| {
-                world.sphere_cast(self.position, p.radius.max(0.05), travel, distance, mask)
+                world.sphere_cast(
+                    self.position,
+                    p.radius,
+                    travel,
+                    distance,
+                    Filter::solid(mask),
+                )
             });
             if let Some(hit) = hit {
                 let contact = add(from, scale(travel, hit.distance / distance));
-                self.emit_scp018_flyby(config, from, contact, dt);
                 self.position = add(contact, scale(hit.normal, CONTACT_MARGIN));
-                let normal_velocity = scale(hit.normal, dot(self.velocity, hit.normal).min(0.0));
+                let normal_speed = dot(self.velocity, hit.normal).min(0.0);
+                let normal_velocity = scale(hit.normal, normal_speed);
                 let tangent = sub(self.velocity, normal_velocity);
+                let restitution = physics
+                    .and_then(|world| {
+                        world.pickup_restitution_at(
+                            config.template.asset_id,
+                            hit.instance,
+                            -normal_speed,
+                        )
+                    })
+                    .unwrap_or(p.bounciness);
                 self.velocity = sub(
                     scale(tangent, 1.0 - p.dynamic_friction),
-                    scale(normal_velocity, p.bounciness),
+                    scale(normal_velocity, restitution),
                 );
                 if hit.normal[1] > 0.5 && length(self.velocity) < 0.4 {
                     self.velocity = [0.0; 3];
@@ -1049,20 +1045,172 @@ impl Projectile {
                 }
                 match (&config.blast, &mut self.scp018, &mut self.scp2176) {
                     (Blast::Scp018(cfg), Some(st), _) => {
-                        if scp018::on_bounce(
+                        let mut activation_velocity =
+                            sub(tangent, scale(normal_velocity, restitution));
+                        let mut spec_pos = scp018::speculative_position(
+                            from,
+                            activation_velocity,
+                            hit.point,
+                            hit.normal,
+                            p.radius,
+                            dt,
+                            restitution > 0.0,
+                        );
+                        if let Some(world) = physics
+                            && let Some(settings) =
+                                world.dynamics().and_then(|d| d.contact_settings())
+                            && let Some(mass) = self
+                                .throw_mass
+                                .filter(|mass| mass.is_finite() && *mass > 0.0)
+                        {
+                            // PhysX generates a speculative contact for every pair within
+                            // this step's travel; the island solver resolves them in actor
+                            // order (facility generation order here). A single nearest-hit
+                            // reflection loses the second contact's normal/friction response
+                            // (e.g. the PrisonChamber mesh behind the poster: the native
+                            // outgoing velocity carries the chamber normal's tiny lateral
+                            // component, and its reflection pre-empts the poster's).
+                            let mut contacts = world.sphere_cast_all(
+                                from,
+                                p.radius,
+                                travel,
+                                distance,
+                                Filter::solid(mask),
+                            );
+                            contacts.sort_by_key(|h| h.instance);
+                            contacts.dedup_by_key(|h| h.instance);
+                            let mut velocity = incoming;
+                            let mut spin = self.angular;
+                            let mut positional = None;
+                            let mut applied = false;
+                            for contact in &contacts {
+                                let anchor = match world.instance(contact.instance).map(|i| i.shape)
+                                {
+                                    Some(sl_physics::Shape::Box) => {
+                                        Some(scp018::FrictionAnchor::Box)
+                                    }
+                                    Some(sl_physics::Shape::Mesh(_)) => {
+                                        Some(scp018::FrictionAnchor::Mesh)
+                                    }
+                                    _ => None,
+                                };
+                                let Some(anchor) = anchor else {
+                                    continue;
+                                };
+                                // Mesh contact normals are generated in local space by
+                                // PhysX; the world-space sweep normal loses the ~1e-6
+                                // lateral components that produce the native lateral
+                                // velocity at handoff.
+                                let contact_normal = if distance > 0.0 {
+                                    let impact_center =
+                                        add(from, scale(travel, contact.distance / distance));
+                                    world
+                                        .mesh_contact_normal(contact.instance, impact_center)
+                                        .unwrap_or(contact.normal)
+                                } else {
+                                    contact.normal
+                                };
+                                let closing = -dot(incoming, contact_normal);
+                                let restitution_c = world
+                                    .pickup_restitution_at(
+                                        config.template.asset_id,
+                                        contact.instance,
+                                        closing.max(0.0),
+                                    )
+                                    .unwrap_or(p.bounciness);
+                                let solved = world
+                                    .sphere_contact_at(
+                                        contact.instance,
+                                        from,
+                                        p.radius + scp018::FRICTION_OFFSET_THRESHOLD,
+                                    )
+                                    .and_then(|(point, normal)| {
+                                        world
+                                            .pickup_friction_at(
+                                                config.template.asset_id,
+                                                contact.instance,
+                                            )
+                                            .map(|friction| (point, normal, friction))
+                                    })
+                                    .and_then(|(point, normal, friction)| {
+                                        scp018::speculative_contact_friction(
+                                            velocity,
+                                            spin,
+                                            from,
+                                            point,
+                                            normal,
+                                            p.radius,
+                                            mass,
+                                            restitution_c,
+                                            dt,
+                                            friction,
+                                            settings,
+                                            anchor,
+                                        )
+                                    });
+                                if let Some([(pos_vel, pos_spin), (vel, spin2)]) = solved {
+                                    velocity = vel;
+                                    spin = spin2;
+                                    positional = Some((pos_vel, pos_spin));
+                                    applied = true;
+                                } else {
+                                    let vn = dot(velocity, contact_normal);
+                                    if vn < 0.0 {
+                                        velocity = sub(
+                                            velocity,
+                                            scale(contact_normal, (1.0 + restitution_c) * vn),
+                                        );
+                                        applied = true;
+                                    }
+                                }
+                            }
+                            if applied {
+                                activation_velocity = velocity;
+                                self.velocity = velocity;
+                                self.angular = spin;
+                                if let Some((pos_vel, pos_spin)) = positional {
+                                    spec_pos = add(from, scale(pos_vel, dt));
+                                    self.position = spec_pos;
+                                    let half_step_spin = scale(pos_spin, dt / 2.0);
+                                    let [x, y, z] = half_step_spin;
+                                    self.rotation = normalize_quaternion(multiply(
+                                        [x, y, z, 1.0],
+                                        self.rotation,
+                                    ));
+                                } else {
+                                    spec_pos = scp018::speculative_position(
+                                        from,
+                                        activation_velocity,
+                                        hit.point,
+                                        hit.normal,
+                                        p.radius,
+                                        dt,
+                                        restitution > 0.0,
+                                    );
+                                }
+                            }
+                        }
+                        #[cfg(test)]
+                        if std::env::var_os("SLRUSTED_TRACE_NATIVE_018").is_some()
+                            && st.activated_at.is_none()
+                        {
+                            eprintln!(
+                                "handoff rust t={step_start:.6} from={from:?} hit_point={:?} hit_normal={:?} hit_dist={} p_radius={} restitution={} spec_pos={spec_pos:?} act_vel={activation_velocity:?}",
+                                hit.point, hit.normal, hit.distance, p.radius, restitution
+                            );
+                        }
+                        scp018::on_bounce(
                             cfg,
                             st,
                             incoming,
-                            &mut self.position,
-                            &mut self.velocity,
+                            scp018::Activation {
+                                position: spec_pos,
+                                velocity: activation_velocity,
+                            },
                             &mut self.end,
-                            &mut self.resting,
-                            &hit,
                             config.fuse,
-                            self.simulated,
-                        ) {
-                            return true;
-                        }
+                            step_start,
+                        );
                     }
                     (Blast::Scp2176(cfg), _, Some(st)) => {
                         if scp2176::on_bounce(
@@ -1094,7 +1242,6 @@ impl Projectile {
                 }
             } else {
                 self.position = add(self.position, travel);
-                self.emit_scp018_flyby(config, from, self.position, dt);
             }
             self.angular = scale(self.angular, (1.0 - p.angular_damping * dt).max(0.0));
             let speed = length(self.angular);
@@ -1105,29 +1252,5 @@ impl Projectile {
             }
         }
         false
-    }
-
-    /// `Scp018Projectile.Update`'s flyby capsule, once per physics step.
-    fn emit_scp018_flyby(&mut self, config: &Config, from: Vec3, to: Vec3, dt: f32) {
-        if dt <= 0.0 {
-            return;
-        }
-        let (Blast::Scp018(cfg), Some(state)) = (&config.blast, &mut self.scp018) else {
-            return;
-        };
-        let Some(activated_at) = state.activated_at else {
-            return;
-        };
-        let delta = sub(to, from);
-        if length(delta) <= f32::EPSILON {
-            return;
-        }
-        state.events.push(scp018::Event::Flyby {
-            from,
-            to,
-            velocity: scale(delta, 1.0 / dt),
-            damage: cfg.damage_at(state.last_velocity),
-            ignore_ff: self.simulated > activated_at + cfg.friendly_fire_time,
-        });
     }
 }

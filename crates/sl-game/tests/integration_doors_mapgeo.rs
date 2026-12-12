@@ -263,14 +263,60 @@ fn open_doors_clear_their_doorway_against_probuilder_walls() {
     // it while closed and must not overlap it once the leaf slid to the open pose. The swept
     // broad-phase bounds still cover the closed pose, so an overlap at the open pose would
     // mean the swept box became a solid wall (the original invisible-barrier regression).
-    let mut probes: Vec<(u32, [f32; 3])> = Vec::new();
+    // Wide segmented leaves (the SZ exterior doors) slide less than a segment width, so a
+    // leaf-center point can stay inside a neighboring segment after opening although the
+    // doorway itself is clear. The open check therefore samples across the doorway width
+    // (the closed leaf span along its widest horizontal axis, extended by the largest
+    // slide) for any point where a player capsule (r = 0.36) fits clear of its own group:
+    // exactly the passability a player experiences.
+    let motions = f.doors.panel_motions();
+    struct DoorwayProbe {
+        id: u32,
+        closed_center: [f32; 3],
+        base: [f32; 3],
+        axis: usize,
+        lo: f32,
+        hi: f32,
+    }
+    let mut probes = Vec::new();
     for &id in &animated {
         let Some(center) = f.panel_center(id) else {
             continue; // sphere/capsule leaves keep their coordinates in the shape
         };
-        probes.push((id, center));
+        let mut min = [f32::MAX; 3];
+        let mut max = [f32::MIN; 3];
+        for (index, _, _) in f.physics.group_panel_positions(id) {
+            let Some(inst) = f.physics.instance(index) else {
+                continue;
+            };
+            if !matches!(inst.shape, sl_physics::Shape::Box) {
+                continue;
+            }
+            let p = inst.transform.point([0.0; 3]);
+            for k in 0..3 {
+                min[k] = min[k].min(p[k]);
+                max[k] = max[k].max(p[k]);
+            }
+        }
+        let axis = if max[0] - min[0] >= max[2] - min[2] {
+            0
+        } else {
+            2
+        };
+        let max_slide = motions.get(&id).map_or(0.0, |ms| {
+            ms.iter().map(|m| m.1[axis].abs()).fold(0.0, f32::max)
+        });
+        let base = std::array::from_fn(|k| (min[k] + max[k]) * 0.5);
+        probes.push(DoorwayProbe {
+            id,
+            closed_center: center,
+            base,
+            axis,
+            lo: min[axis] - max_slide,
+            hi: max[axis] + max_slide,
+        });
     }
-    let mask = f.physics.layers.mask(&["Door", "Glass", "Default"]);
+    let mask = f.physics.layers().mask(&["Door", "Glass", "Default"]);
     let overlaps = |physics: &PhysicsWorld, id: u32, center: [f32; 3]| {
         physics
             .overlap_sphere(center, 0.02, Filter::solid(mask))
@@ -279,8 +325,8 @@ fn open_doors_clear_their_doorway_against_probuilder_walls() {
     };
     // Closed: every probe sits inside its own door's leaf.
     let mut inside = 0;
-    for &(id, center) in &probes {
-        if overlaps(&f.physics, id, center) {
+    for probe in &probes {
+        if overlaps(&f.physics, probe.id, probe.closed_center) {
             inside += 1;
         }
     }
@@ -289,18 +335,57 @@ fn open_doors_clear_their_doorway_against_probuilder_walls() {
         "closed doors contain {inside}/{} leaf-center probes",
         probes.len()
     );
-    // Open everything: the leaves slide out; no probe may overlap its own group anymore.
+    // Open everything: somewhere across the doorway a player capsule must fit
+    // clear of its own group.
     f.set_all(true);
     f.step(400, 0.02);
     let mut stuck = Vec::new();
-    for &(id, center) in &probes {
-        if overlaps(&f.physics, id, center) {
+    for &DoorwayProbe {
+        id,
+        base,
+        axis,
+        lo,
+        hi,
+        ..
+    } in &probes
+    {
+        let mut clear = false;
+        let mut along = lo;
+        while along <= hi {
+            let mut point = base;
+            point[axis] = along;
+            if !f
+                .physics
+                .overlap_sphere(point, 0.36, Filter::solid(mask))
+                .iter()
+                .any(|h| h.group == id)
+            {
+                clear = true;
+                break;
+            }
+            along += 0.09;
+        }
+        if !clear {
             stuck.push(id);
         }
     }
+    let stuck_names: Vec<String> = stuck
+        .iter()
+        .map(|id| {
+            f.by_name
+                .iter()
+                .find_map(|(name, entries)| {
+                    entries
+                        .iter()
+                        .find(|(net_id, _)| net_id == id)
+                        .map(|_| name.clone())
+                })
+                .unwrap_or_else(|| "?".into())
+        })
+        .collect();
     assert!(
         stuck.is_empty(),
-        "open doors still block their doorway (groups {stuck:?})"
+        "open doors still block their doorway (groups {stuck:?} {stuck_names:?})"
     );
     eprintln!(
         "{} animated doors clear their doorway when open",
@@ -338,7 +423,7 @@ fn hcz_wall_panels_stay_static_beside_animated_doors() {
             );
             // Enabled exactly when the detection activated the panel: probe the box center
             // (wall panels are MeshColliders/boxes; a point inside overlaps only when enabled).
-            let mask = f.physics.layers.mask(&["Default"]);
+            let mask = f.physics.layers().mask(&["Default"]);
             let center = colliders[0].bounds.center();
             let hits = f.physics.overlap_sphere(center, 0.3, Filter::solid(mask));
             let enabled = hits.iter().any(|h| h.group == group);
@@ -516,7 +601,7 @@ fn scp914_doors_animate_and_the_controller_has_both_colliders() {
             f.physics.has_group_panels(id),
             "914 door {id} has no registered panels (embedded path rebasing broken)"
         );
-        let mask = f.physics.layers.mask(&["Door", "Glass", "Default"]);
+        let mask = f.physics.layers().mask(&["Door", "Glass", "Default"]);
         let overlaps = |physics: &PhysicsWorld, center: [f32; 3]| {
             physics
                 .overlap_sphere(center, 0.02, Filter::solid(mask))
@@ -629,11 +714,16 @@ fn breakable_windows_keep_their_lossy_scale_and_colliders() {
     let (objects, _) = map_objects(&facility, &templates);
     let data = ColliderFile::load(&paths[3]).unwrap();
     // Verified lossy scales from the oracle (docs/map-geometry-findings.md): the glass panes
-    // whose own prefab scale differs from the accumulated one.
+    // whose own prefab scale differs from the accumulated one. 15.0 renamed the panes
+    // (B272sa (2)/VTGLASS -> LCZ Breakable Glass); the scales are unchanged.
     let cases: &[(&str, &str, [f32; 3])] = &[
-        ("LCZ_372", "B272sa (2)", [2.1314, 2.0732, 0.1764]),
-        ("LCZ_330", "B272sa (2)", [3.299, 2.3049, 0.0448]),
-        ("LCZ_Plants", "VTGLASS", [4.8461, 4.7775, 0.0773]),
+        ("LCZ_372", "LCZ Breakable Glass", [2.1314, 2.0732, 0.1764]),
+        ("LCZ_330", "LCZ Breakable Glass", [3.299, 2.3049, 0.0448]),
+        (
+            "LCZ_Plants",
+            "LCZ Breakable Glass",
+            [4.8461, 4.7775, 0.0773],
+        ),
     ];
     let mut checked = 0;
     for &(prefab, object, want) in cases {
@@ -705,7 +795,7 @@ fn probuilder_walls_present_and_seasonal_colliders_absent() {
     );
     // A horizontal ray from the room's center hits one of those walls (they are solid).
     let center = add(room.position, [0.0, 1.5, 0.0]);
-    let mask = f.physics.layers.mask(&["Default"]);
+    let mask = f.physics.layers().mask(&["Default"]);
     let mut hit_walls = 0;
     for k in 0..8 {
         let a = k as f32 * std::f32::consts::FRAC_PI_4;
@@ -757,7 +847,7 @@ fn pickups_rest_on_probuilder_floors() {
         eprintln!("skipped: no rigid-body data; regenerate colliders.json");
         return;
     }
-    let mask = physics.layers.mask(&["Default"]);
+    let mask = physics.layers().mask(&["Default"]);
     // Drop above the floor of every spawned room that has ProBuilder architecture (HCZ_939
     // first), plus a few ordinary rooms: the pickup must come to rest on the floor, not fall
     // through the world.

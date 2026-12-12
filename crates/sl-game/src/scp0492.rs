@@ -115,7 +115,7 @@ pub struct Collisions<'a> {
 
 impl<'a> Collisions<'a> {
     pub fn new(world: &'a sl_physics::PhysicsWorld) -> Self {
-        let l = &world.layers;
+        let l = &world.layers();
         Self {
             world,
             attack: l.mask(&["Default", "Door", "Glass"]),

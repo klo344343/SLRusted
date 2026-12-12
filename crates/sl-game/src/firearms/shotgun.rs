@@ -78,6 +78,7 @@ pub struct Template {
     reload_start: Sequence,
     load_one: Sequence,
     load_two: Sequence,
+    load_two_full_exit: f32,
     reload_end: Sequence,
     unload_start: Sequence,
     unload_loop: Sequence,
@@ -132,7 +133,51 @@ impl Template {
             .map(|clips| clips.iter().filter_map(clip_index).collect())
             .unwrap_or_default();
         let dry_fire_clip = clip_index(&a["_dryFireClip"]);
-        let by_name = |name: &str| super::animator::named_sequence(raw, name);
+        let by_name = |name: &str| {
+            let mut sequence = super::animator::named_sequence(raw, name)?;
+            // The first-draw pickup runs in the Handling layer, whose state speed is 1;
+            // its same-named Reload-layer state is used by a different transition.
+            if name != "DBB_pickup" {
+                let state = raw
+                    .animator
+                    .as_ref()?
+                    .layers
+                    .iter()
+                    .flat_map(|l| &l.states)
+                    .find(|s| s.name.starts_with(name))?;
+                if !state.speed.is_finite() || state.speed <= 0.0 {
+                    return None;
+                }
+                sequence.length /= state.speed;
+                for (time, _) in &mut sequence.events {
+                    *time /= state.speed;
+                }
+            }
+            Some(sequence)
+        };
+        let load_two_full_exit = raw.animator.as_ref()?.layers.iter().find_map(|layer| {
+            let load_two = layer
+                .states
+                .iter()
+                .find(|state| state.name == "DBB_loadTwo")?;
+            let end = layer
+                .states
+                .iter()
+                .find(|state| state.name == "DBB_reloadEnd")?;
+            load_two
+                .transitions
+                .iter()
+                .find(|transition| {
+                    transition.destination_state == Some(end.index)
+                        && transition.has_exit_time
+                        && transition.conditions.iter().any(|condition| {
+                            condition.param == "LoadableAmmo"
+                                && condition.matches(0.0)
+                                && !condition.matches(1.0)
+                        })
+                })
+                .map(|transition| transition.exit_time)
+        })?;
         Some(Self {
             action: action as u8,
             reloader: reloader as u8,
@@ -156,6 +201,7 @@ impl Template {
             reload_start: by_name("DBB_reloadStart")?,
             load_one: by_name("DBB_loadOne")?,
             load_two: by_name("DBB_loadTwo")?,
+            load_two_full_exit,
             reload_end: by_name("DBB_reloadEnd")?,
             unload_start: by_name("DBB_unload_start")?,
             unload_loop: by_name("DBB_unload_loop")?,
@@ -526,8 +572,17 @@ impl State {
             match header {
                 reloader::STOP => {
                     // `AnimationToggleableReloaderModule`: the client cancels on Shoot/Zoom.
-                    if self.reload.is_some() {
-                        self.reload = None;
+                    if let Some(job) = &mut self.reload {
+                        if job.stage != Stage::End {
+                            job.stage = Stage::End;
+                            job.sequence = if job.unloading {
+                                tmpl.unload_end.clone()
+                            } else {
+                                tmpl.reload_end.clone()
+                            };
+                            job.started = now;
+                            job.next = 0;
+                        }
                         self.post_cancel_until = now + POST_CANCEL_LIMIT;
                         let mut w = NetworkWriter::new();
                         sub(&mut w, tmpl.reloader, reloader::CUSTOM);
@@ -942,7 +997,33 @@ impl State {
             if stopped {
                 self.reload = None;
                 out.push(tmpl.reloader_rpc(reloader::STOP, To::All));
+                if !unloading && chambered == 0 && tube > 0 {
+                    self.pump_job = Some(Job {
+                        kind: JobKind::Pickup,
+                        started: now,
+                        speed: 1.0,
+                        rate_parameter: RateParameter::Constant,
+                        sequence: tmpl.pickup.clone(),
+                        next: 0,
+                        chamber_after: false,
+                    });
+                    self.pump_remaining = tmpl.pickup.length;
+                }
                 return;
+            }
+            // DBB_loadTwo -> DBB_reloadEnd when LoadableAmmo == 0; the Animator's
+            // exit time is extracted from the controller, not inferred from clip length.
+            if looped
+                && !unloading
+                && loadable == 0
+                && job.sequence.length == tmpl.load_two.length
+                && elapsed >= job.sequence.length * tmpl.load_two_full_exit
+            {
+                job.stage = Stage::End;
+                job.sequence = tmpl.reload_end.clone();
+                job.next = 0;
+                job.started = now;
+                continue;
             }
             if looped && finished {
                 // Restart the loop; the exit conditions decide whether it continues.

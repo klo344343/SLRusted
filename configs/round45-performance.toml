@@ -1,0 +1,8 @@
+# Opt-in Network Thread and measured Gameplay preparation profile.
+# Leave Rapier on the stable one-worker backend for live comparisons.
+[runtime]
+mode = "auto"
+workers = 0
+rapier_workers = 1
+physics_min_queries = 16
+motor_min_players = 16

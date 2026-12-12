@@ -1,6 +1,7 @@
 //! The LCZ decontamination in the round: the controller's events applied to doors, elevators,
 //! subtitles and the `Decontaminating` effect.
 
+use mirror_proto::{message_id, pack};
 use sl_net::server::RELIABLE;
 use sl_net::world::{HOST_CONNECTION, World};
 use sl_net::{ConnectionId, MirrorServer};
@@ -114,7 +115,7 @@ impl Session {
         let physics = self.physics.as_ref();
         for event in &events {
             match event {
-                Event::Announce { .. } => {}
+                Event::Announce { .. } | Event::PhaseAdvanced { .. } => {}
                 Event::Broadcast { .. } => {}
                 Event::Evacuate => doors
                     .trigger_event(world, OpenerEvent::DeconEvac, |p| rooms.zone_at(p, physics)),
@@ -174,10 +175,13 @@ impl Session {
             .collect();
         let mut current = Vec::with_capacity(alive.len());
         for &(conn, position) in &alive {
-            current.push((
-                conn,
-                self.rooms.track(conn, position, self.physics.as_ref()),
-            ));
+            let body_zone = self.rooms.track(conn, position, self.physics.as_ref());
+            // `IsAudibleForClient`: SCP-079 listens from its camera room. Gas still uses
+            // `GetLastKnownZone` of the tracked body.
+            let listening_zone = self
+                .scp079_camera(conn)
+                .map_or(body_zone, |camera| self.room_zone_of_camera(camera));
+            current.push((conn, listening_zone));
         }
         for event in std::mem::take(&mut self.decontamination_events) {
             match event {
@@ -220,9 +224,32 @@ impl Session {
                         now,
                     );
                 }
+                Event::PhaseAdvanced { index, elapsed } => {
+                    // 15.0 `UpdateCountdown`: announcement (type = phase index as
+                    // i32) then the elapsed clock, to authenticated clients.
+                    let announcement = pack(
+                        message_id(
+                            "LightContainmentZoneDecontamination.DecontaminationAnnouncementMessage",
+                        ),
+                        &(index as i32).to_le_bytes(),
+                    );
+                    let elapsed_msg = pack(
+                        message_id(
+                            "LightContainmentZoneDecontamination.DecontaminationElapsedMessage",
+                        ),
+                        &elapsed.to_le_bytes(),
+                    );
+                    for &conn in &self.order {
+                        if conn != HOST_CONNECTION && server.is_ready(conn) {
+                            server.send_packed(conn, &announcement, RELIABLE, now);
+                            server.send_packed(conn, &elapsed_msg, RELIABLE, now);
+                        }
+                    }
+                }
                 Event::Evacuate => logs.push("LCZ decontamination: checkpoints open".into()),
                 Event::Finish => {
-                    self.decontamination_check = now + KILL_CHECK_INTERVAL;
+                    // `KillPlayers` advances with Unity Time.deltaTime, like the effect ticks.
+                    self.decontamination_check = simulation_now + KILL_CHECK_INTERVAL;
                     logs.push("LCZ decontamination started".into());
                 }
                 Event::Reset => {
@@ -239,9 +266,9 @@ impl Session {
             .decontamination
             .as_ref()
             .is_some_and(Decontamination::killing)
-            && now >= self.decontamination_check
+            && simulation_now >= self.decontamination_check
         {
-            self.decontamination_check = now + KILL_CHECK_INTERVAL;
+            self.decontamination_check = simulation_now + KILL_CHECK_INTERVAL;
             for &(conn, _) in &alive {
                 let inside = self.rooms.last_known_zone(conn) == zone::LIGHT_CONTAINMENT;
                 let active = self

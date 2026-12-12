@@ -2353,7 +2353,7 @@ fn safe_door_position(ctx: &Ctx, door: &DoorInfo) -> [f32; 3] {
     let Some(physics) = ctx.session.physics() else {
         return p;
     };
-    let layers = &physics.layers;
+    let layers = &physics.layers();
     let mask = layers
         .index("Player")
         .map_or(layers.mask(&["Default"]), |l| layers.colliding_with(l));

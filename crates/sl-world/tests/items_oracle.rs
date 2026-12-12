@@ -43,6 +43,11 @@ fn item_templates_match_official_server() {
         data_dir().join("oracle/items.json"),
     );
     if !items.exists() || !schema.exists() || !oracle.exists() {
+        assert_ne!(
+            std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+            Ok("1"),
+            "missing oracle item fixtures"
+        );
         eprintln!(
             "skipped: need data/world/items.json, data/schema/schema.json and data/oracle/items.json"
         );

@@ -10,7 +10,10 @@ use crate::damage::{DamageHandler, Outcome};
 use crate::effects::Effect;
 use crate::geometry::{Vec3, add, normalized, rotate, scale, sqr_distance};
 use crate::players::Players;
-use crate::scp096::{self, Action, Collisions, Context, Destructible, Me, Target};
+use crate::scp096::{
+    self, Action, Collisions, Context, Destructible, Gate, Me, PRY_DOOR_KILL_HEIGHT,
+    PRY_DOOR_KILL_RADIUS, Target,
+};
 use crate::scp173::{DEFAULT_X_SCREEN_EDGE, TARGET_BACKTRACKING};
 use crate::subroutines::SubroutineMessage;
 use crate::waypoints::RelativePosition;
@@ -120,6 +123,18 @@ impl Session {
         out
     }
 
+    /// The `PryableDoor` named by a pry-gate command, resolved through this frame's door snapshot.
+    fn scp096_gate(&self, payload: &[u8]) -> Option<Gate> {
+        let key = crate::doors::Doors::pry_gate_ref(payload)?;
+        self.pry_gates.get(&key).map(|g| Gate {
+            net_id: g.net_id,
+            component: g.component,
+            position: g.position,
+            target_state: g.target_state,
+            exact_state: g.exact_state,
+        })
+    }
+
     /// `SubroutineMessage.ServerApplyTrigger` for SCP-096's subroutines.
     pub(crate) fn on_scp096_subroutine(
         &mut self,
@@ -142,11 +157,17 @@ impl Session {
         };
         let targets = self.scp096_targets(conn, players, now, sphere);
         let destructibles = sphere.map_or_else(Vec::new, |(c, r)| self.scp096_destructibles(c, r));
+        let gate = if msg.index == p.prygate {
+            self.scp096_gate(&msg.payload)
+        } else {
+            None
+        };
         let result = s.on_command(
             &p,
             &self.scp096_context(now),
             msg.index,
             &msg.payload,
+            gate,
             &me,
             &targets,
             &destructibles,
@@ -177,12 +198,24 @@ impl Session {
             let me = self.scp096_me(conn, players, now);
             // The charge's box: the hub's position + offset, the box's reach as the radius.
             let charging = self.scp096.get(&conn).is_some_and(|s| s.is_charging());
-            let sphere = charging.then(|| {
+            let pry_sphere = self
+                .scp096
+                .get(&conn)
+                .and_then(|s| s.pry_gate())
+                .map(|gate| {
+                    (
+                        add(gate.position, [0.0, PRY_DOOR_KILL_HEIGHT, 0.0]),
+                        PRY_DOOR_KILL_RADIUS,
+                    )
+                });
+            let sphere = if charging {
                 let yaw_rot = crate::geometry::yaw_rotation(me.camera.yaw);
                 let center = add(me.position, rotate(yaw_rot, p.charge_offset));
                 let reach = crate::geometry::length(p.charge_extents);
-                (center, reach)
-            });
+                Some((center, reach))
+            } else {
+                pry_sphere
+            };
             let targets = self.scp096_targets(conn, players, now, sphere);
             let destructibles =
                 sphere.map_or_else(Vec::new, |(c, r)| self.scp096_destructibles(c, r));
@@ -222,6 +255,29 @@ impl Session {
             return false;
         };
         let actions = state.server_try_enable_input(&p, duration, now);
+        for a in actions {
+            self.run_scp096_action(conn, a, players, world, server, now);
+        }
+        true
+    }
+
+    /// `AbilityCooldownReset` for SCP-096: clear the charge cooldown and send its
+    /// confirmation (`UpdateCooldown`).
+    pub fn scp096_charge_cooldown_reset(
+        &mut self,
+        conn: ConnectionId,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) -> bool {
+        let Some(p) = self.scp096_params.clone() else {
+            return false;
+        };
+        let Some(state) = self.scp096.get_mut(&conn) else {
+            return false;
+        };
+        let actions = state.charge_cooldown_reset_actions(&p, now);
         for a in actions {
             self.run_scp096_action(conn, a, players, world, server, now);
         }
@@ -307,10 +363,36 @@ impl Session {
                 }
                 Vec::new()
             }
+            Action::PryGate { gate } => {
+                let key = (gate.net_id, usize::from(gate.component));
+                // The door's own acceptance is checked against this frame's snapshot, and the
+                // snapshot is consumed so two 096s cannot pry one door on the same frame.
+                let Some(cached) = self.pry_gates.get_mut(&key) else {
+                    return Vec::new();
+                };
+                if !cached.can_pry {
+                    return Vec::new();
+                }
+                cached.can_pry = false;
+                self.pending_door_ops
+                    .push(crate::doors::DoorOp::PryGate { door: key });
+                let Some(p) = self.scp096_params.clone() else {
+                    return Vec::new();
+                };
+                let mut follow_up = Vec::new();
+                if let Some(s) = self.scp096.get_mut(&owner) {
+                    s.confirm_pry_gate(&p, gate, now, &mut follow_up);
+                }
+                let mut logs = vec![format!("connection {owner} pried gate {}", gate.net_id)];
+                for a in follow_up {
+                    logs.extend(self.run_scp096_action(owner, a, players, world, server, now));
+                }
+                logs
+            }
             Action::Hitmarker => {
                 let mut w = mirror_proto::NetworkWriter::new();
                 crate::damage::write_hitmarker(&mut w, 1.0);
-                let packed = mirror_proto::pack(self.hitmarker_id, w.as_bytes());
+                let packed = mirror_proto::pack(self.network.hitmarker_id, w.as_bytes());
                 server.send_packed(owner, &packed, sl_net::server::RELIABLE, now);
                 if let Some(target) = players.get(owner) {
                     for &spec in &self.order {

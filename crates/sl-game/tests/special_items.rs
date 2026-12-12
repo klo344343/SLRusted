@@ -105,7 +105,7 @@ fn setup_with_holiday_and_waypoints(active_holiday: i32, waypoints: Waypoints) -
     let mut server = MirrorServer::new(ServerConfig::default());
     players.spawn_host(&mut world, &mut server, 0.0).unwrap();
     let bowl_id = world.spawn(&mut server, instantiate(bowl), None, 0.0);
-    session.force_start(&mut world);
+    session.force_start(&mut world, 0.0);
     session.register_facility_object(
         bowl_id,
         bowl,
@@ -312,6 +312,43 @@ fn selection_is_timed_and_individual_candy_is_transferable() {
     assert_eq!(s.candy(2, new_serial), Some([Candy::Yellow].as_slice()));
 }
 
+/// `Scp330NetworkHandler.ServerSelectCandy` replaces `CurrentUsable` unconditionally:
+/// selecting another candy mid-eat restarts the use timer with the new candy and leaves
+/// the previously selected one in the bag (no eating-in-progress guard in the handler).
+#[test]
+fn reselecting_candy_restarts_eating_with_the_new_selection() {
+    let Some(mut s) = setup() else { return };
+    let serial = s.grant(1, Candy::Blue);
+    assert_eq!(s.grant(1, Candy::Yellow), serial);
+    s.equip(1, serial);
+    // Start eating Blue (index encoded as 1) at t=0; use time is in (1.0, 1.6].
+    assert!(s.select(1, serial, 1, 0.0));
+    s.step(1.0);
+    assert_eq!(s.session.health(1).unwrap().ahp.value(), 0.0);
+    // Re-select Yellow (encoded 2) mid-eat: the native handler replaces the pending
+    // use, so Blue is NOT eaten at its original finish and Yellow's timer restarts now.
+    assert!(s.select(1, serial, 2, 1.0));
+    s.step(1.6);
+    assert_eq!(
+        s.session.health(1).unwrap().ahp.value(),
+        0.0,
+        "Blue was eaten despite the re-selection"
+    );
+    assert_eq!(
+        s.candy(1, serial),
+        Some([Candy::Blue, Candy::Yellow].as_slice())
+    );
+    // Yellow finishes one use-time after the re-selection, not after t=0.
+    s.step(2.6);
+    assert_eq!(s.candy(1, serial), Some([Candy::Blue].as_slice()));
+    // Blue was never consumed by the abandoned first selection; eating it now applies it.
+    s.equip(1, serial);
+    assert!(s.select(1, serial, 1, 2.7));
+    s.step(4.3);
+    assert_eq!(s.session.health(1).unwrap().ahp.value(), 30.0);
+    assert_eq!(s.candy(1, serial), None);
+}
+
 #[test]
 fn dropping_a_bag_and_collecting_only_what_fits_preserves_the_remaining_candy() {
     let Some(mut s) = setup() else { return };
@@ -449,6 +486,88 @@ fn scp244_use_deploys_and_the_active_jar_takes_longer_to_collect() {
     s.step(38.0);
     s.step(49.0);
     assert!(s.world.get(net_id).is_none());
+}
+
+/// Full cycle: collect the active jar (its fog lingers at the old spot), then
+/// use it again — the redeployed jar is a new live cloud that must outlive the
+/// old object's expiry instead of being destroyed with it.
+#[test]
+fn scp244_redeploy_after_pickup_outlives_the_old_cloud() {
+    let Some(mut s) = setup() else { return };
+    let inventory = s.session.inventories_mut().unwrap();
+    let serial = inventory
+        .give(
+            1,
+            item::SCP244A,
+            1,
+            &s.players,
+            &mut s.world,
+            &mut s.server,
+            0.0,
+        )
+        .unwrap();
+    assert_eq!(
+        inventory.select_serial(1, serial, &s.players, &mut s.world),
+        Some((serial, item::SCP244A))
+    );
+    let [lo, hi] = serial.to_le_bytes();
+    assert!(s.session.on_usable(1, &[0, lo, hi], &mut s.server, 0.0));
+    s.step(2.2);
+    let old_id = s
+        .world
+        .objects()
+        .find(|(_, object)| object.asset_id == s.jar.asset_id)
+        .expect("regenerate items.json to deploy SCP-244")
+        .0;
+    for quarter in 9..72 {
+        s.step(f64::from(quarter) / 4.0);
+    }
+    s.search(2, old_id, 18.0);
+    s.step(27.0);
+    assert!(
+        s.session
+            .inventory_items(2)
+            .contains(&(serial, item::SCP244A)),
+        "second player must collect the deployed jar first"
+    );
+    assert_eq!(
+        s.jar_state(old_id, "_syncState"),
+        3,
+        "fog lingers after pickup"
+    );
+
+    // Carry and use the same serial again: a fresh jar object deploys.
+    assert_eq!(
+        s.session
+            .inventories_mut()
+            .unwrap()
+            .select_serial(2, serial, &s.players, &mut s.world),
+        Some((serial, item::SCP244A))
+    );
+    assert!(s.session.on_usable(2, &[0, lo, hi], &mut s.server, 27.0));
+    s.step(29.2);
+    let new_id = s
+        .world
+        .objects()
+        .find(|(id, object)| *id != old_id && object.asset_id == s.jar.asset_id)
+        .expect("redeploy must spawn a new jar object")
+        .0;
+    assert_ne!(new_id, old_id);
+    assert_eq!(s.jar_state(new_id, "_syncState"), 1);
+
+    // The old picked-up cloud expires on its own schedule (gone by t=49 in the
+    // collect test above); the redeployed cloud must survive that expiry.
+    s.step(49.0);
+    assert!(
+        s.world.get(old_id).is_none(),
+        "old cloud object must expire"
+    );
+    assert!(
+        s.world.get(new_id).is_some(),
+        "redeployed jar must not expire with it"
+    );
+    assert_eq!(s.jar_state(new_id, "_syncState"), 1);
+    assert!(s.jar_state(new_id, "_syncSizePercent") > 0);
 }
 
 #[test]

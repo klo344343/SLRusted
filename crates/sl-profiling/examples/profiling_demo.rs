@@ -2,7 +2,9 @@
 //!
 //! Run with `cargo run -p sl-profiling --features profiling --example profiling_demo -- DIR [N]`.
 
-use sl_profiling::{ProfileData, begin, count_copy, scopes};
+use sl_profiling::{
+    ProfileData, begin, collector, count_copy, mark_counting_allocator_installed, scopes,
+};
 use std::mem::size_of;
 use std::path::PathBuf;
 
@@ -10,6 +12,11 @@ use std::path::PathBuf;
 static ALLOC: sl_profiling::CountingAllocator = sl_profiling::CountingAllocator;
 
 fn main() {
+    // A dedicated profiling binary owns both opt-ins: the allocator announcement
+    // describes this process, and the session actually enables span recording.
+    mark_counting_allocator_installed();
+    let _collection = collector::start_collection(collector::configured_sample_limit());
+
     let out = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)

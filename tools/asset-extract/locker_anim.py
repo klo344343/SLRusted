@@ -12,14 +12,15 @@ hierarchy path from the locker's identity root, translation delta, rotation delt
 the pivot those rotations are about, and any `m_Center` shift of a collider under them. All of it
 is in the identity root's space, which is what the collision world places colliders in.
 
-The clips' exact curves live in the compressed `m_StreamedClip`, which this extractor does not
-decode: the server interpolates linearly between the confirmed start and stop poses (the same
-approximation the door panels use, with exact endpoints and timings).
+It also carries `compiled_curves`: the exact streamed polynomial keys of both states, with each
+binding's authored local pose and hierarchy chain. The server evaluates them when they are
+complete, which reproduces the original curve shape rather than a linear interpolation. The
+linear `panels` above stay as the fallback for clips this evaluator cannot drive.
 """
 
 from __future__ import annotations
 
-from door_anim import _path_to, _transform, door_animation
+from door_anim import _matrix_quat, _path_to, _pose_relative, _transform, door_animation
 
 LOCKER_SCRIPTS = {
     "MapGeneration.Distributors.Locker",
@@ -36,12 +37,29 @@ def _chambers(ex, root_go) -> list[dict]:
     """Every `LockerChamber` under a locker's identity that has an animator with panel travel."""
     out: list[dict] = []
 
+    waypoints = {}
+
     def walk(go):
         for comp in go.m_Component:
             reader = comp.component.deref()
             if reader.type.name != "MonoBehaviour":
                 continue
             script = ex.script_name(reader)
+            if script == "RelativePositioning.LockerWaypoint":
+                tree = ex.typetree(reader, script)
+                if tree:
+                    chamber = ex.pptr(reader, tree["_trackedChamber"]).read().m_GameObject.read()
+                    pose = _pose_relative(go, root_go)
+                    bounds = tree["_localBounds"]
+                    xyz = lambda v: [v[k] for k in ("x", "y", "z")]
+                    waypoints[_path_to(chamber, root_go)] = {
+                        "path": _path_to(go, root_go),
+                        "position": [row[3] for row in pose[:3]],
+                        "rotation": _matrix_quat(pose),
+                        "center": xyz(bounds["m_Center"]),
+                        "extents": xyz(bounds["m_Extent"]),
+                    }
+                continue
             if script not in CHAMBER_SCRIPTS:
                 continue
             tree = ex.typetree(reader, script)
@@ -51,7 +69,13 @@ def _chambers(ex, root_go) -> list[dict]:
             if path is None:
                 continue
             anim = door_animation(
-                ex, reader, tree, root_go, anim_field="_animator", with_rotation=True
+                ex,
+                reader,
+                tree,
+                root_go,
+                anim_field="_animator",
+                with_rotation=True,
+                with_authored=True,
             )
             if anim is None or not anim.get("panels"):
                 continue
@@ -61,6 +85,7 @@ def _chambers(ex, root_go) -> list[dict]:
                     "open_time": anim["open_time"],
                     "close_time": anim["close_time"],
                     "panels": anim["panels"],
+                    "compiled_curves": anim["compiled_curves"],
                 }
             )
         transform = _transform(go)
@@ -68,6 +93,9 @@ def _chambers(ex, root_go) -> list[dict]:
             walk(child.read().m_GameObject.read())
 
     walk(root_go)
+    for chamber in out:
+        if chamber["path"] in waypoints:
+            chamber["pickup_waypoint"] = waypoints[chamber["path"]]
     return out
 
 

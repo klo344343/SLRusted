@@ -13,6 +13,18 @@ use crate::waypoints::Waypoints;
 pub const ROLE_SYNC_INFO: &str = "PlayerRoles.RoleSyncInfo";
 pub const ROLE_SYNC_INFO_PACK: &str = "PlayerRoles.RoleSyncInfoPack";
 
+/// `PlayerRoles.RoleSpawnFlags` (15.0): bit flags of `ServerSetRole`, serialized to the
+/// owner as one byte (`PlayerRoleBase.Serialize`) ahead of the public spawn data.
+pub mod spawn_flags {
+    pub const NONE: u8 = 0;
+    pub const ASSIGN_INVENTORY: u8 = 1;
+    pub const USE_SPAWNPOINT: u8 = 2;
+    /// 15.0 added this bit: the client shows the role intro/start screen only when set.
+    pub const SHOW_INTRO_SCREEN: u8 = 4;
+    /// `RoleSpawnFlags.All` is `-1` in C#; as a byte that is `0xFF`.
+    pub const ALL: u8 = u8::MAX;
+}
+
 /// `PlayerRoles.RoleTypeId`.
 pub mod role {
     pub const NONE: i8 = -1;
@@ -46,6 +58,8 @@ pub mod role {
     pub const ZOMBIE_FLAMINGO: i8 = 27;
     pub const NTF_FLAMINGO: i8 = 28;
     pub const CHAOS_FLAMINGO: i8 = 29;
+    pub const SCP_953: i8 = 30;
+    pub const DRIVABLE_CHAOS_CAR: i8 = 31;
 }
 
 /// `PlayerRoles.Team`.
@@ -61,7 +75,7 @@ pub mod team {
 }
 
 /// `RoleTypeId` names, by value from -1 (None) on.
-const ROLE_NAMES: [&str; 31] = [
+const ROLE_NAMES: [&str; 33] = [
     "None",
     "Scp173",
     "ClassD",
@@ -93,6 +107,8 @@ const ROLE_NAMES: [&str; 31] = [
     "ZombieFlamingo",
     "NtfFlamingo",
     "ChaosFlamingo",
+    "Scp953",
+    "DrivableChaosCar",
 ];
 
 /// The `RoleTypeId` name of a role.
@@ -125,6 +141,7 @@ pub fn cassie_scp_number(r: i8) -> (&'static str, &'static str) {
         role::SCP_096 => ("096", "0 9 6 "),
         role::SCP_079 => ("079", "0 7 9 "),
         role::SCP_939 => ("939", "9 3 9 "),
+        role::SCP_953 => ("953", "9 5 3 "),
         role::SCP_3114 => ("3114", "3 1 1 4 "),
         // `ConvertSCP` logs the missing translation and falls back to 404.
         _ => ("404", "4 0 4 "),
@@ -189,6 +206,7 @@ pub fn is_scp(r: i8) -> bool {
             | role::SCP_096
             | role::SCP_939
             | role::SCP_3114
+            | role::SCP_953
     )
 }
 
@@ -305,6 +323,9 @@ pub fn is_supported(role: i8) -> bool {
     is_scp(role)
         || is_human(role)
         || is_flamingo(role)
+        // The Chaos car is a relay-only role (`ChaosCarSynchronizer` rebroadcast);
+        // its data is ported even though it has no FPC body or health bar.
+        || role == role::DRIVABLE_CHAOS_CAR
         || matches!(
             role,
             role::NONE | role::SPECTATOR | role::OVERWATCH | role::FILMMAKER | role::SCP_079
@@ -323,6 +344,9 @@ pub struct PlayerRole {
     /// `PlayerRoleManager.ServerSetRole`'s `RoleChangeReason`, synced by `Scp1507Role`
     /// (`WritePublicSpawnData` prepends it). Defaults to `RoundStart`.
     pub spawn_reason: u8,
+    /// `PlayerRoleBase.ServerSpawnFlags` (`(byte)RoleSpawnFlags`): sent to the owner ahead
+    /// of the public spawn data; the client gates the intro screen on `ShowIntroScreen`.
+    pub spawn_flags: u8,
 }
 
 impl Default for PlayerRole {
@@ -333,6 +357,7 @@ impl Default for PlayerRole {
             yaw: 0.0,
             unit_name_id: 0,
             spawn_reason: crate::roles::change_reason::ROUND_START,
+            spawn_flags: spawn_flags::ALL,
         }
     }
 }
@@ -385,20 +410,47 @@ pub fn write_role_sync(
     waypoints: &Waypoints,
     zombie: Option<(u16, bool)>,
 ) {
+    write_role_sync_with_screen(
+        w,
+        target_net_id,
+        r,
+        receiver_is_target,
+        receiver_has_gameplay_data,
+        waypoints,
+        zombie,
+        None,
+    );
+}
+
+/// All role-change paths, including death, share the owner's flags header.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_role_sync_with_screen(
+    w: &mut NetworkWriter,
+    target_net_id: u32,
+    r: &PlayerRole,
+    receiver_is_target: bool,
+    receiver_has_gameplay_data: bool,
+    waypoints: &Waypoints,
+    zombie: Option<(u16, bool)>,
+    death_screen: Option<&[u8]>,
+) {
     w.write_u32(target_net_id).write_i8(visible_role(
         r.role,
         receiver_is_target,
         receiver_has_gameplay_data,
     ));
+    // `PlayerRoleBase.Serialize(writer, isReceiverOwner)`: the spawn flags byte goes
+    // to the owner only, ahead of the public (and private) spawn data.
+    if receiver_is_target {
+        w.write_u8(r.spawn_flags);
+    }
     match r.role {
         x if is_flamingo(x) => {
             // Scp1507Role.WritePublicSpawnData: the spawn reason byte, then the base data.
             w.write_u8(r.spawn_reason);
             let position = waypoints.relative(r.position);
             position.write(w);
-            w.write_u16(sync_horizontal(
-                waypoints.relative_yaw(position.waypoint, r.yaw),
-            ));
+            w.write_u16(sync_horizontal(r.yaw));
         }
         x if is_human(x) || is_scp(x) => {
             // HumanRole: Foundation Forces carry a unit name id.
@@ -410,17 +462,18 @@ pub fn write_role_sync(
                 let (max, confirm) = zombie.unwrap_or((0, false));
                 w.write_u16(max).write_bool(confirm);
             }
-            // FpcStandardRoleBase.WritePublicSpawnData. The horizontal angle is relative to
-            // the written waypoint (`FpcMouseLook.GetSyncValues`).
+            // FpcStandardRoleBase.WritePublicSpawnData uses GetSyncValues(0), not
+            // the position waypoint used by ordinary movement updates.
             let position = waypoints.relative(r.position);
             position.write(w);
-            w.write_u16(sync_horizontal(
-                waypoints.relative_yaw(position.waypoint, r.yaw),
-            ));
+            w.write_u16(sync_horizontal(r.yaw));
         }
         role::SPECTATOR | role::OVERWATCH if receiver_is_target => {
-            // SpectatorRole.WritePrivateSpawnData: no death screen.
-            w.write_u8(0);
+            // SpectatorRole.WritePrivateSpawnData: only the dying owner gets the handler.
+            w.write_bytes(match (r.role, death_screen) {
+                (role::SPECTATOR, Some(screen)) => screen,
+                _ => &[0], // SpectatorSpawnReason.None
+            });
         }
         _ => {}
     }
@@ -485,6 +538,12 @@ pub struct Assignment {
 }
 
 impl RoleAssigner {
+    /// Mirrors `Session::set_scp953`: without valid disguise data SCP-953 stays
+    /// out of the round-start pool instead of spawning uninitialized.
+    pub fn set_scp953_available(&mut self, available: bool) {
+        self.scps.set_scp953_available(available);
+    }
+
     /// `RoleAssigner.OnRoundStarted` for the eligible players (`CheckPlayer`): user ids and SCP
     /// preferences in `AllHubs` order. Returns indices into `players`.
     pub fn assign(
@@ -587,7 +646,10 @@ mod tests {
         assert_eq!(parse_role("FacilityGuard"), Some(role::FACILITY_GUARD));
         assert_eq!(parse_role("-1"), Some(role::NONE));
         assert_eq!(parse_role("29"), Some(29));
-        assert_eq!(parse_role("30"), None);
+        assert_eq!(parse_role("30"), Some(role::SCP_953));
+        assert_eq!(parse_role("31"), Some(role::DRIVABLE_CHAOS_CAR));
+        assert_eq!(parse_role("32"), None);
+        assert_eq!(parse_role("scp953"), Some(role::SCP_953));
         assert_eq!(parse_role("Janitor"), None);
         assert_eq!(role_name(role::CLASS_D), "ClassD");
     }
@@ -705,7 +767,66 @@ mod tests {
             &w,
             None,
         );
-        assert_eq!(spectator.as_bytes(), &[7, 0, 0, 0, 2, 0]);
+        assert_eq!(spectator.as_bytes(), &[7, 0, 0, 0, 2, 0xFF, 0]);
+        // The owner also gets the spawn flags byte (`PlayerRoleBase.Serialize`)
+        // ahead of the unit id and the FPC spawn data; other receivers do not.
+        let mut owner = NetworkWriter::new();
+        write_role_sync(
+            &mut owner,
+            7,
+            &PlayerRole {
+                role: role::CLASS_D,
+                position: [1.0, 0.0, 0.0],
+                yaw: 180.0,
+                spawn_flags: spawn_flags::ASSIGN_INVENTORY | spawn_flags::USE_SPAWNPOINT,
+                ..Default::default()
+            },
+            true,
+            false,
+            &w,
+            None,
+        );
+        assert_eq!(
+            owner.as_bytes(),
+            &[7, 0, 0, 0, 1, 3, 32, 0, 1, 0, 0, 0, 0, 0x00, 0x80]
+        );
+    }
+
+    #[test]
+    fn role_sync_writes_world_look_on_rotated_waypoints() {
+        let mut waypoints = Waypoints::default();
+        let id = waypoints
+            .add_toy_waypoint(
+                [0.0; 3],
+                crate::geometry::yaw_rotation(90.0),
+                [20.0; 3],
+                0.0,
+                false,
+            )
+            .unwrap();
+        let position = [0.0, 0.0, 1.0];
+        let yaw = 135.0;
+        assert_eq!(waypoints.relative(position).waypoint, id);
+        assert_ne!(
+            sync_horizontal(waypoints.relative_yaw(id, yaw)),
+            sync_horizontal(yaw)
+        );
+        for role in [role::CLASS_D, role::SCP_953, role::FLAMINGO] {
+            let r = PlayerRole {
+                role,
+                position,
+                yaw,
+                ..Default::default()
+            };
+            for owner in [false, true] {
+                let mut out = NetworkWriter::new();
+                write_role_sync(&mut out, 9, &r, owner, false, &waypoints, None);
+                assert!(
+                    out.as_bytes()
+                        .ends_with(&sync_horizontal(yaw).to_le_bytes())
+                );
+            }
+        }
     }
 
     #[test]
@@ -745,10 +866,11 @@ mod tests {
         let mut to_privileged = NetworkWriter::new();
         write_role_sync(&mut to_privileged, 9, &overwatch, false, true, &w, None);
         assert_eq!(to_privileged.as_bytes(), &[9, 0, 0, 0, 21]);
-        // The owner is told its role and gets the private spawn data (no death screen).
+        // The owner is told its role and gets the flags byte plus the private
+        // spawn data (no death screen).
         let mut to_owner = NetworkWriter::new();
         write_role_sync(&mut to_owner, 9, &overwatch, true, false, &w, None);
-        assert_eq!(to_owner.as_bytes(), &[9, 0, 0, 0, 21, 0]);
+        assert_eq!(to_owner.as_bytes(), &[9, 0, 0, 0, 21, 0xFF, 0]);
 
         let mut pack = NetworkWriter::new();
         write_role_pack(

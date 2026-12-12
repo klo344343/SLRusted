@@ -259,8 +259,8 @@ static class AuthVectors
         // A full preauth request as the client builds it (field order from the server's parser).
         var w = new LiteNetLib.Utils.NetDataWriter();
         Put(w, (byte)0);           // client type: game client
-        Put(w, (byte)14); Put(w, (byte)2); Put(w, (byte)9);
-        Put(w, true); Put(w, (byte)7); // backward compatibility flag + revision
+        Put(w, (byte)15); Put(w, (byte)0); Put(w, (byte)0);
+        Put(w, false); // backward compatibility flag (15.0 has none against 15.0.0)
         Put(w, 0);                 // challenge id
         Put(w, "76561198000000000@steam");
         Put(w, 1762400000L);

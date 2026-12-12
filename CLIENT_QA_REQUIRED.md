@@ -1,58 +1,49 @@
-# CLIENT_QA_REQUIRED — SCP-127 voice events
+# Original-client QA
 
-Server-side event selection and delivery are covered by automated tests. The official client must
-confirm the audible and visual result: SLRusted sends only the original 14.2.9 Autosync RPCs and
-translation ids from `data/world/items.json`; it does not generate voice or replace it with chat
-messages.
+Use the client version named in each section and an isolated local server. Record SHA, OS, game version, seed, TPS, exact steps, and PASS / FAIL / NOT TESTED. The historical Alpha 3 sections below apply to 14.2.9 at `7e1afb4`; previously accepted scenarios are listed in [Alpha 3 validation](docs/alpha3-validation.md).
 
-## Setup
+## Alpha 5 (15.0) — CLIENT_QA_REQUIRED
 
-1. Use a freshly extracted `data/world/items.json` and `data/world/cassie.json`. No extractor
-   regeneration is required for this change.
-2. Join at least three clients: an SCP-127 owner (Class-D is used by the automated tests), a
-   second observer in the same round, and one player who joins after the owner already holds the
-   weapon.
-3. Give SCP-127 through `/give`, a map pickup, a locker, an SCP-914 result and a role loadout.
-   Each path must produce one `OwnerRegistered` for the new holder, received by the owner and by
-   observers.
-4. Confirm the wire payload is `[sync id 15, RpcType 0, ReferenceHub player id]`. On late join the
-   new client receives only that registration for each existing SCP-127; older clients are not
-   re-sent it.
+Target: original 15.0 client on **2026-12-13**, against the exact Windows candidate SHA in [the server handoff](docs/alpha5-phase2-server-handoff.md). The following are **NOT TESTED**. Server-side tests do not establish camera, intro or rendering parity, and a client session does not close missing server fixtures:
 
-## Owner and observer audio
+- [ ] SCP-953 grapple camera: transition into the grapple camera, decision camera, and the return animation on normal completion; interruptions by attacker/victim death, role change and disconnect.
+- [ ] Role intro/start screen with `ShowIntroScreen` set (default spawns) and cleared (RA `forcerole` flags byte without bit 4); confirm position/inventory independence on the client.
+- [ ] SCP-953 grapple drag rendering (victim ragdoll carried by the client-side simulator), disguise transitions, bewitch jumpscare, fox-hunt camera offset, chase-theme/shake audio.
+- [ ] DrivableChaosCar driving: first-person/third-person models, steering/braking visuals, position overrides after teleport-style events.
+- [ ] Surface/Elevator visuals on ArtPass (and the Christmas variant): SZ doors, Gate A cabin inner doors, blast gates and chopper flyby.
+- [ ] Join from a second stock client while a grapple or car is active, then from a fresh client after the grapple was abandoned and its owner left. Record the sequence and the terminal body pose separately. Existing-recipient traffic is not proof of late-join rendering.
 
-- [ ] The owner hears every selected line with the native SCP-127 voice and sees the matching
-      subtitle/translation.
-- [ ] A second observer hears the same line from the weapon/owner position, with native range
-      falloff and without duplication.
-- [ ] A late joiner hears subsequent lines after receiving `OwnerRegistered`, with no stale owner.
-- [ ] Dropping the weapon sends the dropped greeting with the previous owner in the extra data;
-      the new holder gets a fresh owner registration.
-- [ ] Owner death, disconnection, destruction and round restart leave no voiced line addressed to
-      a former owner; a new round is silent until the gun is picked up again.
+Do not mark any of these PASS from server tests alone.
 
-## Triggers and timing
+## Immediate: shotgun on the released build
 
-Each item below must fire at most once per queued event, with the extracted translation and
-priority; repeated lines must not repeat until the collection's pool is exhausted.
+At 120 TPS, seed 409001262, using fresh Alpha 3 item data:
 
-- [ ] Draw and chamber animation events (`Play(voice_collection)`), including the pickup draw.
-- [ ] First-equip greeting, locker greeting when taken from a locker, re-equip greeting, holster
-      greeting on the third frame after holstering, and dropped greeting.
-- [ ] Bad aim only after the configured fraction of the magazine has been fired without a
-      chambered round; taking damage resets the counter.
-- [ ] Idle chatter after the extracted two-to-three-minute interval, reset by any other voice line.
-- [ ] Owner's death, a kill (victim role selects the line), and a tier/rank-up.
-- [ ] Spawn-wave line only after the matching CASSIE announcement finishes, including NTF and
-      Chaos mini waves; the faction must match the announced wave.
-- [ ] SCP termination commentary only after the matching CASSIE announcement finishes.
-- [ ] Firing, magazine regeneration, tier progression and Hume Shield behaviour are unchanged by
-      the voice events.
+- [ ] With exactly one shell missing: verify the appropriate insertion animation, actual shell count and transition to ready/pump when required.
+- [ ] 14/16: verify the two-shell load and correct exit timing.
+- [ ] Reload from empty; fire after the full cycle completes.
+- [ ] Interrupt empty reload after insertion; verify chamber/pump, then fire.
+- [ ] Interrupt partial reload; verify actual ammunition and ability to fire.
+- [ ] Hold LMB while reloading/interruption; verify the client and server agree on readiness.
+- [ ] Record visual timing, input and any mismatch between tube/chamber/UI separately from inability to shoot.
 
-## Reporting
+Do not infer that the latest extracted `normalizedTime` transition is accepted from a server regression alone. Logicer and the tested automatic weapons passed earlier and need retesting only when affected.
 
-Record the client build, round seed, who held SCP-127, the exact trigger attempted, whether the
-owner and each observer heard it, and any subtitle or positional-audio mismatch. If a line is
-missing, include the server timestamp and the client-side Autosync payload `[sync id, RpcType,
-trigger, translation, priority, extra]`; the server tests already prove the sequence up to that
-envelope.
+## When working on facility animation and physics
+
+- [ ] Experimental Weapon Locker: compare collision poses to existing Oracle recording, open/close/reverse, walk and drop items near moving panels.
+- [ ] Jailbird and 3-X Particle Disruptor containers: compare each prefab's own animation and collision trajectory; verify interactions separately.
+- [ ] Ragdoll: capture a rare launch if reproduced, with role, damage source, movement immediately before death and client observations. No artificial velocity clamp.
+- [ ] SCP-018: record initial and subsequent bounces separately; late trajectory discrepancy is already known.
+- [ ] Chaos transport lethal trigger: check dynamic alignment and the relevant seasonal variant when implemented.
+
+## Wider QA (next stabilization milestone)
+
+- [ ] Multiple clients: join, reconnect, late join, observers, scene restart and replication.
+- [ ] SCP-127 other voice triggers, owner/observer sound, late join and lifecycle cleanup.
+- [ ] SCP-1344 visor detection/late join; PitDeath and elevator sound; SCP-1507 relocation steps and SCP-939 ripples.
+- [ ] Remaining SCP roles, effects, inventory, weapons, CASSIE, Remote Admin, voice and facility interactions per their individual reports.
+- [ ] Native Linux private fixture preflight and original-client validation; repeat affected Windows checks on the same SHA.
+- [ ] Configuration startup/reload, disabled CLR without .NET, trusted managed plugin fixtures where enabled, graceful shutdown.
+
+The [historical detailed checklist](docs/history/pre-documentation-CLIENT_QA_REQUIRED.md) retains individual role and voice cases. The earlier [Alpha 2 checklist](docs/alpha2-owner-acceptance.md) and [round validation](docs/round-validation.md) are reference material, not proof of completion. Avoid reopening accepted movement without a reproducible regression.

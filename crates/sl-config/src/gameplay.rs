@@ -8,13 +8,13 @@
 //! Precedence, highest first:
 //!
 //! 1. command line flags (`--port`, `--bind`, ... and the official `-port`, `-appdatapath`);
-//! 2. `slrusted.toml` (the SLRusted settings file; only sections it actually contains);
+//! 2. explicit fields in `slrusted.toml` (legacy compatibility);
 //! 3. `config/<port>/config_gameplay.txt` (the game's file, copied from `ConfigTemplates` on
 //!    first start like `ConfigFile.GetConfigPath`);
 //! 4. the defaults of the original getters (which SLRusted's own defaults sometimes differ
 //!    from, e.g. `player_list_title`).
 //!
-//! A `slrusted.toml` section counts only when the file exists and the section is present.
+//! An explicit TOML field overrides only its corresponding gameplay setting.
 //! Newly generated examples are commented out; the exact untouched legacy template is also
 //! treated as implicit defaults. Edited legacy files retain their existing precedence.
 
@@ -48,16 +48,33 @@ pub fn config_gameplay_path(
     if path.exists() {
         return Ok((path, false));
     }
-    // File.Copy("ConfigTemplates/config_gameplay.template.txt", ...): a missing template is
-    // logged by the caller and the game runs on its getter defaults.
-    if let Some(templates) = templates {
-        let template = templates.join("config_gameplay.template.txt");
-        if template.exists() {
-            std::fs::copy(&template, &path)?;
-            return Ok((path, true));
-        }
+    let contents = match templates {
+        Some(dir) => match std::fs::read(dir.join("config_gameplay.template.txt")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_gameplay_text(),
+            Err(error) => return Err(error),
+        },
+        None => default_gameplay_text(),
+    };
+    let created = sl_admin::fileio::create_file(&path, &contents)?;
+    Ok((path, created))
+}
+
+fn default_gameplay_text() -> Vec<u8> {
+    let mut text = String::from(
+        "# Set a key to override its built-in default. Settings use the key: value format.\n\
+         # For example:\n\
+         # server_name: My Server Name\n\
+         # max_players: 20\n\
+         # online_mode: true\n\
+         # enable_whitelist: false\n\n",
+    );
+    for key in KNOWN_KEYS {
+        text.push_str("# ");
+        text.push_str(key);
+        text.push_str(": default\n");
     }
-    Ok((path, false))
+    text.into_bytes()
 }
 
 /// The settings `config_gameplay.txt` can change, with the original getter defaults.
@@ -260,6 +277,11 @@ pub const KNOWN_KEYS: &[&str] = &[
     "ratelimit_playerInteract_window",
     "same_account_joining",
     "use_global_bans",
+    "global_mutes_voicechat",
+    "global_mutes_intercom",
+    "hide_patreon_badges_by_default",
+    "hide_staff_badges_by_default",
+    "hide_management_badges_by_default",
     "gban_ban_ip",
     "enable_fast_round_restart",
     "fast_round_restart_delay",
@@ -392,12 +414,18 @@ fn supported(key: &str) -> bool {
             | "online_mode"
             | "authentication_timeout"
             | "ip_banning"
+            | "gban_ban_ip"
             | "enable_whitelist"
             | "ratelimit_kick"
             | "ratelimit_commands_threshold"
             | "ratelimit_commands_window"
             | "same_account_joining"
             | "use_global_bans"
+            | "global_mutes_voicechat"
+            | "global_mutes_intercom"
+            | "hide_patreon_badges_by_default"
+            | "hide_staff_badges_by_default"
+            | "hide_management_badges_by_default"
             | "enforce_same_ip"
             | "no_enforcement_for_local_ip_addresses"
             | "broadcast_kicks"
@@ -595,158 +623,339 @@ fn read_friendly_fire(yaml: &YamlConfig, ff: &mut crate::FriendlyFire, invalid: 
     ff.ignore_class_d = yaml.get_bool("ff_detector_classD_can_damage_classD", false);
 }
 
-/// Reads `config_gameplay.txt` on top of `base` (the TOML settings). `toml_sections` are the
-/// section names the TOML file actually contains: those win over the game file.
-pub fn overlay(
-    base: &Config,
-    yaml: &YamlConfig,
-    toml_sections: &HashSet<String>,
-) -> GameplaySettings {
+/// Reads the gameplay config over the TOML base, preserving explicitly configured fields.
+pub fn overlay(base: &Config, yaml: &YamlConfig, toml_keys: &HashSet<String>) -> GameplaySettings {
     let mut c = base.clone();
-    let has = |section: &str| !toml_sections.contains(section);
+    macro_rules! set {
+        ($section:ident.$field:ident, $value:expr) => {
+            if !toml_keys.contains(stringify!($section))
+                && !toml_keys.contains(concat!(stringify!($section), ".", stringify!($field)))
+            {
+                c.$section.$field = $value;
+            }
+        };
+    }
     let present = |key: &str| yaml.try_get_string(key).is_some();
 
     // ServerConsole.ReloadServerName; PlayerList.Title defaults to it.
     let server_name = yaml.get_string("server_name", "My Server Name");
-    if has("lobby") {
-        let title = yaml.get_string("player_list_title", &server_name);
-        if title != "default" {
-            c.lobby.player_list_title = title;
-        }
-        // CharacterClassManager.Init: GetShort("lobby_waiting_time", 20).
-        c.lobby.waiting_time = yaml.get_short("lobby_waiting_time", c.lobby.waiting_time);
+    let title = yaml.get_string("player_list_title", &server_name);
+    if title != "default" {
+        set!(lobby.player_list_title, title);
     }
-    if has("network") {
-        c.network.slots = yaml.get_int("max_players", 20).clamp(1, u16::MAX as i32) as u16;
-        c.network.tickrate = yaml.get_short("server_tickrate", 60).max(1) as u32;
-        c.network.online = yaml.get_bool("online_mode", true);
-        let ip = yaml.get_string("ipv4_bind_ip", "0.0.0.0");
-        if let Ok(addr) = ip.parse() {
-            c.network.bind = addr;
-        }
+    // CharacterClassManager.Init: GetShort("lobby_waiting_time", 20).
+    set!(
+        lobby.waiting_time,
+        yaml.get_short("lobby_waiting_time", c.lobby.waiting_time)
+    );
+    set!(
+        network.slots,
+        yaml.get_int("max_players", 20).clamp(1, u16::MAX as i32) as u16
+    );
+    set!(
+        network.tickrate,
+        yaml.get_short("server_tickrate", 60).max(1) as u32
+    );
+    set!(network.online, yaml.get_bool("online_mode", true));
+    let ip = yaml.get_string("ipv4_bind_ip", "0.0.0.0");
+    if let Ok(addr) = ip.parse() {
+        set!(network.bind, addr);
     }
-    if has("world") {
-        // map_seed: -1 (or 0 here) picks a random seed every round.
-        let seed = yaml.get_int("map_seed", -1);
-        c.world.seed = if seed < 0 { 0 } else { seed };
-    }
-    if has("roles") {
-        c.roles.team_queue = yaml.get_string("team_respawn_queue", DEFAULT_TEAM_QUEUE);
-        c.roles.allow_scp_overflow = yaml.get_bool("allow_scp_overflow", false);
-        c.roles.late_join_time = f64::from(yaml.get_float("late_join_time", 0.0));
-    }
-    if has("gameplay") {
-        let ff = yaml.get_bool("friendly_fire", false);
-        let multiplier = yaml.get_float("friendly_fire_multiplier", 0.4);
-        c.gameplay.friendly_fire = ff;
-        c.gameplay.friendly_fire_multiplier = multiplier;
-        // RoundSummary: Mathf.Clamp(GetInt(...), 5, 1000).
-        c.gameplay.auto_round_restart_time =
-            yaml.get_int("auto_round_restart_time", 10).clamp(5, 1000);
-        c.gameplay.end_round_on_one_player = yaml.get_bool("end_round_on_one_player", false);
-        c.gameplay.keep_items_after_escaping = yaml.get_bool("keep_items_after_escaping", true);
-        c.gameplay.cuffed_escape_changes_team = yaml.get_bool("cuffed_escapee_change_team", true);
-        c.gameplay.disable_decontamination = yaml.get_bool("disable_decontamination", false);
-        c.gameplay.allow_disarmed_interaction = yaml.get_bool("allow_disarmed_interaction", false);
-        c.gameplay.auto_decon_broadcast_enabled =
-            yaml.get_bool("auto_decon_broadcast_enabled", false);
-        c.gameplay.auto_decon_broadcast_message = yaml.get_string(
+    // map_seed: -1 (or 0 here) picks a random seed every round.
+    let seed = yaml.get_int("map_seed", -1);
+    set!(world.seed, if seed < 0 { 0 } else { seed });
+    set!(
+        roles.team_queue,
+        yaml.get_string("team_respawn_queue", DEFAULT_TEAM_QUEUE)
+    );
+    set!(
+        roles.allow_scp_overflow,
+        yaml.get_bool("allow_scp_overflow", false)
+    );
+    set!(
+        roles.late_join_time,
+        f64::from(yaml.get_float("late_join_time", 0.0))
+    );
+    let ff = yaml.get_bool("friendly_fire", false);
+    let multiplier = yaml.get_float("friendly_fire_multiplier", 0.4);
+    set!(gameplay.friendly_fire, ff);
+    set!(gameplay.friendly_fire_multiplier, multiplier);
+    // RoundSummary: Mathf.Clamp(GetInt(...), 5, 1000).
+    set!(
+        gameplay.auto_round_restart_time,
+        yaml.get_int("auto_round_restart_time", 10).clamp(5, 1000)
+    );
+    set!(
+        gameplay.end_round_on_one_player,
+        yaml.get_bool("end_round_on_one_player", false)
+    );
+    set!(
+        gameplay.keep_items_after_escaping,
+        yaml.get_bool("keep_items_after_escaping", true)
+    );
+    set!(
+        gameplay.cuffed_escape_changes_team,
+        yaml.get_bool("cuffed_escapee_change_team", true)
+    );
+    set!(
+        gameplay.disable_decontamination,
+        yaml.get_bool("disable_decontamination", false)
+    );
+    set!(
+        gameplay.allow_disarmed_interaction,
+        yaml.get_bool("allow_disarmed_interaction", false)
+    );
+    set!(
+        gameplay.auto_decon_broadcast_enabled,
+        yaml.get_bool("auto_decon_broadcast_enabled", false)
+    );
+    set!(
+        gameplay.auto_decon_broadcast_message,
+        yaml.get_string(
             "auto_decon_broadcast_message",
             "Light Containment Zone is being decontaminated",
-        );
-        c.gameplay.auto_decon_broadcast_time = yaml.get_ushort("auto_decon_broadcast_time", 10);
-        c.gameplay.stamina_balance_use = yaml.get_float("stamina_balance_use", 0.05);
-        c.gameplay.stamina_balance_immunity = yaml.get_float("stamina_balance_immunity", 3.0);
-        c.gameplay.stamina_balance_regen_cd = yaml.get_float("stamina_balance_regen_cd", 1.0);
-        c.gameplay.stamina_balance_regen_speed = yaml.get_float("stamina_balance_regen_speed", 1.0);
-        c.gameplay.spawn_protect_enabled = yaml.get_bool("spawn_protect_enabled", false);
-        c.gameplay.spawn_protect_time = yaml.get_float("spawn_protect_time", 8.0);
-        c.gameplay.spawn_protect_can_shoot = yaml.get_bool("spawn_protect_can_shoot", false);
-        c.gameplay.spawn_protect_prevent_all = yaml.get_bool("spawn_protect_prevent_all", false);
-        c.gameplay.spawn_protect_team = yaml
-            .get_parsed_list::<i32>("spawn_protect_team")
-            .unwrap_or_default();
-    }
-    if has("warhead") {
-        c.warhead.warhead_tminus_start_duration = yaml.get_int("warhead_tminus_start_duration", 90);
-        c.warhead.warhead_cooldown = yaml.get_int("warhead_cooldown", 40).max(0) as u32;
-        c.warhead.open_doors_on_countdown = yaml.get_bool("open_doors_on_countdown", true);
-        c.warhead.lock_gates_on_countdown = yaml.get_bool("lock_gates_on_countdown", true);
-        c.warhead.isolate_zones_on_countdown = yaml.get_bool("isolate_zones_on_countdown", false);
-        c.warhead.auto_warhead_start_minutes =
-            f64::from(yaml.get_float("auto_warhead_start_minutes", 0.0));
-        c.warhead.auto_warhead_lock = yaml.get_bool("auto_warhead_lock", false);
-        c.warhead.dms_enabled = yaml.get_bool("dms_enabled", true);
-        c.warhead.dms_activation_time = f64::from(yaml.get_float("dms_activation_time", 240.0));
-    }
-    if has("authentication") {
-        c.authentication.timeout = yaml.get_uint("authentication_timeout", 45);
-        c.authentication.enforce_same_ip = yaml.get_bool("enforce_same_ip", true);
-        c.authentication.skip_enforcement_for_local =
-            yaml.get_bool("no_enforcement_for_local_ip_addresses", true);
-        c.authentication.use_global_bans = yaml.get_bool("use_global_bans", true);
-        c.authentication.same_account_joining = yaml.get_bool("same_account_joining", false);
-    }
-    if has("idle") {
-        c.idle.idle_mode_enabled = yaml.get_bool("idle_mode_enabled", true);
-        c.idle.idle_mode_time = yaml.get_uint("idle_mode_time", 5000);
-        c.idle.idle_mode_preauth_time = yaml.get_uint("idle_mode_preauth_time", 30000);
-        c.idle.idle_mode_tickrate = yaml.get_short("idle_mode_tickrate", 1);
-    }
-    if has("respawning") {
-        // StandardWaveConfig<T>.OnConfigRefresh / PrimaryWaveConfig<T>.SizePercentage.
-        c.respawning.ntfspawnwave_enabled = yaml.get_bool("ntfspawnwave_enabled", true);
-        c.respawning.chaosspawnwave_enabled = yaml.get_bool("chaosspawnwave_enabled", true);
-        c.respawning.ntfminiwave_enabled = yaml.get_bool("ntfminiwave_enabled", true);
-        c.respawning.chaosminiwave_enabled = yaml.get_bool("chaosminiwave_enabled", true);
-        c.respawning.ntfspawnwave_size_percentage =
-            yaml.get_float("ntfspawnwave_size_percentage", 0.65);
-        c.respawning.chaosspawnwave_size_percentage =
-            yaml.get_float("chaosspawnwave_size_percentage", 0.65);
-    }
-    if has("admin") {
-        c.admin.enable_whitelist = yaml.get_bool("enable_whitelist", false);
-        c.admin.ratelimit_commands_threshold = yaml.get_uint("ratelimit_commands_threshold", 150);
-        c.admin.ratelimit_commands_window = yaml.get_uint("ratelimit_commands_window", 3);
-        c.admin.ratelimit_kick = yaml.get_bool("ratelimit_kick", true);
-        c.admin.ip_banning = yaml.get_bool("ip_banning", true);
-        c.admin.broadcast_kicks = yaml.get_bool("broadcast_kicks", false);
-        c.admin.broadcast_kick_text = yaml.get_string(
+        )
+    );
+    set!(
+        gameplay.auto_decon_broadcast_time,
+        yaml.get_ushort("auto_decon_broadcast_time", 10)
+    );
+    set!(
+        gameplay.stamina_balance_use,
+        yaml.get_float("stamina_balance_use", 0.05)
+    );
+    set!(
+        gameplay.stamina_balance_immunity,
+        yaml.get_float("stamina_balance_immunity", 3.0)
+    );
+    set!(
+        gameplay.stamina_balance_regen_cd,
+        yaml.get_float("stamina_balance_regen_cd", 1.0)
+    );
+    set!(
+        gameplay.stamina_balance_regen_speed,
+        yaml.get_float("stamina_balance_regen_speed", 1.0)
+    );
+    set!(
+        gameplay.spawn_protect_enabled,
+        yaml.get_bool("spawn_protect_enabled", false)
+    );
+    set!(
+        gameplay.spawn_protect_time,
+        yaml.get_float("spawn_protect_time", 8.0)
+    );
+    set!(
+        gameplay.spawn_protect_can_shoot,
+        yaml.get_bool("spawn_protect_can_shoot", false)
+    );
+    set!(
+        gameplay.spawn_protect_prevent_all,
+        yaml.get_bool("spawn_protect_prevent_all", false)
+    );
+    set!(
+        gameplay.spawn_protect_team,
+        yaml.get_parsed_list::<i32>("spawn_protect_team")
+            .unwrap_or_default()
+    );
+    set!(
+        warhead.warhead_tminus_start_duration,
+        yaml.get_int("warhead_tminus_start_duration", 90)
+    );
+    set!(
+        warhead.warhead_cooldown,
+        yaml.get_int("warhead_cooldown", 40).max(0) as u32
+    );
+    set!(
+        warhead.open_doors_on_countdown,
+        yaml.get_bool("open_doors_on_countdown", true)
+    );
+    set!(
+        warhead.lock_gates_on_countdown,
+        yaml.get_bool("lock_gates_on_countdown", true)
+    );
+    set!(
+        warhead.isolate_zones_on_countdown,
+        yaml.get_bool("isolate_zones_on_countdown", false)
+    );
+    set!(
+        warhead.auto_warhead_start_minutes,
+        f64::from(yaml.get_float("auto_warhead_start_minutes", 0.0))
+    );
+    set!(
+        warhead.auto_warhead_lock,
+        yaml.get_bool("auto_warhead_lock", false)
+    );
+    set!(warhead.dms_enabled, yaml.get_bool("dms_enabled", true));
+    set!(
+        warhead.dms_activation_time,
+        f64::from(yaml.get_float("dms_activation_time", 240.0))
+    );
+    set!(
+        authentication.timeout,
+        yaml.get_uint("authentication_timeout", 45)
+    );
+    set!(
+        authentication.enforce_same_ip,
+        yaml.get_bool("enforce_same_ip", true)
+    );
+    set!(
+        authentication.skip_enforcement_for_local,
+        yaml.get_bool("no_enforcement_for_local_ip_addresses", true)
+    );
+    set!(
+        authentication.use_global_bans,
+        yaml.get_bool("use_global_bans", true)
+    );
+    set!(
+        authentication.global_mutes_voicechat,
+        yaml.get_bool("global_mutes_voicechat", true)
+    );
+    set!(
+        authentication.global_mutes_intercom,
+        yaml.get_bool("global_mutes_intercom", true)
+    );
+    set!(
+        authentication.hide_patreon_badges_by_default,
+        yaml.get_bool("hide_patreon_badges_by_default", false)
+    );
+    set!(
+        authentication.hide_staff_badges_by_default,
+        yaml.get_bool("hide_staff_badges_by_default", false)
+    );
+    set!(
+        authentication.hide_management_badges_by_default,
+        yaml.get_bool("hide_management_badges_by_default", false)
+    );
+    set!(
+        authentication.same_account_joining,
+        yaml.get_bool("same_account_joining", false)
+    );
+    set!(
+        idle.idle_mode_enabled,
+        yaml.get_bool("idle_mode_enabled", true)
+    );
+    set!(idle.idle_mode_time, yaml.get_uint("idle_mode_time", 5000));
+    set!(
+        idle.idle_mode_preauth_time,
+        yaml.get_uint("idle_mode_preauth_time", 30000)
+    );
+    set!(
+        idle.idle_mode_tickrate,
+        yaml.get_short("idle_mode_tickrate", 1)
+    );
+    // StandardWaveConfig<T>.OnConfigRefresh / PrimaryWaveConfig<T>.SizePercentage.
+    set!(
+        respawning.ntfspawnwave_enabled,
+        yaml.get_bool("ntfspawnwave_enabled", true)
+    );
+    set!(
+        respawning.chaosspawnwave_enabled,
+        yaml.get_bool("chaosspawnwave_enabled", true)
+    );
+    set!(
+        respawning.ntfminiwave_enabled,
+        yaml.get_bool("ntfminiwave_enabled", true)
+    );
+    set!(
+        respawning.chaosminiwave_enabled,
+        yaml.get_bool("chaosminiwave_enabled", true)
+    );
+    set!(
+        respawning.ntfspawnwave_size_percentage,
+        yaml.get_float("ntfspawnwave_size_percentage", 0.65)
+    );
+    set!(
+        respawning.chaosspawnwave_size_percentage,
+        yaml.get_float("chaosspawnwave_size_percentage", 0.65)
+    );
+    set!(
+        admin.enable_whitelist,
+        yaml.get_bool("enable_whitelist", false)
+    );
+    set!(
+        admin.ratelimit_commands_threshold,
+        yaml.get_uint("ratelimit_commands_threshold", 150)
+    );
+    set!(
+        admin.ratelimit_commands_window,
+        yaml.get_uint("ratelimit_commands_window", 3)
+    );
+    set!(admin.ratelimit_kick, yaml.get_bool("ratelimit_kick", true));
+    set!(admin.ip_banning, yaml.get_bool("ip_banning", true));
+    set!(admin.gban_ban_ip, yaml.get_bool("gban_ban_ip", false));
+    set!(
+        admin.broadcast_kicks,
+        yaml.get_bool("broadcast_kicks", false)
+    );
+    set!(
+        admin.broadcast_kick_text,
+        yaml.get_string(
             "broadcast_kick_text",
             "%nick% has been kicked from this server.",
-        );
-        c.admin.broadcast_kick_duration = yaml.get_ushort("broadcast_kick_duration", 5);
-        c.admin.broadcast_bans = yaml.get_bool("broadcast_bans", true);
-        c.admin.broadcast_ban_text = yaml.get_string(
+        )
+    );
+    set!(
+        admin.broadcast_kick_duration,
+        yaml.get_ushort("broadcast_kick_duration", 5)
+    );
+    set!(admin.broadcast_bans, yaml.get_bool("broadcast_bans", true));
+    set!(
+        admin.broadcast_ban_text,
+        yaml.get_string(
             "broadcast_ban_text",
             "%nick% has been banned from this server.",
-        );
-        c.admin.broadcast_ban_duration = yaml.get_ushort("broadcast_ban_duration", 5);
-        let email = yaml.get_string("contact_email", "");
-        if email != "default" {
-            c.admin.contact_email = email;
-        }
+        )
+    );
+    set!(
+        admin.broadcast_ban_duration,
+        yaml.get_ushort("broadcast_ban_duration", 5)
+    );
+    let email = yaml.get_string("contact_email", "");
+    if email != "default" {
+        set!(admin.contact_email, email);
     }
 
     // Inventory limits (ServerConfigSynchronizer.RefreshCategoryLimits/RefreshAmmoLimits).
-    if has("inventory") {
-        let cat = &mut c.inventory;
-        cat.limit_category_keycard =
-            yaml.get_sbyte("limit_category_keycard", cat.limit_category_keycard);
-        cat.limit_category_medical =
-            yaml.get_sbyte("limit_category_medical", cat.limit_category_medical);
-        cat.limit_category_scpitem =
-            yaml.get_sbyte("limit_category_scpitem", cat.limit_category_scpitem);
-        cat.limit_category_firearm =
-            yaml.get_sbyte("limit_category_firearm", cat.limit_category_firearm);
-        cat.limit_category_grenade =
-            yaml.get_sbyte("limit_category_grenade", cat.limit_category_grenade);
-        cat.limit_ammo9x19 = yaml.get_ushort("limit_ammo9x19", cat.limit_ammo9x19);
-        cat.limit_ammo556x45 = yaml.get_ushort("limit_ammo556x45", cat.limit_ammo556x45);
-        cat.limit_ammo762x39 = yaml.get_ushort("limit_ammo762x39", cat.limit_ammo762x39);
-        cat.limit_ammo44cal = yaml.get_ushort("limit_ammo44cal", cat.limit_ammo44cal);
-        cat.limit_ammo12gauge = yaml.get_ushort("limit_ammo12gauge", cat.limit_ammo12gauge);
-    }
+    set!(
+        inventory.limit_category_keycard,
+        yaml.get_sbyte("limit_category_keycard", c.inventory.limit_category_keycard)
+    );
+    set!(
+        inventory.limit_category_medical,
+        yaml.get_sbyte("limit_category_medical", c.inventory.limit_category_medical)
+    );
+    set!(
+        inventory.limit_category_scpitem,
+        yaml.get_sbyte("limit_category_scpitem", c.inventory.limit_category_scpitem)
+    );
+    set!(
+        inventory.limit_category_firearm,
+        yaml.get_sbyte("limit_category_firearm", c.inventory.limit_category_firearm)
+    );
+    set!(
+        inventory.limit_category_grenade,
+        yaml.get_sbyte("limit_category_grenade", c.inventory.limit_category_grenade)
+    );
+    set!(
+        inventory.limit_ammo9x19,
+        yaml.get_ushort("limit_ammo9x19", c.inventory.limit_ammo9x19)
+    );
+    set!(
+        inventory.limit_ammo556x45,
+        yaml.get_ushort("limit_ammo556x45", c.inventory.limit_ammo556x45)
+    );
+    set!(
+        inventory.limit_ammo762x39,
+        yaml.get_ushort("limit_ammo762x39", c.inventory.limit_ammo762x39)
+    );
+    set!(
+        inventory.limit_ammo44cal,
+        yaml.get_ushort("limit_ammo44cal", c.inventory.limit_ammo44cal)
+    );
+    set!(
+        inventory.limit_ammo12gauge,
+        yaml.get_ushort("limit_ammo12gauge", c.inventory.limit_ammo12gauge)
+    );
 
     // QueryServer constructor and ReloadConfig.
     let mut query = sl_console::QuerySettings {
@@ -847,13 +1056,11 @@ pub fn overlay(
     }
 }
 
-/// Loads `config_gameplay.txt` on top of `base` (the TOML settings). `toml_sections` are the
-/// section names the TOML file actually contains: those win over the game file. A missing
-/// game file is not an error: the game runs on its getter defaults then.
+/// Loads the gameplay config over the TOML base. Missing values use the gameplay defaults.
 pub fn load_overlay(
     base: &Config,
     path: &Path,
-    toml_sections: &HashSet<String>,
+    toml_keys: &HashSet<String>,
     validate: bool,
 ) -> Result<GameplaySettings, ConfigError> {
     let yaml = match YamlConfig::load_with(path, validate) {
@@ -861,7 +1068,7 @@ pub fn load_overlay(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => YamlConfig::new(),
         Err(e) => return Err(ConfigError::Io(path.display().to_string(), e)),
     };
-    let settings = overlay(base, &yaml, toml_sections);
+    let settings = overlay(base, &yaml, toml_keys);
     settings
         .config
         .validate()
@@ -911,7 +1118,47 @@ mod tests {
     }
 
     #[test]
-    fn toml_sections_win_over_the_game_file() {
+    fn gameplay_bootstrap_creates_an_independent_file_for_each_port() {
+        let dir = std::env::temp_dir().join(format!("slrusted-gameplay-{}", std::process::id()));
+        let (first, created) = config_gameplay_path(&dir, 7777, None, None).unwrap();
+        assert!(created);
+        assert!(
+            std::fs::read_to_string(&first)
+                .unwrap()
+                .contains("# max_players: 20")
+        );
+        std::fs::write(&first, b"\xef\xbb\xbfmax_players: 27\r\n").unwrap();
+        let (same, created) = config_gameplay_path(&dir, 7777, None, None).unwrap();
+        assert_eq!(first, same);
+        assert!(!created);
+        assert_eq!(
+            std::fs::read(first).unwrap(),
+            b"\xef\xbb\xbfmax_players: 27\r\n"
+        );
+        let (second, created) = config_gameplay_path(&dir, 7778, None, None).unwrap();
+        assert_ne!(same, second);
+        assert!(created);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rust_setting_does_not_mask_vanilla_settings_in_the_same_section() {
+        let text = "[network]\ntickrate = 90\n[world]\ndata = 'private-data'\n[admin]\napp_folder = 'portable'\n";
+        let base = Config::parse(text, "test").unwrap();
+        let yaml = YamlConfig::from_text(
+            "max_players: 50\nserver_tickrate: 30\nmap_seed: 42\nenable_whitelist: true\n",
+        );
+        let s = overlay(&base, &yaml, &Config::keys(text));
+        assert_eq!(s.config.network.slots, 50);
+        assert_eq!(s.config.network.tickrate, 90);
+        assert_eq!(s.config.world.seed, 42);
+        assert_eq!(s.config.world.data, Path::new("private-data"));
+        assert!(s.config.admin.enable_whitelist);
+        assert_eq!(s.config.admin.app_folder, Path::new("portable"));
+    }
+
+    #[test]
+    fn toml_keys_win_over_the_game_file() {
         let yaml = YamlConfig::from_text(
             "max_players: 50\nserver_tickrate: 30\nfriendly_fire: true\nserver_name: Game\n",
         );
@@ -1056,6 +1303,17 @@ ff_detector_window_ban_time: 1h
         // The clamps are QueryServer's, applied at start; the raw values are kept here.
         assert_eq!(s.query.timeout_ms, 100);
         assert_eq!(s.query.maximum_time_difference, -5);
+    }
+
+    #[test]
+    fn global_mute_channels_are_read_independently() {
+        let yaml = YamlConfig::from_text("use_global_bans: false\nglobal_mutes_voicechat: false\n");
+        let settings = overlay(&Config::default(), &yaml, &HashSet::new());
+        assert!(settings.unknown.is_empty());
+        assert!(settings.unsupported_used.is_empty());
+        assert!(!settings.config.authentication.use_global_bans);
+        assert!(!settings.config.authentication.global_mutes_voicechat);
+        assert!(settings.config.authentication.global_mutes_intercom);
     }
 
     #[test]

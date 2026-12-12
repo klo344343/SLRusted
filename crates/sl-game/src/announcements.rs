@@ -175,7 +175,8 @@ pub fn scp_termination_payload(victims: &[i8], announcement: &str, subtitles: &[
     parts.extend_from_slice(subtitles);
     Payload {
         content,
-        background: false,
+        // The `(string, params SubtitlePart[])` constructor enables background playback.
+        background: true,
         subtitles: Subtitles::Translation(parts),
     }
 }
@@ -278,6 +279,33 @@ mod tests {
     use crate::roles::role;
 
     #[test]
+    fn termination_enables_native_background_start_and_end_on_the_wire() {
+        let payload = scp_termination_payload(&[role::SCP_173], "SUCCESSFULLY TERMINATED", &[]);
+        assert!(
+            payload.background,
+            "termination must request the native background player"
+        );
+        let packet = payload.packet();
+        let (_, bytes) = mirror_proto::unpack(&packet).unwrap();
+        let mut reader = mirror_proto::NetworkReader::new(bytes);
+        assert_eq!(
+            reader.read_string().unwrap().as_deref(),
+            Some("SCP 1 7 3 SUCCESSFULLY TERMINATED")
+        );
+        assert_eq!(
+            reader.read_u8().unwrap(),
+            mode::TRANSLATION + mode::BACKGROUND
+        );
+        assert_eq!(reader.read_u8().unwrap(), 1);
+        assert_eq!(reader.read_u8().unwrap(), 1);
+        assert_eq!(reader.read_string().unwrap().as_deref(), Some("173"));
+        assert_eq!(reader.read_u8().unwrap(), ty::SCP);
+        assert_eq!(reader.remaining(), 0);
+        let silent = Payload::tts("TEST", true, false);
+        assert!(!silent.background, "explicit silent messages stay silent");
+    }
+
+    #[test]
     fn marshmallow_termination_builds_the_spaced_scp_prefix_and_subtitle_parts() {
         let payload = scp_termination_payload(
             &[role::SCP_173],
@@ -288,7 +316,7 @@ mod tests {
             }],
         );
         assert_eq!(payload.content, "SCP 1 7 3 TERMINATED BY MARSHMALLOW MAN");
-        assert!(!payload.background);
+        assert!(payload.background);
         assert_eq!(
             payload.subtitles,
             Subtitles::Translation(vec![

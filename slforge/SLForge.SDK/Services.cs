@@ -38,24 +38,45 @@ public sealed class SlForgeServiceAttribute : Attribute { }
 /// <summary>Direct in-process native service dispatch. Set by the host before plugins load.</summary>
 public static unsafe class SlForgeNative
 {
-    internal static delegate* unmanaged[Cdecl]<IntPtr, byte*, int, uint, byte*, int, byte*, int, byte*, int, int*, int> Call;
-    internal static delegate* unmanaged[Cdecl]<IntPtr, byte*, int, int*, int> Drain;
+    internal static delegate* unmanaged[Cdecl]<IntPtr, ulong, byte*, int, uint, byte*, int, byte*, int, byte*, int, int*, int> Call;
+    internal static delegate* unmanaged[Cdecl]<IntPtr, ulong, byte*, int, int*, int> Drain;
     internal static IntPtr CallContext;
+    static int ownerThread;
+    internal static void Configure(IntPtr call, IntPtr drain, IntPtr context)
+    {
+        Call = (delegate* unmanaged[Cdecl]<IntPtr, ulong, byte*, int, uint, byte*, int, byte*, int, byte*, int, int*, int>)call;
+        Drain = (delegate* unmanaged[Cdecl]<IntPtr, ulong, byte*, int, int*, int>)drain;
+        CallContext = context;
+        System.Threading.Volatile.Write(ref ownerThread, Environment.CurrentManagedThreadId);
+    }
+    static void EnsureOwner()
+    {
+        if (System.Threading.Volatile.Read(ref ownerThread) != Environment.CurrentManagedThreadId)
+            throw new InvalidOperationException("Native service dispatch requires the host owner thread");
+    }
+    static long nextRequestId;
+    static ulong NextRequestId()
+    {
+        var id = unchecked((ulong)System.Threading.Interlocked.Increment(ref nextRequestId));
+        return id != 0 ? id : throw new InvalidOperationException("Native request IDs exhausted");
+    }
     static readonly object EventGate = new();
     static readonly List<(string Service, uint Version, string Name, Action<byte[]> Handler)> EventHandlers = new();
 
     public static byte[] Invoke(string service, uint version, string method, byte[] args)
     {
+        EnsureOwner();
         var call = Call;
         if (call == null) throw new InvalidOperationException("Native service dispatch is not available");
         var serviceBytes = System.Text.Encoding.UTF8.GetBytes(service);
         var methodBytes = System.Text.Encoding.UTF8.GetBytes(method);
+        var requestId = NextRequestId();
         var output = new byte[4096];
         byte[] result;
         fixed (byte* s = serviceBytes, m = methodBytes, a = args, o = output)
         {
             var written = 0;
-            var status = call(CallContext, s, serviceBytes.Length, version, m, methodBytes.Length, a, args.Length, o, output.Length, &written);
+            var status = call(CallContext, requestId, s, serviceBytes.Length, version, m, methodBytes.Length, a, args.Length, o, output.Length, &written);
             if (status == 0)
             {
                 if (written < 0 || written > output.Length) throw new InvalidOperationException("Invalid native service response");
@@ -73,7 +94,7 @@ public static unsafe class SlForgeNative
                 fixed (byte* o2 = output)
                 {
                     written = 0;
-                    status = call(CallContext, s, serviceBytes.Length, version, m, methodBytes.Length, a, args.Length, o2, output.Length, &written);
+                    status = call(CallContext, requestId, s, serviceBytes.Length, version, m, methodBytes.Length, a, args.Length, o2, output.Length, &written);
                     if (status == 0 && written >= 0 && written <= output.Length) result = output.AsSpan(0, written).ToArray();
                     else if (status == 1 && written >= 0 && written <= output.Length)
                     {
@@ -98,17 +119,19 @@ public static unsafe class SlForgeNative
 
     public static void DrainEvents()
     {
+        EnsureOwner();
         var drain = Drain;
         if (drain == null) return;
         var buffer = new byte[4096];
+        var requestId = NextRequestId();
         int written = 0;
         int status;
-        fixed (byte* b = buffer) status = drain(CallContext, b, buffer.Length, &written);
+        fixed (byte* b = buffer) status = drain(CallContext, requestId, b, buffer.Length, &written);
         if (status == 3)
         {
             if (written <= 0 || written > 1024 * 1024) return;
             buffer = new byte[written];
-            fixed (byte* b = buffer) status = drain(CallContext, b, buffer.Length, &written);
+            fixed (byte* b = buffer) status = drain(CallContext, requestId, b, buffer.Length, &written);
         }
         if (status != 0 || written <= 0 || written > buffer.Length) return;
         DispatchEvents(buffer.AsSpan(0, written));
@@ -158,6 +181,7 @@ public static unsafe class SlForgeNative
 
     internal static void Reset()
     {
+        System.Threading.Volatile.Write(ref ownerThread, 0);
         Call = null;
         Drain = null;
         CallContext = IntPtr.Zero;

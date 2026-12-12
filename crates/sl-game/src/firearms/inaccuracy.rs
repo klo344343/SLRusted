@@ -308,6 +308,12 @@ impl State {
         }
     }
 
+    /// `SubsequentShotsInaccuracyModule` is present on this weapon (`tmpl.burst.is_some()`), so
+    /// [`Self::update_burst`] can change state. Firearms without it skip the per-tick call.
+    pub(crate) fn has_burst(tmpl: &Template) -> bool {
+        tmpl.burst.is_some()
+    }
+
     pub(crate) fn update_burst(&mut self, tmpl: &Template, dt: f32) {
         let Some(template) = &tmpl.burst else { return };
         let burst = &mut self.burst;

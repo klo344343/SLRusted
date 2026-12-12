@@ -52,6 +52,7 @@ type Benchmark = unsafe extern "C" fn(i32, i32, Add, *mut BenchmarkResult) -> i3
 type ManagedBenchmark = unsafe extern "system" fn(i32, i32, Add, *mut BenchmarkResult) -> i32;
 type Damage = unsafe extern "C" fn(*mut DamageProbe, Add) -> i32;
 type ManagedDamage = unsafe extern "system" fn(*mut DamageProbe, Add) -> i32;
+const MANAGED_ABI_VERSION: i32 = 2;
 
 /// A pre-resolved managed entry point. The hosting libraries live until process exit.
 pub struct Runtime {
@@ -140,7 +141,7 @@ impl Runtime {
             .map_err(|e| e.to_string())?;
         // SAFETY: the fixture exposes this no-argument version function with the declared ABI.
         let abi_version = unsafe { version() };
-        if abi_version != 1 {
+        if abi_version != MANAGED_ABI_VERSION {
             return Err(format!("unsupported prototype ABI version: {abi_version}"));
         }
         let probe = loader
@@ -285,7 +286,9 @@ fn managed_loader(
         .map_err(|e| e.to_string())
 }
 
+pub mod cost;
 pub mod production;
+pub mod resources;
 
 #[cfg(test)]
 mod tests {
@@ -312,16 +315,19 @@ mod tests {
             return;
         };
         let dir = std::path::PathBuf::from(dir);
-        let missing = dir
-            .join("__slforge_missing_host__")
-            .join(format!("{}", std::process::id()));
+        let missing = dir.join(format!(
+            "__slforge_missing_assembly_{}.dll",
+            std::process::id()
+        ));
         assert!(!missing.exists());
-        // SAFETY: loading a nonexistent file fails before any code is executed.
+        // SAFETY: loading a nonexistent assembly fails before any managed code is executed.
+        // The nethost path is intentionally valid: the host handle is cached process-wide, so
+        // a missing nethost path would only fail until another fixture initializes the CLR.
         assert!(
             unsafe {
                 Runtime::load(
+                    Path::new(&nethost),
                     &missing,
-                    &dir.join("SLForge.InProcess.dll"),
                     &dir.join("SLForge.InProcess.runtimeconfig.json"),
                 )
             }

@@ -1,0 +1,3 @@
+tools/release/assets/*.sh text eol=lf
+tools/release/assets/*.service text eol=lf
+tools/release/assets/*.cmd text eol=crlf

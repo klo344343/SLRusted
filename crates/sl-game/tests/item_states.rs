@@ -26,7 +26,7 @@ fn cards_radio_lights_and_coin_keep_serial_state_and_validate_ownership() {
         sl_proto::Templates::load(&schema, &root.join("world/identities.json")).unwrap();
     let json = std::fs::read_to_string(root.join("world/items.json")).unwrap();
     let data = ItemData::parse(&json).unwrap();
-    assert_eq!(data.radio_idle_costs.len(), 4, "regenerate items.json");
+    assert_eq!(data.radio_idle_costs.len(), 2, "regenerate items.json");
     assert!(data.card_variant_counts[&63].1 > 1);
     assert!(data.card_variant_counts[&64].0 > 1);
     let mut inv = Inventories::new(data);
@@ -117,21 +117,21 @@ fn cards_radio_lights_and_coin_keep_serial_state_and_validate_ownership() {
     let radio = inv
         .give(1, 12, 1, &players, &mut world, &mut server, 1.0)
         .unwrap();
-    assert!(inv.on_radio_command(1, &[2])); // medium -> long
-    inv.update(600.0); // 2.5 percent/minute * ten minutes * 0.5
+    assert!(inv.on_radio_command(1, &[2])); // long range wraps to short (15.0: two ranges)
+    inv.update(600.0); // SR idle 1.2 percent/minute * ten minutes * 0.5 held factor = 6 percent
     let messages = inv.radio_snapshots(&players);
     let (id, bytes) = unpack(&messages[0]).unwrap();
     assert_eq!(id, message_id(RADIO_STATUS));
     let mut r = NetworkReader::new(bytes);
-    assert_eq!(r.read_i8().unwrap(), 2);
+    assert_eq!(r.read_i8().unwrap(), 0);
     let battery = r.read_u8().unwrap();
-    assert!((87..=88).contains(&battery));
+    assert!((93..=95).contains(&battery));
     assert_eq!(r.read_u32().unwrap(), players.get(1).unwrap().net_id);
     inv.release_item(1, radio, &players, &mut world, &mut server, 600.0);
     assert!(inv.collect(2, radio, 12, &players, &world, &mut server, 600.0));
     let after = inv.radio_snapshots(&players);
     let mut r = NetworkReader::new(unpack(&after[0]).unwrap().1);
-    assert_eq!(r.read_i8().unwrap(), 2);
+    assert_eq!(r.read_i8().unwrap(), 0);
     assert_eq!(r.read_u8().unwrap(), battery);
     assert_eq!(r.read_u32().unwrap(), players.get(2).unwrap().net_id);
     assert!(inv.on_radio_command(2, &[1]));
@@ -164,7 +164,7 @@ fn cards_radio_lights_and_coin_keep_serial_state_and_validate_ownership() {
             .state()
             .sync_vars
             .get(b.sync_var_index("SavedRange").unwrap()),
-        [2]
+        [0]
     );
     let disabled = inv.radio_snapshots(&players);
     assert_eq!(unpack(&disabled[0]).unwrap().1[0], 255);

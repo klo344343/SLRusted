@@ -44,6 +44,8 @@ const SCP1509_DAMAGE_HANDLER: u8 = 20;
 /// `DamageHandlers.DefinedConstructors`: `GrayCandyDamageHandler` is index 21.
 const GRAY_CANDY_DAMAGE_HANDLER: u8 = 21;
 const MARSHMALLOW_DAMAGE_HANDLER: u8 = 22;
+/// `DamageHandlers.DefinedConstructors`: `Scp953DamageHandler` is index 23.
+const SCP953_DAMAGE_HANDLER: u8 = 23;
 /// `SpectatorSpawnReason.KilledByPlayer`.
 const KILLED_BY_PLAYER: u8 = 1;
 /// `SpectatorSpawnReason.Other`.
@@ -86,6 +88,14 @@ pub mod scp096_attack {
     pub const CHARGE: u8 = 3;
 }
 
+/// `Scp953DamageType` (`Scp953DamageHandler`).
+pub mod scp953_damage {
+    pub const NONE: u8 = 0;
+    pub const SLASH: u8 = 1;
+    pub const POUNCE: u8 = 2;
+    pub const GRAPPLED: u8 = 3;
+}
+
 /// `Scp939DamageType`.
 pub mod scp939_damage {
     pub const NONE: u8 = 0;
@@ -124,6 +134,8 @@ pub mod translation {
     pub const SCP173: u8 = 16;
     pub const SCP096: u8 = 15;
     pub const BULLET_WOUNDS: u8 = 19;
+    /// `DeathTranslations.Crushed` (the `PitDeath` kill handler).
+    pub const CRUSHED: u8 = 20;
     pub const HYPOTHERMIA: u8 = 23;
     pub const SCP3114_SLAP: u8 = 26;
     pub const SCP1507_PECK: u8 = 29;
@@ -173,6 +185,8 @@ pub struct Attacker {
     pub player_id: i32,
     pub nickname: String,
     pub role: i8,
+    /// `Footprint.Unit`, captured when the attacker footprint is created.
+    pub unit_name_id: u8,
 }
 
 /// The kind of `AttackerDamageHandler` / `StandardDamageHandler`.
@@ -198,6 +212,12 @@ pub enum Kind {
     /// position the ragdoll velocity is measured from (`_hitPos`, a `RelativePosition` on the
     /// wire).
     Scp939 {
+        damage_type: u8,
+        hit_position: RelativePosition,
+    },
+    /// `Scp953DamageHandler` with its `Scp953DamageType` and, for `Pounce`, the hit
+    /// position (`_hitPos`, a `RelativePosition` on the wire).
+    Scp953 {
         damage_type: u8,
         hit_position: RelativePosition,
     },
@@ -288,6 +308,11 @@ pub struct DamageHandler {
 
 /// `CassieAnnouncement` overrides of the death handlers (`DamageHandlerBase.CassieDeathAnnouncement`).
 pub mod cassie_death {
+    /// `DamageHandlerBase.CassieAnnouncement.Default`.
+    pub const DEFAULT_ANNOUNCEMENT: &str =
+        "SUCCESSFULLY TERMINATED . TERMINATION CAUSE UNSPECIFIED";
+    /// `WarheadDamageHandler.CassieDeathAnnouncement`.
+    pub const WARHEAD_ANNOUNCEMENT: &str = "SUCCESSFULLY TERMINATED BY ALPHA WARHEAD";
     /// `MarshmallowDamageHandler.CassieDeathAnnouncement.Announcement`.
     pub const MARSHMALLOW_ANNOUNCEMENT: &str = "TERMINATED BY MARSHMALLOW MAN";
     /// `TeslaGateController.ServerReceiveMessage` passes this line to `UniversalDamageHandler`.
@@ -303,6 +328,54 @@ pub struct CassieDeathOverride {
 }
 
 impl DamageHandler {
+    /// `AttackerDamageHandler.CassieDeathAnnouncement` for the teams whose lines do not
+    /// depend on a unit name. Other teams require their own footprint data or rules.
+    pub fn cassie_human_attacker(&self) -> Option<(&'static str, u8)> {
+        if !self.has_cassie_attacker_handler() {
+            return None;
+        }
+        let attacker = self.attacker.as_ref()?;
+        use crate::{
+            roles::{team, team_of},
+            subtitles::ty,
+        };
+        match team_of(attacker.role) {
+            team::CLASS_D => Some((
+                "CONTAINEDSUCCESSFULLY BY CLASSD PERSONNEL",
+                ty::CONTAINED_BY_CLASS_D,
+            )),
+            team::SCIENTISTS => Some((
+                "CONTAINEDSUCCESSFULLY BY SCIENCE PERSONNEL",
+                ty::CONTAINED_BY_SCIENTIST,
+            )),
+            team::CHAOS_INSURGENCY => Some((
+                "CONTAINEDSUCCESSFULLY BY CHAOSINSURGENCY",
+                ty::CONTAINED_BY_CHAOS,
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_cassie_attacker_handler(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Firearm { .. }
+                | Kind::CustomReasonFirearm { .. }
+                | Kind::Explosion { .. }
+                | Kind::Recontained
+                | Kind::GrayCandy
+                | Kind::MicroHid { .. }
+                | Kind::Scp018 { .. }
+                | Kind::Disruptor { .. }
+                | Kind::Jailbird { .. }
+                | Kind::Snowball { .. }
+                | Kind::Scp1509 { .. }
+                | Kind::Scp939 { .. }
+                | Kind::Scp953 { .. }
+                | Kind::Scp1507
+        )
+    }
+
     /// `AttackerDamageHandler.IgnoreFriendlyFireDetector`: the SCP-1509, Marshmallow and
     /// SCP-018 handlers never count towards the detector.
     pub fn ignores_friendly_fire_detector(&self) -> bool {
@@ -371,6 +444,24 @@ impl DamageHandler {
             attacker: Some(attacker),
             damage,
             kind: Kind::Scp939 {
+                damage_type,
+                hit_position,
+            },
+        }
+    }
+
+    /// `new Scp953DamageHandler(role, damage, type)`. The hit position is only carried by
+    /// `Pounce` (`_hitPos = new RelativePosition(scp953.FpcModule.Position)`).
+    pub fn scp953(
+        attacker: Attacker,
+        damage: f32,
+        damage_type: u8,
+        hit_position: RelativePosition,
+    ) -> Self {
+        Self {
+            attacker: Some(attacker),
+            damage,
+            kind: Kind::Scp953 {
                 damage_type,
                 hit_position,
             },
@@ -605,6 +696,7 @@ impl DamageHandler {
             Kind::Jailbird { .. } => JAILBIRD_DAMAGE_HANDLER,
             Kind::Snowball { .. } => SNOWBALL_DAMAGE_HANDLER,
             Kind::Scp939 { .. } => SCP939_DAMAGE_HANDLER,
+            Kind::Scp953 { .. } => SCP953_DAMAGE_HANDLER,
             Kind::Scp1509 { .. } => SCP1509_DAMAGE_HANDLER,
             Kind::GrayCandy => GRAY_CANDY_DAMAGE_HANDLER,
             Kind::Scp3114 { .. } => SCP3114_DAMAGE_HANDLER,
@@ -687,15 +779,27 @@ impl DamageHandler {
             Kind::Scp { translation } | Kind::Universal { translation, .. } => {
                 w.write_u8(*translation);
             }
-            // Scp049DamageHandler.WriteAdditionalData: no translation, just the attack type.
+            // Scp049DamageHandler calls ScpDamageHandler's base writer, whose default
+            // translation id precedes the attack type.
             Kind::Scp049 { attack_type } => {
-                w.write_u8(*attack_type);
+                w.write_u8(0).write_u8(*attack_type);
             }
             // Scp096DamageHandler does not override WriteAdditionalData: the base
             // ScpDamageHandler writes its translation id (0 for the attack constructors);
             // the attack type is not serialized.
             Kind::Scp096 { .. } => {
                 w.write_u8(0);
+            }
+            // Scp953DamageHandler.WriteAdditionalData: the damage type, and the hit
+            // position (a RelativePosition) for Pounce.
+            Kind::Scp953 {
+                damage_type,
+                hit_position,
+            } => {
+                w.write_u8(*damage_type);
+                if *damage_type == scp953_damage::POUNCE {
+                    hit_position.write(w);
+                }
             }
             // Scp939DamageHandler.WriteAdditionalData: the damage type, and the hit position
             // (a RelativePosition) for LungeSecondary.
@@ -1202,6 +1306,18 @@ pub fn apply_damage(
         handler.damage = armored(efficacy, base, 75) + shielded;
     }
 
+    // Scp953DamageHandler.ProcessDamage: slash takes full human body armor (100%).
+    if let Kind::Scp953 {
+        damage_type: scp953_damage::SLASH,
+        ..
+    } = handler.kind
+        && is_human(victim.role)
+        && handler.damage > 0.0
+        && let Some(efficacy) = victim.armor_efficacy(Hitbox::Body)
+    {
+        handler.damage = armored(efficacy, handler.damage, 100);
+    }
+
     // Scp1509DamageHandler.ApplyDamage: zombie/flamingo 2x before base.ApplyDamage.
     if matches!(handler.kind, Kind::Scp1509 { .. })
         && matches!(
@@ -1615,6 +1731,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scp049_handler_includes_base_translation_before_subtype() {
+        let handler = DamageHandler::scp049(
+            Attacker {
+                net_id: 9,
+                player_id: 2,
+                nickname: String::new(),
+                role: role::SCP_049,
+                unit_name_id: 0,
+            },
+            1.0,
+            scp049_attack::SCP049_2,
+        );
+        let mut writer = NetworkWriter::new();
+        handler.write_handler(&mut writer, [0.0; 3]);
+        assert_eq!(
+            writer.as_bytes(),
+            &[
+                SCP049_DAMAGE_HANDLER,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                2,
+                0,
+                scp049_attack::SCP049_2
+            ]
+        );
+    }
+
+    #[test]
+    fn cassie_human_attacker_uses_the_vanilla_team_lines() {
+        let mut handler = DamageHandler {
+            attacker: Some(Attacker {
+                net_id: 1,
+                player_id: 1,
+                nickname: String::new(),
+                role: crate::roles::role::CLASS_D,
+                unit_name_id: 0,
+            }),
+            damage: 1.0,
+            kind: Kind::Explosion {
+                force: [0.0; 3],
+                explosion_type: 0,
+            },
+        };
+        for (role, expected, subtitle) in [
+            (
+                crate::roles::role::CLASS_D,
+                "CONTAINEDSUCCESSFULLY BY CLASSD PERSONNEL",
+                crate::subtitles::ty::CONTAINED_BY_CLASS_D,
+            ),
+            (
+                crate::roles::role::SCIENTIST,
+                "CONTAINEDSUCCESSFULLY BY SCIENCE PERSONNEL",
+                crate::subtitles::ty::CONTAINED_BY_SCIENTIST,
+            ),
+            (
+                crate::roles::role::CHAOS_CONSCRIPT,
+                "CONTAINEDSUCCESSFULLY BY CHAOSINSURGENCY",
+                crate::subtitles::ty::CONTAINED_BY_CHAOS,
+            ),
+        ] {
+            handler.attacker.as_mut().unwrap().role = role;
+            assert_eq!(handler.cassie_human_attacker(), Some((expected, subtitle)));
+        }
+        handler.attacker.as_mut().unwrap().role = crate::roles::role::CLASS_D;
+        handler.kind = Kind::MicroHid {
+            firing_mode: micro_hid_firing_mode::PRIMARY_FIRE,
+            disintegrate: false,
+        };
+        assert_eq!(
+            handler.cassie_human_attacker(),
+            Some((
+                "CONTAINEDSUCCESSFULLY BY CLASSD PERSONNEL",
+                crate::subtitles::ty::CONTAINED_BY_CLASS_D
+            ))
+        );
+        handler.kind = Kind::Scp049 {
+            attack_type: scp049_attack::INSTAKILL,
+        };
+        assert_eq!(handler.cassie_human_attacker(), None);
+        handler.attacker.as_mut().unwrap().role = crate::roles::role::NTF_PRIVATE;
+        assert_eq!(handler.cassie_human_attacker(), None);
+    }
+
+    #[test]
     fn warhead_death_screen_uses_its_own_handler_without_translation_or_attacker() {
         let handler = DamageHandler {
             attacker: None,
@@ -1649,6 +1853,7 @@ mod tests {
             player_id: 2,
             nickname: "bones".into(),
             role: role::SCP_3114,
+            unit_name_id: 0,
         };
         // Slap: id 14, velocity, attacker, subtype 0, starting false.
         let slap = DamageHandler::scp3114(attacker.clone(), 20.0, scp3114_handler::SLAP);
@@ -1703,6 +1908,7 @@ mod tests {
                 player_id: 2,
                 nickname: "a".into(),
                 role: 0,
+                unit_name_id: 0,
             },
             translation::SCP173,
         );
@@ -1725,6 +1931,7 @@ mod tests {
                 player_id: 2,
                 nickname: "m".into(),
                 role: role::CLASS_D,
+                unit_name_id: 0,
             }),
             damage: 90.0,
             kind: Kind::Marshmallow,
@@ -1746,6 +1953,7 @@ mod tests {
             player_id: 2,
             nickname: "glass breaker".into(),
             role: role::CLASS_D,
+            unit_name_id: 0,
         }));
         assert_eq!(handler.damage, -1.0);
         let mut w = NetworkWriter::new();
@@ -1784,6 +1992,7 @@ mod tests {
                 player_id: 2,
                 nickname: "dog".into(),
                 role: role::SCP_939,
+                unit_name_id: 0,
             },
             30.0,
             scp939_damage::LUNGE_SECONDARY,
@@ -1826,6 +2035,7 @@ mod tests {
                     player_id: 2,
                     nickname: "dog".into(),
                     role: role::SCP_939,
+                    unit_name_id: 0,
                 },
                 40.0,
                 damage_type,
@@ -1846,6 +2056,7 @@ mod tests {
                 player_id: 2,
                 nickname: "dog".into(),
                 role: role::SCP_939,
+                unit_name_id: 0,
             },
             30.0,
             scp939_damage::LUNGE_SECONDARY,
@@ -1969,6 +2180,7 @@ mod tests {
                 player_id: 2,
                 nickname: "a".into(),
                 role: 15,
+                unit_name_id: 0,
             }),
             damage,
             kind: Kind::Firearm {
@@ -2083,6 +2295,7 @@ mod tests {
             player_id: 2,
             nickname: "a".into(),
             role: role::FACILITY_GUARD,
+            unit_name_id: 0,
         };
         let scp127 = DamageHandler {
             attacker: Some(attacker.clone()),

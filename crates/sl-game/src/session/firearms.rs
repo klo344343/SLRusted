@@ -15,6 +15,24 @@ use crate::roles::is_enemy;
 
 impl Session {
     pub(crate) fn firearm_owner_context(&self, conn: ConnectionId, now: f64) -> OwnerContext {
+        self.firearm_owner_context_inner(conn, now, true)
+    }
+
+    /// Like [`Self::firearm_owner_context`] but skips the `AnyWorkstationsNearby` spatial query.
+    /// `near_workstation` is left `false`. Only sound where the context is not consumed by
+    /// `ReflexSightAttachment.ServerProcessCmd` (`reflex_command`), the sole reader of that field:
+    /// the per-tick scratch update feeding `Inventories::update_with_contexts`. Authoritative read
+    /// timing is unchanged; we simply drop a query whose result is never read.
+    pub(crate) fn firearm_owner_context_light(&self, conn: ConnectionId, now: f64) -> OwnerContext {
+        self.firearm_owner_context_inner(conn, now, false)
+    }
+
+    fn firearm_owner_context_inner(
+        &self,
+        conn: ConnectionId,
+        now: f64,
+        check_workstation: bool,
+    ) -> OwnerContext {
         let (role, grounded) = match (self.roles.get(&conn), self.fpc.get(&conn)) {
             (Some(r), Some(f)) => (r.role, f.grounded),
             (Some(r), None) => (r.role, true),
@@ -45,10 +63,13 @@ impl Session {
                 .cold
                 .get(&conn)
                 .map_or_else(Default::default, |cold| cold.weapon_modifiers),
-            near_workstation: self
-                .roles
-                .get(&conn)
-                .is_some_and(|r| self.workstations.any_online_near(r.position)),
+            // The `AnyWorkstationsNearby` scan runs only when a caller can read the field; the
+            // `check_workstation=false` (light) variant skips the spatial query entirely.
+            near_workstation: check_workstation
+                && self
+                    .roles
+                    .get(&conn)
+                    .is_some_and(|r| self.workstations.any_online_near(r.position)),
             item_usage_blocked: self.effects.active(conn, StatusEffect::Strangled, now),
         }
     }
@@ -57,14 +78,14 @@ impl Session {
     /// scratch `HashMap` is cleared and refilled so disconnected players never leave stale entries,
     /// while its allocation is reused across ticks.
     pub(crate) fn rebuild_firearm_context_scratch(&mut self, now: f64) {
-        let mut firearm_contexts = std::mem::take(&mut self.firearm_context_scratch);
+        let mut firearm_contexts = std::mem::take(&mut self.runtime.firearm_context_scratch);
         firearm_contexts.clear();
         for &conn in &self.order {
             if conn != HOST_CONNECTION {
-                firearm_contexts.insert(conn, self.firearm_owner_context(conn, now));
+                firearm_contexts.insert(conn, self.firearm_owner_context_light(conn, now));
             }
         }
-        self.firearm_context_scratch = firearm_contexts;
+        self.runtime.firearm_context_scratch = firearm_contexts;
     }
 
     /// A new player gets every firearm's, Micro-HID's, Jailbird's and SCP-1509's state.
@@ -88,7 +109,7 @@ impl Session {
         }
         server.send_packed(
             conn,
-            &pack(self.attachment_pack_id, w.as_bytes()),
+            &pack(self.network.attachment_pack_id, w.as_bytes()),
             RELIABLE,
             now,
         );
@@ -103,7 +124,12 @@ impl Session {
         {
             let mut w = NetworkWriter::new();
             write_autosync(&mut w, serial, item_type, &payload);
-            server.send_packed(conn, &pack(self.autosync_id, w.as_bytes()), RELIABLE, now);
+            server.send_packed(
+                conn,
+                &pack(self.network.autosync_id, w.as_bytes()),
+                RELIABLE,
+                now,
+            );
         }
     }
 
@@ -115,6 +141,8 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) -> Vec<Log> {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::WEAPONS);
         let Some(inv) = &mut self.inventories else {
             return Vec::new();
         };
@@ -157,7 +185,7 @@ impl Session {
                 Effect::AttachmentCode(code) => {
                     let mut w = NetworkWriter::new();
                     w.write_u16(o.serial).write_u32(code);
-                    let packed = pack(self.attachment_code_id, w.as_bytes());
+                    let packed = pack(self.network.attachment_code_id, w.as_bytes());
                     for &receiver in self.order.iter().filter(|c| **c != HOST_CONNECTION) {
                         server.send_packed(receiver, &packed, RELIABLE, now);
                     }
@@ -193,7 +221,7 @@ impl Session {
                         );
                     let mut payload = NetworkWriter::new();
                     write_autosync(&mut payload, o.serial, o.item_type, w.as_bytes());
-                    let packed = pack(self.autosync_id, payload.as_bytes());
+                    let packed = pack(self.network.autosync_id, payload.as_bytes());
                     for &receiver in self.order.iter().filter(|&&c| {
                         c != HOST_CONNECTION
                             && c != o.owner
@@ -205,6 +233,7 @@ impl Session {
                     }) {
                         server.send_packed(receiver, &packed, RELIABLE, now);
                     }
+                    self.scp939_firearm_ripple(o.owner, req.range, players, server, now);
                 }
                 Effect::BurnNearby {
                     radius,
@@ -269,7 +298,7 @@ impl Session {
             let mut w = NetworkWriter::new();
             w.write_i8(ammo_type as i8).write_u8(amount.min(255) as u8);
             crate::fpc::write_player_id(&mut w, handle.player_id);
-            let packed = pack(self.reserve_ammo_id, w.as_bytes());
+            let packed = pack(self.network.reserve_ammo_id, w.as_bytes());
             for &receiver in &spectators {
                 server.send_packed(receiver, &packed, RELIABLE, now);
             }
@@ -302,7 +331,7 @@ impl Session {
             crate::fpc::write_player_id(&mut w, handle.player_id);
             server.send_packed(
                 spectator,
-                &pack(self.reserve_ammo_id, w.as_bytes()),
+                &pack(self.network.reserve_ammo_id, w.as_bytes()),
                 RELIABLE,
                 now,
             );
@@ -323,7 +352,7 @@ impl Session {
     ) {
         let mut w = NetworkWriter::new();
         write_autosync(&mut w, serial, item_type, payload);
-        let packed = pack(self.autosync_id, w.as_bytes());
+        let packed = pack(self.network.autosync_id, w.as_bytes());
         let owner_net_id = players.get(owner).map(|p| p.net_id);
         let spectating = |receiver: ConnectionId| {
             owner_net_id.is_some_and(|net_id| self.spectating.is_spectating(receiver, net_id))
@@ -387,5 +416,58 @@ impl Session {
                 world,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::roles::role;
+    use crate::spawnpoints::RoleSpawnpoints;
+    use crate::waypoints::Waypoints;
+
+    use super::*;
+
+    fn test_session() -> Session {
+        let schema = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "messages": [], "behaviours": [], "writers": {}, "generated_writers": {}
+            }))
+            .unwrap(),
+        );
+        let roles = RoleSpawnpoints::new(&[], &Default::default(), &mut rand::thread_rng());
+        Session::new(
+            Default::default(),
+            schema,
+            roles,
+            Waypoints::from_net_ids(Vec::new()),
+            None,
+            20,
+        )
+    }
+
+    /// `firearm_owner_context_light` is `firearm_owner_context` minus the `AnyWorkstationsNearby`
+    /// spatial query; with no online workstation both read identical authoritative state at the
+    /// same instant, and `near_workstation` (read only by `reflex_command`) is `false`.
+    #[test]
+    fn light_context_matches_full_without_workstations() {
+        let mut session = test_session();
+        let conn = 1;
+        session.order.push(conn);
+        session.roles.insert(
+            conn,
+            crate::session::PlayerRole {
+                role: role::CLASS_D,
+                position: [1.0, 2.0, 3.0],
+                ..Default::default()
+            },
+        );
+        let now = 1.5;
+        let full = session.firearm_owner_context(conn, now);
+        let light = session.firearm_owner_context_light(conn, now);
+        assert!(!full.near_workstation); // no workstations registered
+        assert!(!light.near_workstation);
+        assert_eq!(format!("{full:?}"), format!("{light:?}"));
     }
 }

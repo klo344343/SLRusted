@@ -11,8 +11,8 @@ Writes colliders.json:
                     (elevator chambers): the colliders of the prefab, in prefab root space
 
 A collider has its layer, whether it is a trigger (Unity's queries hit triggers by default), the
-matrix from its GameObject to the prefab root (3x4, rows), its shape and the path of the closest
-NetworkIdentity above it (doors move their panels; the server enables them by door state).
+matrix from its GameObject to the prefab root (3x4, rows), its shape, and the path and source key
+of the closest NetworkIdentity above it (doors move their panels by door state).
 `animated: "chopper"` marks the OH-58D capsules: their parent is animated by `chopper.json`, so
 they must not be baked into the room's static geometry.
 Only colliders that are enabled and active in the hierarchy are kept.
@@ -28,7 +28,7 @@ import UnityPy
 from UnityPy.helpers.MeshHelper import MeshHandler
 
 from items import item_prefabs, _has_pptr
-from mapgen import _mul, _trs
+from mapgen import _key, _mul, _trs
 
 SHAPES = {"BoxCollider", "SphereCollider", "CapsuleCollider", "MeshCollider", "TerrainCollider"}
 
@@ -233,11 +233,12 @@ class _Collector:
 
     def prefab(self, root_go, enabled_colliders=(), attachments=None, excluded=(), forced=None) -> list[dict]:
         out = []
+        inactive_out = []
         attachments = attachments or {}
         excluded = set(excluded)
         forced = forced or {}
 
-        def walk(go, key, path: str, matrix, active: bool, identity: str | None, conditions=(), force_tag=None):
+        def walk(go, key, path: str, matrix, active: bool, identity: tuple[str, str] | None, conditions=(), force_tag=None, inactive: bool = False):
             if key in excluded:
                 return
             mask = attachments.get(key)
@@ -245,9 +246,13 @@ class _Collector:
                 conditions = (*conditions, mask)
             if key in forced:
                 force_tag = forced[key]
+            inactive = inactive or not bool(go.m_IsActive)
+            if mask is not None or force_tag is not None:
+                inactive = False
             active = active and (mask is not None or force_tag is not None or bool(go.m_IsActive))
             transform = None
             probuilder = None
+            pit_killer = False
             for comp in go.m_Component:
                 reader = comp.component.deref()
                 kind = reader.type.name
@@ -256,13 +261,15 @@ class _Collector:
                 elif kind == "MonoBehaviour":
                     script = self.ex.script_name(reader)
                     if script == "Mirror.NetworkIdentity":
-                        identity = path
+                        identity = (path, _key(reader))
                     elif script == "UnityEngine.ProBuilder.ProBuilderMesh":
                         probuilder = reader
+                    elif script == "PitKiller" and reader.get_raw_data()[12]:
+                        pit_killer = True
             for comp in go.m_Component:
                 reader = comp.component.deref()
                 kind = reader.type.name
-                if kind not in SHAPES or not active:
+                if kind not in SHAPES or (not active and not inactive):
                     continue
                 c = reader.read()
                 if not getattr(c, "m_Enabled", True) and (reader.assets_file.name, reader.path_id) not in enabled_colliders:
@@ -271,9 +278,15 @@ class _Collector:
                     "layer": go.m_Layer,
                     "trigger": bool(getattr(c, "m_IsTrigger", False)),
                     "matrix": [x for row in matrix[:3] for x in row],
-                    "identity": identity,
+                    "identity": identity[0] if identity else None,
                     "path": path,
                 }
+                if identity is not None:
+                    entry["identity_source"] = identity[1]
+                # The Chaos vehicle's trigger moves with CIVanArrive. The server does not
+                # simulate that animator, so its authored pose must never become a static kill zone.
+                if pit_killer and entry["trigger"] and "/CIVanArrive/" not in path:
+                    entry["pit_killer"] = True
                 # The OH-58D Animator drives this node's parent and switches the node off in
                 # `Startup.anim`; see chopper.py. They are registered as a moving body instead of
                 # being baked into the room's static geometry.
@@ -303,7 +316,7 @@ class _Collector:
                     if terrain is None:
                         continue
                     entry.update(shape="terrain", terrain=terrain)
-                out.append(entry)
+                (inactive_out if inactive else out).append(entry)
             if transform is None:
                 return
             for child_ptr in transform.m_Children:
@@ -311,7 +324,7 @@ class _Collector:
                 child_go = child.m_GameObject.read()
                 key = child.m_GameObject.deref()
                 walk(child_go, (key.assets_file.name, key.path_id), f"{path}/{child_go.m_Name}",
-                     _mul(matrix, _trs(child)), active, identity, conditions, force_tag)
+                     _mul(matrix, _trs(child)), active, identity, conditions, force_tag, inactive)
 
         root_transform = next(
             c.component.read() for c in root_go.m_Component
@@ -321,6 +334,34 @@ class _Collector:
         root = root_transform.m_GameObject.deref()
         walk(root_go, (root.assets_file.name, root.path_id), root_go.m_Name,
              [[s.x, 0, 0, 0], [0, s.y, 0, 0], [0, 0, s.z, 0], [0, 0, 0, 1]], True, None)
+        # Some room variants carry a static duplicate of an animator-driven leaf under the
+        # frame while the animated group itself is authored inactive (HCZ_096's left door
+        # leaf): the colliders are identical, so keep the animated copy's path (which the
+        # door panels match) and drop the inactive duplicate.
+        def _dedupe_key(e):
+            def rounded(values, digits=4):
+                return tuple(round(float(x), digits) for x in values) if values is not None else None
+            return (
+                e.get("shape"), e["layer"], e["trigger"],
+                # The two copies accumulate their world matrix through different
+                # hierarchies; agree to 3 decimals, not bit-exactly.
+                rounded(e["matrix"], 3), rounded(e.get("center")), rounded(e.get("size")),
+                e.get("mesh"), e.get("radius"), e.get("convex"),
+            )
+
+        active_index = {}
+        for i, e in enumerate(out):
+            active_index.setdefault(_dedupe_key(e), []).append(i)
+        for e in inactive_out:
+            idxs = active_index.get(_dedupe_key(e))
+            if not idxs:
+                continue
+            twin = out[idxs.pop(0)]
+            twin["path"] = e["path"]
+            if "identity" in e:
+                twin["identity"] = e["identity"]
+            if "identity_source" in e:
+                twin["identity_source"] = e["identity_source"]
         return out
 
 
@@ -490,7 +531,10 @@ def extract_colliders(ex) -> dict:
         "dboyTargetPrefab",
         "binaryTargetPrefab",
     }
-    for sf, obj, _ in ex.monobehaviours(ex.load("sharedassets1.assets"), {"Mirror.NetworkIdentity"}):
+    # 15.0 moved the toy prefabs from sharedassets1.assets to resources.assets.
+    for sf, obj, _ in ex.monobehaviours(
+        ex.load("sharedassets1.assets", "resources.assets"), {"Mirror.NetworkIdentity"}
+    ):
         go = ex.game_object(obj)
         if go is None or go.m_Name not in toy_names:
             continue

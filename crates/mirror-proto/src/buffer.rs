@@ -36,8 +36,28 @@ impl NetworkWriter {
         self.buffer
     }
 
+    /// Reuses an existing allocation for a fresh message. Any bytes left by the previous owner
+    /// are discarded: appending to a non-empty buffer would silently produce a corrupt wire message.
+    pub fn from_buffer(mut buffer: Vec<u8>) -> Self {
+        buffer.clear();
+        Self { buffer }
+    }
+
     pub fn clear(&mut self) {
         self.buffer.clear();
+    }
+
+    /// Removes bytes after `len`, keeping the allocation. Used to roll back a partially written
+    /// message when serialization fails.
+    pub fn truncate(&mut self, len: usize) {
+        self.buffer.truncate(len);
+    }
+
+    /// Replaces a byte already written at `index`. Used for Mirror's one-byte component length,
+    /// whose value is known only after the body has been written into the same buffer. An invalid
+    /// index is a programming error: silently ignoring it would send the placeholder byte.
+    pub fn patch_u8(&mut self, index: usize, v: u8) {
+        self.buffer[index] = v;
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) -> &mut Self {
@@ -432,5 +452,16 @@ mod tests {
         assert_eq!(r.read_bytes_and_size().unwrap(), None);
         assert_eq!(r.read_bytes_and_size().unwrap(), Some(&[9u8][..]));
         assert!(matches!(r.read_u8(), Err(ReadError::EndOfStream { .. })));
+    }
+
+    #[test]
+    fn reused_buffer_starts_empty_and_can_be_rolled_back() {
+        let mut w = NetworkWriter::from_buffer(vec![0xAA, 0xBB, 0xCC]);
+        assert!(w.is_empty(), "reuse must not append to stale bytes");
+        w.write_u8(1).write_u8(2);
+        w.patch_u8(0, 0x7F);
+        assert_eq!(w.as_bytes(), &[0x7F, 2]);
+        w.truncate(1);
+        assert_eq!(w.as_bytes(), &[0x7F]);
     }
 }

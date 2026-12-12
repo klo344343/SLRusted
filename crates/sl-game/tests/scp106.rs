@@ -316,8 +316,145 @@ fn pocket_decay_kills_a_captive() {
 }
 
 #[test]
+fn pocket_exit_preserves_carried_item_and_clears_corrosion() {
+    let Some(mut f) = fixture() else { return };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let items = root.join("world/items.json");
+    if !items.exists() {
+        return;
+    }
+    let data =
+        sl_game::inventory::ItemData::parse(&std::fs::read_to_string(items).unwrap()).unwrap();
+    f.session
+        .set_inventories(sl_game::inventory::Inventories::new(data));
+    let serial = f
+        .session
+        .inventories_mut()
+        .unwrap()
+        .give(
+            2,
+            sl_game::inventory::item::MEDKIT,
+            1,
+            &f.players,
+            &mut f.world,
+            &mut f.server,
+            0.6,
+        )
+        .unwrap();
+    place(&mut f.session, 1, 0.0, 0);
+    place(&mut f.session, 2, 1.0, 32768);
+    f.update(1.0);
+    let victim = f.players.get(2).unwrap().player_id;
+    f.command(1, f.params.attack, &attack_payload(victim, 1.0), 1.1);
+    f.command(1, f.params.attack, &attack_payload(victim, 1.0), 2.4);
+    assert!(f.session.effect_intensity(2, "PocketCorroding") > 0);
+    let schema = sl_proto::Schema::load(&root.join("schema/schema.json")).unwrap();
+    let templates =
+        sl_proto::Templates::load(&schema, &root.join("world/identities.json")).unwrap();
+    let template = templates.prefabs.values().next().unwrap();
+    f.session
+        .add_pocket_teleport(9999, template, [0.0; 3], [0.0, 0.0, 0.0, 1.0], 1.0);
+    assert!(f.session.pocket_dimension_trigger(
+        2,
+        9999,
+        true,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        2.5,
+        None
+    ));
+    assert_eq!(f.session.effect_intensity(2, "PocketCorroding"), 0);
+    assert_eq!(f.session.effect_intensity(2, "Corroding"), 0);
+    assert!(
+        f.session
+            .inventories()
+            .unwrap()
+            .items(2)
+            .iter()
+            .any(|(s, _)| *s == serial)
+    );
+}
+
+#[test]
+fn pocket_decay_drops_the_carried_item_and_clears_corrosion() {
+    let Some(mut f) = fixture() else { return };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let items = root.join("world/items.json");
+    if !items.exists() {
+        return;
+    }
+    let schema = sl_proto::Schema::load(&root.join("schema/schema.json")).unwrap();
+    let templates =
+        sl_proto::Templates::load(&schema, &root.join("world/identities.json")).unwrap();
+    let database = sl_world::ItemDatabase::load(&items, root.join("schema/schema.json")).unwrap();
+    let (_, medkit) = database
+        .available(0)
+        .into_iter()
+        .find(|(id, _)| *id == sl_game::inventory::item::MEDKIT)
+        .unwrap();
+    let asset = medkit.pickup.as_ref().and_then(|p| p.asset_id).unwrap();
+    let template = templates
+        .prefabs
+        .get(&asset)
+        .expect("regenerate identities.json with medkit pickup");
+    f.session.add_pickup_template(
+        sl_game::inventory::item::MEDKIT,
+        template.clone(),
+        Some(medkit.weight.kg()),
+    );
+    let data =
+        sl_game::inventory::ItemData::parse(&std::fs::read_to_string(items).unwrap()).unwrap();
+    f.session
+        .set_inventories(sl_game::inventory::Inventories::new(data));
+    let serial = f
+        .session
+        .inventories_mut()
+        .unwrap()
+        .give(
+            2,
+            sl_game::inventory::item::MEDKIT,
+            1,
+            &f.players,
+            &mut f.world,
+            &mut f.server,
+            0.6,
+        )
+        .unwrap();
+    place(&mut f.session, 1, 0.0, 0);
+    place(&mut f.session, 2, 1.0, 32768);
+    f.update(1.0);
+    let victim = f.players.get(2).unwrap().player_id;
+    f.command(1, f.params.attack, &attack_payload(victim, 1.0), 1.1);
+    f.command(1, f.params.attack, &attack_payload(victim, 1.0), 2.4);
+    for tick in 1..=30 {
+        f.update(2.4 + f64::from(tick));
+        if f.session.role(2).unwrap().role == role::SPECTATOR {
+            break;
+        }
+    }
+    assert_eq!(f.session.role(2).unwrap().role, role::SPECTATOR);
+    assert_eq!(f.session.effect_intensity(2, "PocketCorroding"), 0);
+    assert!(
+        !f.session
+            .inventories()
+            .unwrap()
+            .items(2)
+            .iter()
+            .any(|(s, _)| *s == serial)
+    );
+    assert!(
+        f.session
+            .pickup_views(&f.world)
+            .iter()
+            .any(|p| p.serial == serial && p.item_type == sl_game::inventory::item::MEDKIT)
+    );
+}
+
+#[test]
 fn stalk_submerges_and_drains_vigor() {
     let Some(mut f) = fixture() else { return };
+    assert!(f.session.can_interact(1));
     place(&mut f.session, 1, 0.0, 0);
     f.update(1.0);
     // Without vigor the stalk is refused (NotEnoughVigor to the owner).
@@ -338,6 +475,10 @@ fn stalk_submerges_and_drains_vigor() {
     f.command(1, f.params.stalk, &[], now + 0.1);
     let rpcs = f.rpcs(1, f.params.stalk, now + 0.1);
     assert!(rpcs.iter().any(|p| p[0] == 0), "StalkActive");
+    assert!(
+        !f.session.can_interact(1),
+        "stalking blocks general interactions"
+    );
     // After 3.1 s the sinkhole is fully submerged.
     let mut t = now + 0.1;
     for _ in 0..40 {
@@ -380,22 +521,27 @@ fn atlas_teleports_to_a_room() {
     let start_rel = f.session.waypoints.relative(room_pos);
     place_rel(&mut f.session, 1, start_rel, 0);
     f.update(1.0);
-    // Grant vigor by moving: walk past the 5 m detector and keep the moving window open.
+    // Grant vigor by moving: walk out and back so the atlas destination can stay
+    // inside the starting room on the 15.0 layout (walking only forward leaves
+    // the generated facility).
     // The atlas needs >= 0.25 vigor; 0.03/s regen takes ~9 s of continuous moving.
     let mut now = 1.1;
-    let mut z = room_pos[2];
-    for _ in 0..160 {
+    for i in 0..320 {
         now += 0.1;
-        z += 0.4;
-        let p = [room_pos[0], room_pos[1], z];
+        let offset = if i < 160 {
+            (i as f32) * 0.4
+        } else {
+            ((320 - i) as f32) * 0.4
+        };
+        let p = [room_pos[0], room_pos[1], room_pos[2] + offset];
         let r = f.session.waypoints.relative(p);
         place_rel(&mut f.session, 1, r, 0);
         f.update(now);
     }
-    // The atlas destination: 10 m ahead of the SCP-106 (close, so the cost is low), expressed
-    // as a waypoint-relative position the server resolves to a real room.
-    let cur = f.session.role(1).unwrap().position;
-    let dest_world = [cur[0], cur[1], cur[2] + 5.0];
+    // The atlas destination: near the starting room's center (close, so the cost
+    // is low), expressed as a waypoint-relative position the server resolves to
+    // a real room.
+    let dest_world = [room_pos[0], room_pos[1], room_pos[2] + 2.0];
     let dest = f.session.waypoints.relative(dest_world);
     let mut payload = NetworkWriter::new();
     dest.write(&mut payload);

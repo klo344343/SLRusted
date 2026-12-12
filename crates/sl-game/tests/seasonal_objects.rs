@@ -68,8 +68,17 @@ fn fixture(active_holiday: i32, with_items: bool) -> Option<Fixture> {
     if with_items {
         paths.push(root.join("world/items.json"));
     }
-    if paths.iter().any(|p| !p.exists()) {
-        eprintln!("skipped: extracted data missing");
+    if let Some(missing) = paths.iter().find(|p| !p.exists()) {
+        assert_ne!(
+            std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+            Ok("1"),
+            "missing seasonal object fixture: {}",
+            missing.display()
+        );
+        eprintln!(
+            "skipped: missing seasonal object fixture: {}",
+            missing.display()
+        );
         return None;
     }
     let schema = Arc::new(sl_proto::Schema::load(&paths[0]).unwrap());
@@ -285,7 +294,7 @@ fn cake_slice_enables_the_effect_and_spends_a_slice() {
     let mut w = mirror_proto::NetworkWriter::new();
     data.write(&mut w);
     assert!(f.session.on_fpc_from_client(1, w.as_bytes()));
-    f.session.force_start(&mut f.world);
+    f.session.force_start(&mut f.world, 0.0);
     // The round starts on the next update (started_at = 40), then 30 s must pass before the
     // cake's first appearance.
     f.session
@@ -343,4 +352,65 @@ fn pinata_params_come_from_the_prefab() {
     assert_eq!(cake.max_slices, 10);
     assert_eq!(cake.spawned_duration, 120.0);
     assert_eq!(cake.respawn_time, 30.0);
+}
+
+/// Vanilla sends gift cooldown confirmations with `NetworkServer.SendToReady`
+/// (ready connections only). Our `Recipients::All` rides `Session.order`, which
+/// only ever holds connections that completed Ready + AddPlayer — pin that: the
+/// owner and a ready peer each receive both confirmations, a merely connected
+/// third connection receives none.
+#[test]
+fn cooldown_reset_confirmations_reach_ready_players_only() {
+    let Some(mut f) = fixture(holiday::CHRISTMAS, false) else {
+        return;
+    };
+    f.server.on_connected(3, 0.0);
+    let roles_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/roles.json");
+    let roles: Vec<HumanRoleData> =
+        serde_json::from_str(&std::fs::read_to_string(&roles_path).unwrap()).unwrap();
+    let params =
+        sl_game::scp049::Scp049Params::from_roles(&roles).expect("scp049 params from roles.json");
+    f.session.set_scp049(params);
+    let mut rng = rand::thread_rng();
+    f.session.set_role(
+        1,
+        role::SCP_049,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        0.0,
+        &mut rng,
+    );
+    f.server.flush(0.0);
+    while f.server.poll_transmit().is_some() {}
+    assert!(f.session.scp049_cooldown_reset_confirmations(
+        1,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.0,
+    ));
+    f.server.flush(1.0);
+    let subroutine_id = mirror_proto::message_id("PlayerRoles.Subroutines.SubroutineMessage");
+    let mut counts: std::collections::HashMap<ConnectionId, usize> =
+        std::collections::HashMap::new();
+    while let Some(tx) = f.server.poll_transmit() {
+        for packet in mirror_proto::unbatch(&tx.data).unwrap().1 {
+            if let Ok((id, _)) = mirror_proto::unpack(packet)
+                && id == subroutine_id
+            {
+                *counts.entry(tx.conn).or_insert(0) += 1;
+            }
+        }
+    }
+    assert_eq!(counts.get(&1), Some(&2), "owner confirmations: {counts:?}");
+    assert_eq!(
+        counts.get(&2),
+        Some(&2),
+        "ready peer confirmations: {counts:?}"
+    );
+    assert!(
+        !counts.contains_key(&3),
+        "unready connection received confirmations: {counts:?}"
+    );
 }

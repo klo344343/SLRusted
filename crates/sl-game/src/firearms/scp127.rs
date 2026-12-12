@@ -208,7 +208,7 @@ impl Template {
         &self.tiers[tier as usize % 3]
     }
 
-    fn stats_rpc(&self, serial: u16, net_id: u32, tier: u8, progress: f32) -> Effect {
+    pub(crate) fn stats_rpc(&self, serial: u16, net_id: u32, tier: u8, progress: f32) -> Effect {
         let mut w = NetworkWriter::new();
         sub(&mut w, self.tier_manager, 0);
         w.write_u16(serial)
@@ -440,6 +440,16 @@ impl State {
         self.voice.set_owner(&tmpl.voice, ctx, out);
     }
 
+    /// Drops one player's tier record (`Scp127TierManagerModule.OnPlayerRemoved` and
+    /// `OnAnyPlayerDied`). A departing owner no longer has an instance to hold.
+    pub(crate) fn forget_owner(&mut self, net_id: u32) -> bool {
+        let removed = self.owners.remove(&net_id).is_some();
+        if self.owner == net_id {
+            self.owner = 0;
+        }
+        removed
+    }
+
     /// The current owner's net id, for the stats RPC (`ServerSendStats`).
     pub fn owner_net_id(&self) -> u32 {
         self.owner
@@ -639,20 +649,17 @@ impl State {
         }
     }
 
-    /// `Scp127OnDieVoiceTrigger` / the owner's record reset on death.
+    /// `Scp127OnDieVoiceTrigger`: the owner's death line. Tier records are reset by
+    /// `Firearms::scp127_on_player_died`, which also covers guns they no longer hold.
     pub fn on_owner_dying(
         &mut self,
         tmpl: &Template,
-        serial: u16,
+        _serial: u16,
         ctx: &OwnerContext,
         now: f64,
         out: &mut Vec<Effect>,
     ) {
         self.voice.on_any_death(&tmpl.voice, ctx, now, out);
-        if self.owner != 0 {
-            self.owners.remove(&self.owner);
-            out.push(tmpl.stats_rpc(serial, self.owner, tier::TIER1, 0.0));
-        }
     }
 
     #[allow(clippy::too_many_arguments)]

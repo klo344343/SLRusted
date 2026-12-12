@@ -8,6 +8,7 @@
 pub mod gameplay;
 pub mod reload;
 pub mod sharing;
+pub mod slforge;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -130,6 +131,13 @@ enforce_same_ip = true
 skip_enforcement_for_local = true
 # Honour global bans (use_global_bans).
 use_global_bans = true
+# Apply global mutes independently on the voice and intercom channels.
+global_mutes_voicechat = true
+global_mutes_intercom = true
+# Default display policy for signed global badges.
+hide_patreon_badges_by_default = false
+hide_staff_badges_by_default = false
+hide_management_badges_by_default = false
 # Let one account join more than once (same_account_joining).
 same_account_joining = false
 
@@ -400,6 +408,11 @@ pub struct Authentication {
     pub enforce_same_ip: bool,
     pub skip_enforcement_for_local: bool,
     pub use_global_bans: bool,
+    pub global_mutes_voicechat: bool,
+    pub global_mutes_intercom: bool,
+    pub hide_patreon_badges_by_default: bool,
+    pub hide_staff_badges_by_default: bool,
+    pub hide_management_badges_by_default: bool,
     pub same_account_joining: bool,
     /// `enable_crypto_debug`: exposes players' encryption keys to the `enkey` command.
     /// A security risk; keep it off unless debugging the encrypted channel.
@@ -413,8 +426,39 @@ impl Default for Authentication {
             enforce_same_ip: true,
             skip_enforcement_for_local: true,
             use_global_bans: true,
+            global_mutes_voicechat: true,
+            global_mutes_intercom: true,
+            hide_patreon_badges_by_default: false,
+            hide_staff_badges_by_default: false,
+            hide_management_badges_by_default: false,
             same_account_joining: false,
             enable_crypto_debug: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CentralServer {
+    /// Fetch signed public keys for online direct connections.
+    pub refresh_keys: bool,
+    /// Publish this server through the official Central Server.
+    pub listing: bool,
+    pub address: Option<std::net::IpAddr>,
+    pub port: Option<u16>,
+    pub pastebin: String,
+    pub contact_address: String,
+}
+
+impl Default for CentralServer {
+    fn default() -> Self {
+        Self {
+            refresh_keys: true,
+            listing: false,
+            address: None,
+            port: None,
+            pastebin: "7wV681fT".to_owned(), // ServerConsole.RefreshServerData default.
+            contact_address: String::new(),
         }
     }
 }
@@ -428,6 +472,7 @@ pub struct Config {
     pub roles: Roles,
     pub gameplay: Gameplay,
     pub authentication: Authentication,
+    pub central_server: CentralServer,
     pub respawning: Respawning,
     pub idle: Idle,
     pub warhead: Warhead,
@@ -435,7 +480,59 @@ pub struct Config {
     pub inventory: Inventory,
     pub ff_detector: FriendlyFire,
     pub metrics: MetricsSettings,
+    pub runtime: RuntimeSettings,
     pub slforge: SlForgeSettings,
+}
+
+/// Startup-only policy for worker-assisted preparation.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RuntimeSettings {
+    pub mode: RuntimeMode,
+    /// Maximum persistent worker count. Zero uses conservative capacity detection.
+    pub workers: usize,
+    /// Inclusive total entity-state payload sizes eligible for worker packing. Zero max disables it.
+    pub packing_min_bytes: usize,
+    pub packing_max_bytes: usize,
+    /// Minimum recipient × target pairs for worker movement packet encoding. Zero disables it.
+    pub positions_min_entries: usize,
+    /// Minimum players for worker locomotion classification. Zero disables it.
+    pub hitboxes_min_players: usize,
+    /// Minimum eligible motors for speculative worker sweeps. Zero disables it.
+    pub motor_min_players: usize,
+    /// Minimum independent clearance or blast casts before batching. Zero disables it.
+    pub physics_min_queries: usize,
+    /// Workers reserved for Rapier in a parallel-feature build. Zero selects one worker.
+    pub rapier_workers: usize,
+    /// Share the worker CPU capacity across synchronous Gameplay and Rapier phases.
+    pub phase_aware_cpu: bool,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            mode: RuntimeMode::Sequential,
+            workers: 0,
+            packing_min_bytes: 0,
+            packing_max_bytes: 0,
+            positions_min_entries: 0,
+            hitboxes_min_players: 0,
+            motor_min_players: 0,
+            physics_min_queries: 0,
+            rapier_workers: 0,
+            phase_aware_cpu: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeMode {
+    #[default]
+    Sequential,
+    Fixed,
+    Auto,
+    BoundedHybrid,
 }
 
 /// Startup-only settings for the optional in-process managed plugin host.
@@ -670,6 +767,7 @@ pub struct Admin {
     pub ratelimit_kick: bool,
     /// `ip_banning`.
     pub ip_banning: bool,
+    pub gban_ban_ip: bool,
     pub broadcast_kicks: bool,
     pub broadcast_kick_text: String,
     pub broadcast_kick_duration: u16,
@@ -688,6 +786,7 @@ impl Default for Admin {
             ratelimit_commands_window: 3,
             ratelimit_kick: true,
             ip_banning: true,
+            gban_ban_ip: false,
             broadcast_kicks: false,
             broadcast_kick_text: "%nick% has been kicked from this server.".to_owned(),
             broadcast_kick_duration: 5,
@@ -700,13 +799,37 @@ impl Default for Admin {
 }
 
 /// `FileManager.RefreshAppFolder`: the current Windows account's roaming application data.
-/// Non-Windows installations keep the historical local directory.
+/// Linux follows the account's XDG configuration directory.
 pub fn default_app_folder() -> PathBuf {
     #[cfg(windows)]
     if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(roaming).join("SCP Secret Laboratory");
     }
+    #[cfg(target_os = "linux")]
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".config"))
+        })
+    {
+        return config.join("SCP Secret Laboratory");
+    }
     PathBuf::from("AppData")
+}
+
+pub fn ensure_hoster_policy(app_folder: &Path, working_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(app_folder)?;
+    if !working_dir.join("hoster_policy.txt").is_file() {
+        sl_admin::fileio::create_file(
+            &app_folder.join("hoster_policy.txt"),
+            b"# Use AppData next to the server when starting without a path override.\ngamedir_for_configs: false\n",
+        )?;
+    }
+    Ok(())
 }
 
 /// The origin of the folder selected for game and Remote Admin configuration.
@@ -825,6 +948,29 @@ impl Config {
         if self.network.tickrate == 0 {
             return Err("network.tickrate must be at least 1".into());
         }
+        if self.runtime.workers > 64 {
+            return Err("runtime.workers must be between 0 and 64".into());
+        }
+        if self.runtime.packing_min_bytes > self.runtime.packing_max_bytes
+            || self.runtime.packing_max_bytes > 4 * 1024 * 1024
+        {
+            return Err("runtime packing bounds must be ordered and at most 4 MiB".into());
+        }
+        if self.runtime.positions_min_entries > 128 * 128 {
+            return Err("runtime.positions_min_entries must be in 0..=16384".into());
+        }
+        if self.runtime.hitboxes_min_players > 128 {
+            return Err("runtime.hitboxes_min_players must be in 0..=128".into());
+        }
+        if self.runtime.motor_min_players > 128 {
+            return Err("runtime.motor_min_players must be in 0..=128".into());
+        }
+        if self.runtime.physics_min_queries > 128 {
+            return Err("runtime.physics_min_queries must be in 0..=128".into());
+        }
+        if self.runtime.rapier_workers > 64 {
+            return Err("runtime.rapier_workers must be in 0..=64".into());
+        }
         if !self
             .roles
             .team_queue
@@ -878,6 +1024,21 @@ impl Config {
             .unwrap_or_default()
     }
 
+    /// Fields actually set by the user, in `section.key` form.
+    pub fn keys(text: &str) -> std::collections::HashSet<String> {
+        if Self::is_legacy_template(text) {
+            return Default::default();
+        }
+        let Ok(table) = text.parse::<toml::Table>() else {
+            return Default::default();
+        };
+        table
+            .iter()
+            .filter_map(|(section, value)| value.as_table().map(|fields| (section, fields)))
+            .flat_map(|(section, fields)| fields.keys().map(move |key| format!("{section}.{key}")))
+            .collect()
+    }
+
     /// Whether this is the untouched file written by older releases (allowing CRLF).
     pub fn is_legacy_template(text: &str) -> bool {
         text.replace("\r\n", "\n") == TEMPLATE.replace("\r\n", "\n")
@@ -918,8 +1079,15 @@ impl Config {
             Ok(text) => Ok((Self::parse(&text, &name)?, false)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let template = Self::commented_template();
-                std::fs::write(path, &template).map_err(|e| ConfigError::Io(name.clone(), e))?;
-                Ok((Self::parse(&template, &name)?, true))
+                let created = sl_admin::fileio::create_file(path, template.as_bytes())
+                    .map_err(|error| ConfigError::Io(name.clone(), error))?;
+                if created {
+                    Ok((Self::default(), true))
+                } else {
+                    let existing = std::fs::read_to_string(path)
+                        .map_err(|error| ConfigError::Io(name.clone(), error))?;
+                    Ok((Self::parse(&existing, &name)?, false))
+                }
             }
             Err(e) => Err(ConfigError::Io(name, e)),
         }
@@ -938,6 +1106,36 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_runtime_is_opt_in_and_validates_modes_and_bounds() {
+        assert_eq!(
+            Config::parse("", "test").unwrap().runtime.mode,
+            RuntimeMode::Sequential
+        );
+        let hybrid =
+            Config::parse("[runtime]\nmode = 'bounded_hybrid'\nworkers = 4", "test").unwrap();
+        assert_eq!(hybrid.runtime.mode, RuntimeMode::BoundedHybrid);
+        assert_eq!(hybrid.runtime.workers, 4);
+        assert_eq!(hybrid.runtime.packing_max_bytes, 0);
+        assert_eq!(hybrid.runtime.positions_min_entries, 0);
+        assert_eq!(hybrid.runtime.hitboxes_min_players, 0);
+        assert_eq!(hybrid.runtime.motor_min_players, 0);
+        assert_eq!(hybrid.runtime.physics_min_queries, 0);
+        assert_eq!(hybrid.runtime.rapier_workers, 0);
+        assert!(Config::parse("[runtime]\nmode = 'invalid'", "test").is_err());
+        assert!(Config::parse("[runtime]\nworkers = 65", "test").is_err());
+        assert!(
+            Config::parse(
+                "[runtime]\npacking_min_bytes = 10\npacking_max_bytes = 5",
+                "test"
+            )
+            .is_err()
+        );
+        assert!(Config::parse("[runtime]\npositions_min_entries = 16385", "test").is_err());
+        assert!(Config::parse("[runtime]\nmotor_min_players = 129", "test").is_err());
+        assert!(Config::parse("[runtime]\nphysics_min_queries = 129", "test").is_err());
+    }
 
     #[test]
     fn slforge_is_opt_in_and_configures_native_host() {

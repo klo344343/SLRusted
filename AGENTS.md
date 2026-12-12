@@ -1,9 +1,9 @@
 # SLRusted: notes for coding agents
 
-SLRusted is the SCP: Secret Laboratory dedicated server (game version **14.2.9**, Unity
-6000.0.43f1) ported to Rust. Real game clients connect to it. Every byte it sends and every rule
-it applies must match the official server. If a value is off, the client desyncs, shows the
-wrong thing or disconnects.
+SLRusted is an experimental independent Rust dedicated server targeting SCP: Secret Laboratory
+**14.2.9** (Unity 6000.0.43f1). Real game clients connect to it. Vanilla behavior is the goal,
+not an assertion of complete parity. The current published Alpha 3 baseline is `alpha3-pre` /
+`7e1afb4`. Read STATUS.md and CLIENT_QA_REQUIRED.md before treating a scenario as accepted.
 
 Read [README.md](README.md) for what works and how to run it, and [PLAN.md](PLAN.md) for the
 roadmap. The person who owns this project writes in Russian, so reply to them in Russian. Code,
@@ -35,7 +35,11 @@ comments, commit messages and README stay in English. PLAN.md is in Russian.
 | `crates/sl-config` | `slrusted.toml` |
 | `crates/sl-game` | Gameplay: roles, inventory, firearms, damage, doors, elevators, pickups, SCPs. `session.rs` ties it together |
 | `crates/slrusted` | The server binary: startup, main loop, message routing, console commands |
-| `crates/sl-admin`, `sl-console`, `sl-plugin-api`, `sl-voice` | Placeholders for later phases |
+| `crates/sl-admin`, `sl-console` | Admin files, permissions, console and Query infrastructure |
+| `crates/sl-plugin-api` | Trusted statically registered synchronous Rust event handlers |
+| `crates/sl-voice` | Minimal stub; active voice routing is in `sl-game/src/voice.rs` |
+| `crates/slforge-inprocess`, `slforge-modules`, `slforge/` | Experimental managed host and built-in modules; dynamic native loading pending |
+| `crates/sl-worker-pool`, `sl-dependencies`, `sl-scheduler`, `sl-multirate` | Owner-scoped preparation, dependency graph, scheduling and clocks |
 | `tools/schema-extract` | C#: game DLLs → `data/schema/schema.json` |
 | `tools/asset-extract` | Python/UnityPy: game assets → `data/world/*.json` |
 | `tools/oracle-plugin` | LabApi plugin for the official server: reference dumps for tests |
@@ -43,10 +47,10 @@ comments, commit messages and README stay in English. PLAN.md is in Russian.
 ## Commands
 
 ```sh
-cargo build --release -p slrusted
+cargo build --locked --release -p slrusted --jobs 2
 cargo fmt --all
-cargo clippy --workspace --all-targets      # must print no warnings
-cargo test --workspace                      # all suites must pass
+cargo clippy --locked --workspace --all-targets --jobs 2 -- -D warnings
+cargo test --locked --workspace --jobs 2     # record fixture availability and skips
 
 SL="D:/SteamLibrary/steamapps/common/SCP Secret Laboratory Dedicated Server"
 dotnet run -c Release --project tools/schema-extract -- "$SL/SCPSL_Data/Managed" data/schema/schema.json
@@ -101,7 +105,7 @@ directory, for example
   - the comment density and naming follow the file;
   - `#[allow(clippy::too_many_arguments)]` is accepted for the existing
     world/server/players parameter style.
-- **`cargo fmt` and a clean `cargo clippy --workspace --all-targets` are required.** Do not leave
+- **`cargo fmt` and a clean `cargo clippy --locked --workspace --all-targets --jobs 2 -- -D warnings` are required.** Do not leave
   warnings for someone else.
 - Validate everything a client sends (lengths, ranges, finite floats, ownership of the serial or
   net id). A malformed message disconnects the sender: the handler returns `false`.
@@ -134,3 +138,12 @@ directory, for example
   `-I`.
 - Commit messages: a short imperative subject, then a body explaining why. Push only when the
   owner asks for it or the workflow says so.
+
+## Alpha 3 development boundaries
+
+- Preserve the owner-thread architecture and accepted movement. Do not restart the project, begin a broad audit/refactor or reopen accepted cases without a regression.
+- Use the existing Cargo target and `--jobs 2`; check free space on D:. Do not create duplicate large targets.
+- Record the actual source SHA, build identity and exact client scenarios. Missing private fixtures are not PASS; use strict fixture guards where supported.
+- Current primary references: installed 14.2.9 Dedicated Server `SCPSL_Data/Managed`; 14.2.8 and 14.1.3 decompilations are secondary/historical only. Never distribute them.
+- `main`, existing tags, release assets and the owner's RAR stay untouched without explicit authorization. Never enable production listing/authentication tests without approved scope.
+- Update active docs, keep dated reports as historical evidence. See [code map](docs/alpha3-code-map.md) and [release process](docs/release-process.md).

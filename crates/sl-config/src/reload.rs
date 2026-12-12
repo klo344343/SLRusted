@@ -9,12 +9,15 @@
 //!
 //! Filesystem events are debounced ([`Watcher`]): editors write a file in several steps
 //! (truncate, write, rename), so a change is acted on only after the file has been quiet for
-//! a moment and its size has stopped changing. A partially written file that fails to parse
-//! is simply retried on the next event; the previous settings stay in force.
+//! a moment and its observed identity has stopped changing. Polling compares mtime, size and
+//! contents; the reload also compares bytes around the read. A partially written file that fails
+//! to parse is retried on the next event; the previous settings stay in force.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+
+use sl_admin::YamlConfig;
 
 use crate::gameplay::{self, GameplaySettings};
 use crate::{Config, ConfigError};
@@ -48,10 +51,35 @@ impl Sources {
 /// The mtimes of the watched files (missing files count as `None`). The paths are supplied by
 /// the caller so it can reuse one allocation across polls.
 pub fn mtimes(files: &[PathBuf]) -> Vec<Option<SystemTime>> {
-    files
-        .iter()
-        .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+    stamps(files)
+        .into_iter()
+        .map(|stamp| stamp.modified)
         .collect()
+}
+
+/// A file's observed identity, sampled at 10 Hz in the main loop. Comparing contents also
+/// detects same-size rewrites that preserve modification time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceStamp {
+    pub modified: Option<SystemTime>,
+    pub len: Option<u64>,
+    pub contents: Option<Vec<u8>>,
+}
+
+fn stamp(path: &Path) -> SourceStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => SourceStamp {
+            modified: meta.modified().ok(),
+            len: Some(meta.len()),
+            contents: std::fs::read(path).ok(),
+        },
+        Err(_) => SourceStamp::default(),
+    }
+}
+
+/// Stamps in the same order as [`Sources::paths`] (missing files use the default stamp).
+pub fn stamps(files: &[PathBuf]) -> Vec<SourceStamp> {
+    files.iter().map(|p| stamp(p)).collect()
 }
 
 /// A fully parsed and validated configuration, ready to apply.
@@ -59,8 +87,19 @@ pub fn mtimes(files: &[PathBuf]) -> Vec<Option<SystemTime>> {
 pub struct Candidate {
     pub settings: GameplaySettings,
     pub sharing: crate::sharing::Sharing,
-    /// The TOML sections present in the file (they win over the game file).
-    pub toml_sections: HashSet<String>,
+    /// The TOML fields present in the file (they win over the game file).
+    pub toml_keys: HashSet<String>,
+}
+
+/// The result of a stability-checked reload attempt.
+#[derive(Clone, Debug)]
+pub enum StableLoad {
+    /// A consistent snapshot was read and can be applied. Boxed because `Candidate` is much
+    /// larger than the changed-stamp variant.
+    Loaded(Box<Candidate>),
+    /// A source changed between the poll and the read (or while it was read). The stamps are
+    /// the newest observation; the caller should re-note the watcher and retry later.
+    Changed(Vec<SourceStamp>),
 }
 
 /// What changed between the running configuration and a [`Candidate`].
@@ -87,11 +126,11 @@ pub fn load_candidate(
     config_folder: Option<&Path>,
     validate: bool,
 ) -> Result<Candidate, ConfigError> {
-    let (toml_config, toml_sections) = read_toml(&sources.toml)?;
+    let (toml_config, toml_keys) = read_toml(&sources.toml)?;
     load_candidate_with(
         sources,
         &toml_config,
-        &toml_sections,
+        &toml_keys,
         app_folder,
         port,
         config_folder,
@@ -99,11 +138,11 @@ pub fn load_candidate(
     )
 }
 
-/// The TOML file and the sections it contains; a missing file is the defaults.
+/// The TOML file and its explicitly set fields. A missing file uses the defaults.
 fn read_toml(path: &Path) -> Result<(Config, HashSet<String>), ConfigError> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let sections = Config::sections(&text);
+            let sections = Config::keys(&text);
             let config = Config::parse(&text, &path.display().to_string())?;
             Ok((config, sections))
         }
@@ -120,18 +159,18 @@ fn read_toml(path: &Path) -> Result<(Config, HashSet<String>), ConfigError> {
 pub fn load_candidate_with(
     sources: &Sources,
     toml_config: &Config,
-    toml_sections: &HashSet<String>,
+    toml_keys: &HashSet<String>,
     app_folder: &Path,
     port: u16,
     config_folder: Option<&Path>,
     validate: bool,
 ) -> Result<Candidate, ConfigError> {
     let settings = match &sources.gameplay {
-        Some(path) => gameplay::load_overlay(toml_config, path, toml_sections, validate)?,
+        Some(path) => gameplay::load_overlay(toml_config, path, toml_keys, validate)?,
         None => {
             let mut settings =
-                gameplay::overlay(toml_config, &sl_admin::YamlConfig::new(), toml_sections);
-            if !toml_sections.contains("lobby") {
+                gameplay::overlay(toml_config, &sl_admin::YamlConfig::new(), toml_keys);
+            if !toml_keys.contains("lobby.player_list_title") {
                 settings.config.lobby.player_list_title = settings.server_name.clone();
             }
             settings
@@ -149,8 +188,208 @@ pub fn load_candidate_with(
     Ok(Candidate {
         settings,
         sharing,
-        toml_sections: toml_sections.clone(),
+        toml_keys: toml_keys.clone(),
     })
+}
+
+/// A text snapshot of every watched file. `None` means the file is absent, as in
+/// [`read_toml`] and `load_overlay`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SourceTexts {
+    toml: Option<String>,
+    gameplay: Option<String>,
+    sharing: Option<String>,
+}
+
+enum ReadText {
+    Missing,
+    Text(String),
+    Changed,
+}
+
+/// Reads a file twice with stamps around both reads. Editing tools rewrite files in place as
+/// well as by rename; comparing bytes as well as stamps catches both a same-size replacement
+/// and a change that happened while the reload was reading the file.
+fn read_stable_text(path: &Path, vanilla: bool) -> Result<ReadText, ConfigError> {
+    let before = stamp(path);
+    let name = path.display().to_string();
+    let first = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(if before == SourceStamp::default() {
+                ReadText::Missing
+            } else {
+                ReadText::Changed
+            });
+        }
+        Err(e) => return Err(ConfigError::Io(name, e)),
+    };
+    let middle = stamp(path);
+    let second = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ReadText::Changed),
+        Err(e) => return Err(ConfigError::Io(name, e)),
+    };
+    if before != middle || middle != stamp(path) || first != second {
+        return Ok(ReadText::Changed);
+    }
+    let text = if vanilla {
+        sl_admin::fileio::decode(&first)
+    } else {
+        String::from_utf8(first)
+            .map_err(|_| ConfigError::Invalid(name, "file is not UTF-8".into()))?
+    };
+    Ok(ReadText::Text(text))
+}
+
+fn read_snapshots(sources: &Sources) -> Result<Option<SourceTexts>, ConfigError> {
+    let toml = match read_stable_text(&sources.toml, false)? {
+        ReadText::Missing => None,
+        ReadText::Text(text) => Some(text),
+        ReadText::Changed => return Ok(None),
+    };
+    let gameplay = match (
+        &sources.gameplay,
+        read_stable_text_opt(sources.gameplay.as_deref())?,
+    ) {
+        (_, ReadText::Text(text)) => Some(text),
+        (_, ReadText::Missing) => None,
+        (Some(_), ReadText::Changed) => return Ok(None),
+        (None, ReadText::Changed) => None,
+    };
+    let sharing = match (
+        &sources.sharing,
+        read_stable_text_opt(sources.sharing.as_deref())?,
+    ) {
+        (_, ReadText::Text(text)) => Some(text),
+        (_, ReadText::Missing) => None,
+        (Some(_), ReadText::Changed) => return Ok(None),
+        (None, ReadText::Changed) => None,
+    };
+    Ok(Some(SourceTexts {
+        toml,
+        gameplay,
+        sharing,
+    }))
+}
+
+fn read_stable_text_opt(path: Option<&Path>) -> Result<ReadText, ConfigError> {
+    match path {
+        Some(path) => read_stable_text(path, true),
+        None => Ok(ReadText::Missing),
+    }
+}
+
+fn load_candidate_from_texts(
+    sources: &Sources,
+    texts: &SourceTexts,
+    app_folder: &Path,
+    port: u16,
+    config_folder: Option<&Path>,
+    _validate: bool,
+) -> Result<Candidate, ConfigError> {
+    let (toml_config, toml_keys) = match &texts.toml {
+        Some(text) => {
+            let sections = Config::keys(text);
+            let config = Config::parse(text, &sources.toml.display().to_string())?;
+            (config, sections)
+        }
+        None => (Config::default(), HashSet::new()),
+    };
+    let yaml = match &texts.gameplay {
+        Some(text) => YamlConfig::from_text(text),
+        None => YamlConfig::new(),
+    };
+    let mut settings = gameplay::overlay(&toml_config, &yaml, &toml_keys);
+    let name = sources
+        .gameplay
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| sources.toml.display().to_string());
+    settings
+        .config
+        .validate()
+        .map_err(|e| ConfigError::Invalid(name, e))?;
+    if sources.gameplay.is_none() && !toml_keys.contains("lobby.player_list_title") {
+        settings.config.lobby.player_list_title = settings.server_name.clone();
+    }
+    let sharing = match &texts.sharing {
+        Some(text) => {
+            let yaml = YamlConfig::from_text(text);
+            crate::sharing::Sharing::load(&yaml, app_folder, port, config_folder)
+                .map_err(|e| ConfigError::Io(sources.toml.display().to_string(), e))?
+        }
+        None => crate::sharing::Sharing::default(),
+    };
+    Ok(Candidate {
+        settings,
+        sharing,
+        toml_keys,
+    })
+}
+
+/// Loads a candidate only when none of the watched files changed around the read. A change
+/// returns [`StableLoad::Changed`] instead of applying settings read from a half-written file.
+/// The paths must be in the same order as the `before` stamps (see [`Sources::paths`]).
+/// `validate` is accepted for parity with [`load_candidate`], but this in-memory reload path
+/// intentionally does not let validators rewrite files on disk.
+pub fn load_candidate_if_stable(
+    sources: &Sources,
+    app_folder: &Path,
+    port: u16,
+    config_folder: Option<&Path>,
+    _validate: bool,
+    before: &[SourceStamp],
+) -> Result<StableLoad, ConfigError> {
+    load_candidate_if_stable_inner(
+        sources,
+        app_folder,
+        port,
+        config_folder,
+        _validate,
+        before,
+        || {},
+    )
+}
+
+/// `on_snapshot` runs after the stable read and before parsing, so tests can deterministically
+/// simulate an edit concurrent with the reload.
+fn load_candidate_if_stable_inner(
+    sources: &Sources,
+    app_folder: &Path,
+    port: u16,
+    config_folder: Option<&Path>,
+    _validate: bool,
+    before: &[SourceStamp],
+    on_snapshot: impl FnOnce(),
+) -> Result<StableLoad, ConfigError> {
+    let paths = sources.paths();
+    if stamps(&paths) != before {
+        return Ok(StableLoad::Changed(stamps(&paths)));
+    }
+    let Some(snapshots) = read_snapshots(sources)? else {
+        return Ok(StableLoad::Changed(stamps(&paths)));
+    };
+    on_snapshot();
+    let candidate = load_candidate_from_texts(
+        sources,
+        &snapshots,
+        app_folder,
+        port,
+        config_folder,
+        _validate,
+    )?;
+    let after = stamps(&paths);
+    if after != before {
+        return Ok(StableLoad::Changed(after));
+    }
+    let Some(again) = read_snapshots(sources)? else {
+        return Ok(StableLoad::Changed(after));
+    };
+    if again != snapshots {
+        return Ok(StableLoad::Changed(after));
+    }
+    Ok(StableLoad::Loaded(Box::new(candidate)))
 }
 
 /// Classifies the difference between the running config and a candidate. The comparison is
@@ -179,6 +418,10 @@ pub fn classify(running: &Config, next: &Config) -> Change {
         running.network.online != next.network.online,
     );
     restart("world.data", running.world.data != next.world.data);
+    restart(
+        "central_server",
+        running.central_server != next.central_server,
+    );
     restart("slforge", running.slforge != next.slforge);
     restart(
         "admin.app_folder",
@@ -329,6 +572,28 @@ mod tests {
     }
 
     #[test]
+    fn reload_uses_the_same_bom_decoding_as_startup() {
+        let dir = temp_dir("bom");
+        let gameplay = dir.join("config_gameplay.txt");
+        let sources = Sources {
+            toml: dir.join("missing.toml"),
+            gameplay: Some(gameplay.clone()),
+            sharing: None,
+        };
+        let mut contents = vec![0xef, 0xbb, 0xbf];
+        contents.extend_from_slice("max_players: 31\r\n".as_bytes());
+        std::fs::write(gameplay, contents).unwrap();
+        let before = stamps(&sources.paths());
+        let StableLoad::Loaded(candidate) =
+            load_candidate_if_stable(&sources, &dir, 7777, None, false, &before).unwrap()
+        else {
+            panic!("files were stable");
+        };
+        assert_eq!(candidate.settings.config.network.slots, 31);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn candidate_parses_both_files_and_validates() {
         let dir = temp_dir("candidate");
         let s = sources(&dir);
@@ -455,6 +720,27 @@ mod tests {
     }
 
     #[test]
+    fn polling_detects_same_size_rewrite_with_unchanged_mtime() {
+        let dir = temp_dir("same_stamp_content");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, b"value = 1\n").unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let before = stamps(std::slice::from_ref(&path));
+        std::fs::write(&path, b"value = 2\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let after = stamps(std::slice::from_ref(&path));
+        assert_eq!(before[0].modified, after[0].modified);
+        assert_eq!(before[0].len, after[0].len);
+        assert_ne!(before, after, "content changes must trigger a reload");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn poll_gate_checks_immediately_then_at_most_once_per_interval() {
         let mut gate = PollGate::new(Duration::from_millis(100));
         let start = Instant::now();
@@ -523,6 +809,70 @@ mod tests {
         let mut expected = Config::default();
         expected.lobby.player_list_title = "My Server Name".into();
         assert_eq!(candidate.settings.config, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stable_load_reads_a_consistent_snapshot() {
+        let dir = temp_dir("stable-load");
+        let s = sources(&dir);
+        std::fs::write(&s.toml, "[network]\nslots = 20\n").unwrap();
+        let paths = s.paths();
+        let before = stamps(&paths);
+        match load_candidate_if_stable(&s, &dir, 7777, None, true, &before).unwrap() {
+            StableLoad::Loaded(candidate) => {
+                assert_eq!(candidate.settings.config.network.slots, 20)
+            }
+            StableLoad::Changed(_) => panic!("unchanged files must load"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_size_replacement_is_not_treated_as_stable() {
+        use std::fs::{FileTimes, OpenOptions};
+        use std::time::SystemTime;
+
+        let dir = temp_dir("same-size");
+        let s = sources(&dir);
+        let path = s.toml.clone();
+        std::fs::write(&path, "[network]\nslots = 20\n").unwrap();
+        let paths = s.paths();
+        let before = stamps(&paths);
+        // A rename with the same length still changes the mtime; force a known new one so the
+        // assertion does not depend on the host's timestamp granularity.
+        std::fs::write(&path, "[network]\nslots = 21\n").unwrap();
+        let modified =
+            before[0].modified.unwrap_or(SystemTime::UNIX_EPOCH) + Duration::from_secs(2);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+        let after = stamps(&paths);
+        assert_eq!(before[0].len, after[0].len, "same size");
+        assert_ne!(before, after, "the stamp includes the new mtime");
+        match load_candidate_if_stable(&s, &dir, 7777, None, true, &before).unwrap() {
+            StableLoad::Changed(observed) => assert_eq!(observed, after),
+            StableLoad::Loaded(_) => panic!("a replaced file must not be applied"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_change_during_read_is_detected_even_without_a_stamp_change() {
+        let dir = temp_dir("changed-during-read");
+        let s = sources(&dir);
+        std::fs::write(&s.toml, "[network]\nslots = 20\n").unwrap();
+        let paths = s.paths();
+        let before = stamps(&paths);
+        let path = s.toml.clone();
+        let result = load_candidate_if_stable_inner(&s, &dir, 7777, None, true, &before, || {
+            std::fs::write(path, "[network]\nslots = 21\n").unwrap()
+        })
+        .unwrap();
+        assert!(matches!(result, StableLoad::Changed(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,8 +22,9 @@ use crate::players::Players;
 /// `Scp207.MaxColas`: the item stops raising the intensity here.
 pub(crate) const MAX_COLAS: u8 = 4;
 
-/// `CokeBase.ConflictExplosionDelay`: seconds between mixing the colas and the explosion.
-const CONFLICT_EXPLOSION_DELAY: f64 = 1.05;
+/// `CokeBase.ConflictExplosionDelay` (15.0 decompiled `CokeBase.cs`):
+/// seconds between mixing the colas and the explosion.
+const CONFLICT_EXPLOSION_DELAY: f64 = 0.3;
 
 /// `AntiScp207.DamageImmunityTime`: after a death save every hit takes nothing this long.
 const DAMAGE_IMMUNITY_TIME: f64 = 0.75;
@@ -425,6 +426,13 @@ mod tests {
         assert_eq!(anti_scp207_multiplier(state::WALKING, false), 1.0);
         assert_eq!(anti_scp207_multiplier(state::SNEAKING, true), 0.7);
         assert_eq!(anti_scp207_multiplier(state::CROUCHING, true), 1.0);
+    }
+
+    #[test]
+    fn conflict_explosion_delay_is_native() {
+        // `CokeBase<TStack>.ConflictExplosionDelay = 0.3f` (15.0): the existing
+        // cola explodes 0.3 s after the conflicting drink, not later.
+        assert_eq!(CONFLICT_EXPLOSION_DELAY, 0.3);
     }
 
     #[test]

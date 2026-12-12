@@ -75,7 +75,7 @@ fn late_join_disconnect_reconnect_and_summary_restart_follow_the_session_path() 
     session.on_player_added(1);
     let mut ready = vec![(1, "ID_Offline_1".to_owned())];
     session.update(&players, &mut world, &mut server, &ready, 0.0);
-    assert!(session.force_start(&mut world));
+    assert!(session.force_start(&mut world, 0.0));
     session.update(&players, &mut world, &mut server, &ready, 1.0);
     assert_eq!(session.role(1).unwrap().role, role::CLASS_D);
 

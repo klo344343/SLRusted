@@ -18,7 +18,7 @@ const TARGET_RPC_RECEIVE_PULSE: &str = "System.Void PlayerEffectsController::Tar
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(clippy::enum_variant_names)]
-pub(crate) enum Effect {
+pub enum Effect {
     /// `Scp1853`: the SCP-1853 candy effect; its intensity is clamped by `MaxIntensity`.
     Scp1853,
     AmnesiaVision,
@@ -51,7 +51,6 @@ pub(crate) enum Effect {
     Invigorated,
     Poisoned,
     Scp207,
-    AntiScp207,
     /// `Invisible`: SCP-268's invisibility, read by the visibility controller.
     Invisible,
     /// `Sinkhole`: the SCP-106 sinkhole marker.
@@ -98,7 +97,7 @@ pub(crate) enum Effect {
     Blindness,
     /// `SeveredEyes`: the vision loss marker.
     SeveredEyes,
-    /// `PitDeath`: the pit death marker (an `AllowEnabling` override).
+    /// `PitDeath`: kills on landing or after the fallback delay.
     PitDeath,
     /// `Scp559Effect`: the cake slice (Christmas / AprilFools).
     Scp559Effect,
@@ -148,10 +147,19 @@ pub(crate) enum Effect {
     AnomalousRegeneration,
     /// `AnomalousTarget`: marks non-SCP players for the SCPs (TargetFinder).
     AnomalousTarget,
+    /// `MouseLock`: the camera-lock technical effect (15.0).
+    MouseLock,
+    /// `Hexed`: SCP-953's bewitch marker; adrenaline halves its remaining time.
+    Hexed,
+    /// `Grappled`: SCP-953's grapple marker (interaction blocker), applied by the grapple handler.
+    Grappled,
+    /// `BarbedWire`: the barbed-wire hazard's ticking slow + damage.
+    BarbedWire,
+    AntiScp207,
 }
 
 /// `PlayerEffectsController.AllEffects` (and `_syncEffectsIntensity`) in prefab order.
-pub(crate) const ALL: [Effect; 73] = [
+pub(crate) const ALL: [Effect; 77] = [
     Effect::Scp1853,
     Effect::AmnesiaVision,
     Effect::AmnesiaItems,
@@ -175,7 +183,6 @@ pub(crate) const ALL: [Effect; 73] = [
     Effect::Invigorated,
     Effect::Poisoned,
     Effect::Scp207,
-    Effect::AntiScp207,
     Effect::Invisible,
     Effect::Sinkhole,
     Effect::Stained,
@@ -225,6 +232,11 @@ pub(crate) const ALL: [Effect; 73] = [
     Effect::FocusedVision,
     Effect::AnomalousRegeneration,
     Effect::AnomalousTarget,
+    Effect::MouseLock,
+    Effect::Hexed,
+    Effect::Grappled,
+    Effect::BarbedWire,
+    Effect::AntiScp207,
 ];
 
 /// `Bleeding.maxDamage`, the `damagePerTick` a freshly enabled effect starts from.
@@ -241,23 +253,24 @@ const MARSHMALLOW_TURN_BACK_TIME: f32 = 1.1;
 const AVAILABLE: [&[usize]; 4] = [
     &[
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43, 44, 46, 47, 48, 52,
-        53, 54, 55, 68, 69, 70, 71, 72,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 45, 46, 47, 51, 52,
+        53, 54, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
     ],
     &[
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
         25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-        48, 49, 50, 51, 52, 53, 54, 55, 61, 68, 69, 70, 71, 72,
+        48, 49, 50, 51, 52, 53, 54, 60, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
     ],
     &[
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 46, 47, 48,
-        52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 45, 46, 47, 51,
+        52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74,
+        75, 76,
     ],
     &[
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 41, 42, 43, 44, 45, 46, 47, 48,
-        49, 50, 51, 52, 53, 54, 55, 68, 69, 70, 71, 72,
+        25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+        49, 50, 51, 52, 53, 54, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
     ],
 ];
 
@@ -343,6 +356,10 @@ impl Effect {
             Self::FocusedVision => "FocusedVision",
             Self::AnomalousRegeneration => "AnomalousRegeneration",
             Self::AnomalousTarget => "AnomalousTarget",
+            Self::MouseLock => "MouseLock",
+            Self::Hexed => "Hexed",
+            Self::Grappled => "Grappled",
+            Self::BarbedWire => "BarbedWire",
         }
     }
 
@@ -422,6 +439,10 @@ impl Effect {
             Self::FocusedVision => "CustomPlayerEffects.FocusedVision",
             Self::AnomalousRegeneration => "CustomPlayerEffects.AnomalousRegeneration",
             Self::AnomalousTarget => "CustomPlayerEffects.AnomalousTarget",
+            Self::MouseLock => "CustomPlayerEffects.MouseLock",
+            Self::Hexed => "CustomPlayerEffects.Hexed",
+            Self::Grappled => "CustomPlayerEffects.Grappled",
+            Self::BarbedWire => "CustomPlayerEffects.BarbedWire",
         }
     }
 
@@ -567,6 +588,18 @@ impl Effect {
             }
             // `Metal.MovementSpeedMultiplier = 0.75f`; its gravity is a separate FPC override.
             Self::Metal => modifiers.movement_speed_multiplier = 0.75,
+            // `BarbedWire`: x0.5 speed, limit 1, sprinting disabled.
+            Self::BarbedWire => {
+                modifiers.movement_speed_multiplier = 0.5;
+                modifiers.movement_speed_limit = 1.0;
+                modifiers.sprinting_disabled = true;
+            }
+            // `Hexed.StaminaUsageMultiplier = 1.2`.
+            Self::Hexed => modifiers.stamina_usage_multiplier = 1.2,
+            // `Grappled` (interaction blocker) and `MouseLock` (camera lock) have
+            // no server-side mobility modifier; their application paths belong to
+            // the SCP-953 / hazard work.
+            Self::Grappled | Self::MouseLock => {}
             Self::Scp956Target => {
                 // `Scp956Target.IsAffected` gates the lock (2.2 s candy / 10 s child); the
                 // session applies it via `scp956_target_locked` once the effect aged enough.
@@ -583,6 +616,8 @@ impl Effect {
             Self::Lightweight => 1.0 + f32::from(intensity) * 0.01,
             // `HeavyFooted.JumpStrengthMultplier = Mathf.Max(1 - intensity * 0.01, 0)`.
             Self::HeavyFooted => (1.0 - f32::from(intensity) * 0.01).max(0.0),
+            // `BarbedWire.JumpStrengthMultplier = 0.5`.
+            Self::BarbedWire => 0.5,
             _ => 1.0,
         }
     }
@@ -666,6 +701,8 @@ pub(crate) struct Effects {
     bleed_damage: HashMap<ConnectionId, f32>,
     /// `Scp956Target._activeTime`: when the effect was last enabled (0 when disabled).
     scp956_enabled_at: HashMap<ConnectionId, f64>,
+    /// `PitDeath._activeElapsed` is measured on the simulation clock.
+    pit_death_enabled_at: HashMap<ConnectionId, f64>,
     /// Connections whose `MarshmallowEffect` changed from a nonzero intensity to 255, drained
     /// by `Session` to call `MarshmallowItem.ServerRequestHolster` while the item is equipped.
     marshmallow_holsters: Vec<ConnectionId>,
@@ -678,8 +715,9 @@ pub(crate) struct Effects {
     /// `Prismatic._lastSaveTime`: the last death save, used for the 0.25 s damage immunity and
     /// the 2 s tesla immunity. Kept after the effect is disabled, as in the C# component.
     prismatic_saves: HashMap<ConnectionId, f64>,
-    /// Reused scratch for `advance`, so a tick with no expired white candy does not allocate.
-    expired_white_scratch: Vec<ConnectionId>,
+    /// Reused plan for `advance`: ordered expiry work plus the white-candy follow-up. Computing
+    /// it does not mutate the state, so it can later be prepared away from the owner.
+    expiry_plan_scratch: crate::systems::effect_plan::ExpiryPlan,
 }
 
 impl Effects {
@@ -886,6 +924,9 @@ impl Effects {
             }
             if effect == Effect::Scp956Target {
                 self.scp956_enabled_at.insert(conn, now);
+            }
+            if effect == Effect::PitDeath {
+                self.pit_death_enabled_at.insert(conn, now);
             }
             if effect == Effect::Exhausted {
                 self.exhausted_clamps.push(conn);
@@ -1134,6 +1175,9 @@ impl Effects {
         if effect == Effect::Scp956Target {
             self.scp956_enabled_at.remove(&conn);
         }
+        if effect == Effect::PitDeath {
+            self.pit_death_enabled_at.remove(&conn);
+        }
         if effect == Effect::Exhausted {
             self.exhausted_clamps.retain(|&owner| owner != conn);
         }
@@ -1199,6 +1243,12 @@ impl Effects {
             .map_or(0.0, |t| (now - t).max(0.0))
     }
 
+    pub(crate) fn pit_death_elapsed(&self, conn: ConnectionId, now: f64) -> Option<f64> {
+        self.pit_death_enabled_at
+            .get(&conn)
+            .map(|start| now - start)
+    }
+
     /// `StatusEffectBase.TimeLeft`: what is left of a timed effect (none when it is off).
     pub(crate) fn time_left(&self, conn: ConnectionId, effect: Effect, now: f64) -> Option<f32> {
         let expires = *self.expires.get(&(conn, effect))?;
@@ -1235,21 +1285,19 @@ impl Effects {
         }
     }
 
+    /// `StatusEffectBase.Update` for every timed effect. The scan is a pure plan; removal and
+    /// SyncVar writes remain here in the plan's order, so the sequential wire order is unchanged.
     pub(crate) fn advance(&mut self, now: f64, players: &Players, world: &mut World) {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::EFFECTS);
         self.clock = now;
-        // `WhiteCandy.Disabled` runs on expiry too, not only on an explicit `DisableEffect`.
-        let mut expired_white = std::mem::take(&mut self.expired_white_scratch);
-        expired_white.clear();
-        expired_white.extend(
-            self.expires
-                .iter()
-                .filter(|&(&(_, effect), expires)| effect == Effect::WhiteCandy && *expires <= now)
-                .map(|(&(conn, _), _)| conn),
-        );
-        self.expires.retain(|&(conn, effect), expires| {
-            if *expires > now {
-                return true;
+        let mut plan = std::mem::take(&mut self.expiry_plan_scratch);
+        crate::systems::effect_plan::plan_into(&self.expires, now, &mut plan);
+        for expiry in &plan.expired {
+            if !crate::systems::effect_plan::still_expired(&self.expires, *expiry, now) {
+                continue;
             }
+            let (conn, effect) = (expiry.connection, expiry.effect);
             self.ticks.remove(&(conn, effect));
             self.intensities.remove(&(conn, effect));
             if effect == Effect::Bleeding {
@@ -1259,21 +1307,30 @@ impl Effects {
                 self.scp956_enabled_at.remove(&conn);
             }
             Self::sync(conn, effect, 0, players, world);
-            false
-        });
-        for &conn in &expired_white {
+        }
+        self.expires.retain(|_, expires_at| *expires_at > now);
+        // `WhiteCandy.Disabled` runs on expiry too, not only on an explicit `DisableEffect`.
+        for &conn in &plan.white_candy {
             self.set_state(conn, Effect::TemporaryBypass, 2, 3.0, now, players, world);
         }
-        self.expired_white_scratch = expired_white;
+        self.expiry_plan_scratch = plan;
     }
 
     pub(crate) fn use_medicine(
         &mut self,
         conn: ConnectionId,
         item: i32,
+        now: f64,
         players: &Players,
         world: &mut World,
     ) {
+        // `Hexed.OnHeal` (ICustomHealableEffect): adrenaline does not clear the
+        // effect, it multiplies the remaining time by 0.5.
+        if item == item::ADRENALINE
+            && let Some(expires_at) = self.expires.get_mut(&(conn, Effect::Hexed))
+        {
+            *expires_at = now + (*expires_at - now).max(0.0) * 0.5;
+        }
         // `Bleeding.IsHealable`: SCP-500 resets the damage per tick but does not disable the
         // effect (it returns false), the medkit heals it away.
         if item == item::SCP500 && self.expires.contains_key(&(conn, Effect::Bleeding)) {
@@ -1314,6 +1371,7 @@ impl Effects {
             .retain(|&(owner, effect), _| owner != conn || Some(effect) == keep);
         self.bleed_damage.remove(&conn);
         self.scp956_enabled_at.remove(&conn);
+        self.pit_death_enabled_at.remove(&conn);
         self.prismatic_saves.remove(&conn);
         self.expires.retain(|&(owner, effect), _| {
             if owner != conn || Some(effect) == keep {
@@ -1333,6 +1391,7 @@ impl Effects {
         self.ticks.retain(|&(owner, _), _| owner != conn);
         self.bleed_damage.retain(|&owner, _| owner != conn);
         self.scp956_enabled_at.remove(&conn);
+        self.pit_death_enabled_at.remove(&conn);
         self.prismatic_saves.remove(&conn);
     }
 
@@ -1449,7 +1508,7 @@ mod tests {
             schema.status_effects.len(),
             "regenerate schema.json and update Effect::ALL"
         );
-        assert_eq!(ALL.len(), 73);
+        assert_eq!(ALL.len(), 77);
         for script in schema.status_effects.keys() {
             assert!(
                 Effect::from_script(script).is_some(),
@@ -1462,10 +1521,10 @@ mod tests {
         let templates =
             sl_proto::Templates::load(&schema, &root.join("world/identities.json")).unwrap();
         for (holiday, anomalous_index) in [
-            (0, 55),
-            (crate::seasonal::holiday::CHRISTMAS, 61),
-            (crate::seasonal::holiday::HALLOWEEN, 68),
-            (crate::seasonal::holiday::APRIL_FOOLS, 59),
+            (0, 54),
+            (crate::seasonal::holiday::CHRISTMAS, 60),
+            (crate::seasonal::holiday::HALLOWEEN, 67),
+            (crate::seasonal::holiday::APRIL_FOOLS, 58),
         ] {
             let factory =
                 PlayerFactory::new(schema.clone(), &templates, PlayerConfig::default(), holiday)
@@ -1701,8 +1760,58 @@ mod tests {
         assert!(!effects.set_intensity(1, Effect::SlowMetabolism, 2, 0.0, &players, &mut world));
         effects.set_intensity_direct(1, Effect::SlowMetabolism, 2, &players, &mut world);
         assert_eq!(effects.intensity(1, Effect::SlowMetabolism), 2);
-        effects.use_medicine(1, item::SCP500, &players, &mut world);
+        effects.use_medicine(1, item::SCP500, 0.0, &players, &mut world);
         assert!(!effects.active(1, Effect::SlowMetabolism, 0.0));
+    }
+
+    /// SCP-500 in a mixed set (`UseMedicalItem`, 15.0): healable effects are
+    /// disabled (Poisoned), custom-healable ones stay with reduced severity
+    /// (Blindness intensity 50 -> 15, Bleeding damage -> minimum), and
+    /// non-healable ones are untouched (Hexed keeps its remaining time;
+    /// only Adrenaline halves it).
+    #[test]
+    fn scp500_clears_only_healable_effects_in_a_mixed_set() {
+        let Some((players, mut world, _)) =
+            player_harness_with_holiday(crate::seasonal::holiday::HALLOWEEN)
+        else {
+            return;
+        };
+        let mut effects = Effects::default();
+        effects.set_state(1, Effect::Poisoned, 1, 30.0, 0.0, &players, &mut world);
+        effects.set_state(1, Effect::Hexed, 1, 30.0, 0.0, &players, &mut world);
+        effects.set_state(1, Effect::Blindness, 50, 30.0, 0.0, &players, &mut world);
+        effects.set_state(1, Effect::Bleeding, 1, 30.0, 0.0, &players, &mut world);
+        for effect in [
+            Effect::Poisoned,
+            Effect::Hexed,
+            Effect::Blindness,
+            Effect::Bleeding,
+        ] {
+            assert!(effects.active(1, effect, 0.0), "{effect:?} enabled");
+        }
+        let hexed_expires = effects.expires[&(1, Effect::Hexed)];
+
+        effects.use_medicine(1, item::SCP500, 0.0, &players, &mut world);
+
+        assert!(
+            !effects.active(1, Effect::Poisoned, 0.0),
+            "healable: disabled"
+        );
+        assert!(
+            effects.active(1, Effect::Hexed, 0.0),
+            "not healable by SCP-500"
+        );
+        assert_eq!(effects.expires[&(1, Effect::Hexed)], hexed_expires);
+        assert!(
+            effects.active(1, Effect::Blindness, 0.0),
+            "custom heal: stays"
+        );
+        assert_eq!(effects.intensity(1, Effect::Blindness), 15);
+        assert!(
+            effects.active(1, Effect::Bleeding, 0.0),
+            "custom heal: stays"
+        );
+        assert_eq!(effects.bleed_damage(1), BLEED_MIN_DAMAGE);
     }
 
     #[test]
@@ -1886,7 +1995,7 @@ mod tests {
         assert_eq!(stock.effect_index(Effect::Scp559Effect.script()), None);
         assert_eq!(
             christmas.effect_index(Effect::Scp559Effect.script()),
-            Some(49),
+            Some(48),
             "regenerate identities.json if the Christmas AllEffects order changed"
         );
     }

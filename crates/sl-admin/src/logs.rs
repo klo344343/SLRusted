@@ -387,7 +387,7 @@ mod tests {
         let written = logs.flush().unwrap();
         assert_eq!(written.len(), 6);
         assert!(written[0].ends_with("| Game logic     | Started logging."));
-        assert!(written[1].ends_with("Game version: 14.2.9."));
+        assert!(written[1].ends_with("Game version: 15.0.0."));
         assert!(written[4].ends_with("Headless: True."));
         assert!(written[5].ends_with("| Door           | opened"));
         let first = logs_dir.join("Round 2026-11-14 12.00.01.txt");

@@ -1,5 +1,9 @@
 # Item parity audit (SCP:SL 14.2.9)
 
+> Historical item inventory. Later gameplay changes and open verification are tracked
+> in [the consolidation matrix](gameplay-coverage-matrix.md); individual claims below
+> are not a current client-acceptance verdict.
+
 Audit of every `ItemType` of the 14.2.9 `ItemType` enum present in the extracted
 `data/world/items.json` (70 prefabs). Statuses are static and test evidence, not client
 acceptance: every client-visible behaviour still needs a graphical client pass, marked

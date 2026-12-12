@@ -132,6 +132,9 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) {
+        // Deferred signal loss belongs to the role that occupied the camera at impact.
+        self.scp079_pending_signal_loss
+            .retain(|(owner, _)| *owner != conn);
         let Some(p) = self.scp079_params.clone() else {
             return;
         };
@@ -384,13 +387,18 @@ impl Session {
                 return Ok(Vec::new());
             }
             let room = self.scp079_camera_room(s.camera);
+            let previous = s.clone();
             let mut actions = s.cmd_tesla(p, room, conn, now);
+            if !actions.iter().any(|a| matches!(a, Action::TeslaBurst)) {
+                return Ok(actions);
+            }
             // The burst goes through the gate state machine; only pay when it accepted.
             if self.scp079_burst_tesla(conn, gate, world, server, now) {
                 actions.retain(|a| !matches!(a, Action::TeslaBurst));
                 return Ok(actions);
             }
             // Refused: refund (the native handler checks IsReady before paying).
+            *s = previous;
             return Ok(Vec::new());
         }
         if index == p.ping {
@@ -1133,7 +1141,7 @@ impl Session {
         };
         let mut w = NetworkWriter::new();
         msg.write(&mut w);
-        let packed = mirror_proto::pack(self.subroutine_id, w.as_bytes());
+        let packed = mirror_proto::pack(self.network.subroutine_id, w.as_bytes());
         for &receiver in &self.order {
             if receiver == HOST_CONNECTION || players.get(receiver).is_none() {
                 continue;

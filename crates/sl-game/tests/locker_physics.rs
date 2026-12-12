@@ -1,21 +1,27 @@
-﻿//! Locker and SCP pedestal flaps: `LockerChamber._animator` swings the chamber's door, and its
+//! Locker and SCP pedestal flaps: `LockerChamber._animator` swings the chamber's door, and its
 //! colliders must travel with it - solid where the flap is, out of the way where it was. The
 //! server used to leave them at the authored closed pose, so an opened locker still blocked the
 //! player and the items behind it. Needs the extracted data (skipped otherwise).
+
+mod locker_fixtures;
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use sl_game::collision::{Extras, build_collisions};
+use sl_game::door_curves::Playback;
 use sl_game::doors::Doors;
+use sl_game::locker_curves::ChamberCurves;
 use sl_game::lockers::{LockerAnimations, LockerPanel, LockerPanelSet};
 use sl_game::map::{apply_spawn_state, map_objects};
 use sl_mapgen::{DotNetRandom, MapGenData, MapGenerator, SpawnedStructure};
 use sl_net::world::World;
 use sl_net::{MirrorServer, ServerConfig};
 use sl_physics::data::ColliderFile;
+use sl_physics::math::Affine;
 use sl_physics::{Filter, PhysicsWorld, Shape};
+use sl_proto::templates::DoorCompiledCurves;
 use sl_proto::{Schema, Templates};
 
 /// A structure placed by hand, for tests that need a fixed number of copies of one prefab.
@@ -63,8 +69,7 @@ impl Fixture {
             root.join("world/colliders.json"),
             root.join("world/locker_anim.json"),
         ];
-        if paths.iter().any(|p| !p.exists()) {
-            eprintln!("skipped: extracted data missing");
+        if !locker_fixtures::available(paths.iter().map(|p| p.as_path())) {
             return None;
         }
         let mapgen = MapGenData::load(&paths[2]).unwrap();
@@ -86,8 +91,7 @@ impl Fixture {
             root.join("world/colliders.json"),
             root.join("world/locker_anim.json"),
         ];
-        if paths.iter().any(|p| !p.exists()) {
-            eprintln!("skipped: extracted data missing");
+        if !locker_fixtures::available(paths.iter().map(|p| p.as_path())) {
             return None;
         }
         let mapgen = MapGenData::load(&paths[2]).unwrap();
@@ -146,7 +150,7 @@ impl Fixture {
         )
         .unwrap();
         assert!(missing.is_empty(), "{missing:?}");
-        let mask = physics.layers.mask(&["Default", "Glass", "Door"]);
+        let mask = physics.layers().mask(&["Default", "Glass", "Door"]);
         let panels = panels.panels().to_vec();
         // The first animated chamber of the map, with its prefab for the failure messages.
         let first = panels.first().expect("an animated chamber");
@@ -370,8 +374,7 @@ fn an_open_flap_does_not_stop_a_line_through_its_closed_pose() {
 #[test]
 fn two_pedestals_of_one_prefab_keep_their_own_flaps() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    if !root.join("world/mapgen.json").exists() {
-        eprintln!("skipped: extracted data missing");
+    if !locker_fixtures::available([root.join("world/mapgen.json").as_path()]) {
         return;
     }
     let mapgen = MapGenData::load(root.join("world/mapgen.json")).unwrap();
@@ -456,13 +459,123 @@ fn two_pedestals_of_one_prefab_keep_their_own_flaps() {
     }
 }
 
+/// The Experimental Weapon Locker's colliders must take exactly the pose the streamed curves give
+/// them: the physics world applies one world-space motion per animated path, including the
+/// hinged leaves and the glass pane carried by the moving centre door.
+#[test]
+fn the_experimental_weapon_locker_colliders_follow_the_streamed_curves() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let animation_path = root.join("world/locker_anim.json");
+    if !locker_fixtures::available([
+        root.join("world/mapgen.json").as_path(),
+        animation_path.as_path(),
+    ]) {
+        return;
+    }
+    let mapgen = MapGenData::load(root.join("world/mapgen.json")).unwrap();
+    let prefab = "Experimental Weapon Locker";
+    let structure = synthetic(&mapgen, prefab, [1000.0, 100.0, 1000.0]);
+    let Some(mut f) = Fixture::with_structures(vec![structure]) else {
+        return;
+    };
+    let key = format!("structure:{prefab}");
+    let group = f
+        .panels
+        .iter()
+        .find(|panel| panel.key == key)
+        .map(|panel| panel.group)
+        .expect("the EWL chamber has no collision group");
+    let doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&animation_path).unwrap()).unwrap();
+    let chamber = doc["prefabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|prefab| prefab["object"] == "Experimental Weapon Locker")
+        .unwrap()["chambers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|chamber| chamber["path"] == "GFX")
+        .expect("the EWL chamber is missing from locker_anim.json");
+    let compiled: DoorCompiledCurves = serde_json::from_value(chamber["compiled_curves"].clone())
+        .expect("regenerate locker_anim.json with compiled curves");
+    let paths: Vec<String> = chamber["panels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|panel| panel["path"].as_str().unwrap().to_owned())
+        .collect();
+    let linear: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let curves = ChamberCurves::new(&compiled, &linear)
+        .expect("the EWL clips must be supported by the native evaluator");
+    let world_root = Affine::from_pose([1000.0, 100.0, 1000.0], [0.0, 0.0, 0.0, 1.0]);
+    let closed = f.centres_of(group);
+    assert!(
+        !closed.is_empty(),
+        "{key}: no colliders in the chamber group"
+    );
+    let mut clock = Playback::settled(false);
+    for opening in [true, false, true] {
+        clock.begin(opening);
+        let mut moved_child = false;
+        for tick in 1..=384 {
+            clock.advance(&compiled, 1.0 / 120.0);
+            if ![1, 15, 45, 120, 384].contains(&tick) {
+                continue;
+            }
+            let motions: Vec<_> = curves
+                .motions(&clock, world_root)
+                .unwrap()
+                .into_iter()
+                .map(|(path, motion)| (format!("{prefab}/{path}"), motion))
+                .collect();
+            assert_eq!(motions.len(), paths.len());
+            assert!(f.physics.set_group_panel_affines(group, &motions));
+            let current = f.centres_of(group);
+            assert_eq!(current.len(), closed.len());
+            for ((closed_point, path), (point, actual_path)) in closed.iter().zip(&current) {
+                assert_eq!(path, actual_path);
+                let (_, motion) = motions
+                    .iter()
+                    .filter(|(animated, _)| {
+                        path == animated || path.starts_with(&format!("{animated}/"))
+                    })
+                    .max_by_key(|(animated, _)| animated.len())
+                    .unwrap_or_else(|| panic!("{path}: no motion covers the collider"));
+                let expected = motion.point(*closed_point);
+                assert!(
+                    distance(expected, *point) < 1e-3,
+                    "{path}: expected {expected:?}, got {point:?}"
+                );
+                if !opening && tick == 384 {
+                    assert!(
+                        distance(*closed_point, *point) < 1e-3,
+                        "{path}: did not close"
+                    );
+                }
+                if opening
+                    && path.ends_with("/EWL_Innter_Glass_Door")
+                    && distance(*closed_point, *point) > 0.01
+                {
+                    moved_child = true;
+                }
+            }
+        }
+        assert!(clock.settled_at_target());
+        assert!(
+            !opening || moved_child,
+            "{key}: no child collider followed a moving parent"
+        );
+    }
+}
+
 /// A gun locker has several animated chambers; opening one must not move the others or put them
 /// into one shared group.
 #[test]
 fn chambers_of_one_locker_have_separate_flaps() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-    if !root.join("world/mapgen.json").exists() {
-        eprintln!("skipped: extracted data missing");
+    if !locker_fixtures::available([root.join("world/mapgen.json").as_path()]) {
         return;
     }
     let mapgen = MapGenData::load(root.join("world/mapgen.json")).unwrap();

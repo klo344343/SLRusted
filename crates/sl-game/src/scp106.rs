@@ -37,7 +37,8 @@ const MOVEMENT_TIMER: f64 = 2.0;
 const EMERGE_COOLDOWN: f64 = 5.0;
 /// `Scp106VigorAbilityBase` defaults.
 const STALK_SUBMERGE_TIME: f32 = 3.1;
-const EMERGE_TIME: f32 = 1.0;
+const STALK_EMERGE_TIME: f32 = 1.9;
+const ATLAS_EMERGE_TIME: f32 = 1.0;
 /// `Scp106HuntersAtlasAbility`.
 pub const ATLAS_COST_PER_METER: f32 = 0.015;
 const ATLAS_SUBMERGE_TIME: f32 = 2.0;
@@ -51,7 +52,7 @@ const ATLAS_HEIGHT_OFFSET: f32 = 0.2;
 const ATLAS_MAX_RETAKE_RANGE: f32 = 15.0;
 /// `Scp106MovementModule`.
 const SPEED_BOOST_DURATION: f32 = 5.0;
-pub const SPEED_BOOST_MULTIPLIER: f32 = 1.175;
+pub const SPEED_BOOST_MULTIPLIER: f32 = 1.2;
 const SLOWDOWN_TRANSITION_SPEED: f32 = 5.5;
 const SUBMERGING_LERP: f32 = 1.5;
 /// `Scp106StalkAbility.RpcType`.
@@ -130,7 +131,7 @@ pub struct Collisions<'a> {
 
 impl<'a> Collisions<'a> {
     pub fn new(world: &'a sl_physics::PhysicsWorld) -> Self {
-        let l = &world.layers;
+        let l = &world.layers();
         let player = l
             .index("Player")
             .map_or(l.mask(&["Default"]), |p| l.colliding_with(p));
@@ -243,6 +244,8 @@ pub struct Scp106 {
     slowdown_target: f32,
     movement_speed: f32,
     speed_boost_remaining: f32,
+    /// `Scp106SinkholeController._lastActiveVigorAbility`'s `EmergeTime`.
+    emerge_time: f32,
 }
 
 impl Scp106 {
@@ -270,6 +273,7 @@ impl Scp106 {
             slowdown_target: 0.0,
             movement_speed: p.normal_speed,
             speed_boost_remaining: 0.0,
+            emerge_time: STALK_EMERGE_TIME,
         }
     }
 
@@ -317,6 +321,11 @@ impl Scp106 {
             self.sent_vigor_byte = byte;
             out.push(Action::Vigor(value));
         }
+    }
+
+    /// `VigorBoost.ServerGrant`: `VigorStat.CurValue = MaxValue` (normalized 1.0 here).
+    pub fn boost_vigor_to_max(&mut self, out: &mut Vec<Action>) {
+        self.vigor(1.0, out);
     }
 
     /// `Scp106Attack.SendCooldown`: the RPC reaches the owner and its spectators.
@@ -572,7 +581,7 @@ impl Scp106 {
         }
         if !submerged {
             self.submerge_cooldown.trigger(EMERGE_COOLDOWN, now);
-            // GrantSpeedBoost: transition + 5 s of x1.175 speed after emerging.
+            // GrantSpeedBoost: transition + 5 s of x1.2 speed after emerging.
             self.speed_boost_remaining = anim_time + SPEED_BOOST_DURATION;
         }
         self.submerged = submerged;
@@ -644,12 +653,14 @@ impl Scp106 {
         // Scp106SinkholeController.Update: the vigor abilities want submersion.
         if self.stalk_active {
             self.last_wants_submerged = true;
+            self.emerge_time = STALK_EMERGE_TIME;
             self.set_submerged(p, true, STALK_SUBMERGE_TIME, now, out);
         } else if self.atlas_active {
             self.last_wants_submerged = true;
+            self.emerge_time = ATLAS_EMERGE_TIME;
             self.set_submerged(p, true, ATLAS_SUBMERGE_TIME, now, out);
         } else {
-            self.set_submerged(p, false, EMERGE_TIME, now, out);
+            self.set_submerged(p, false, self.emerge_time, now, out);
         }
         // Scp106MovementModule.Update.
         self.cur_slowdown = crate::geometry::move_towards(
@@ -1202,5 +1213,16 @@ mod tests {
             .unwrap();
         assert!(!s.atlas_active);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn vigor_boost_fills_to_max() {
+        let p = params();
+        let mut s = Scp106::spawn(&p, [0.0, 0.0, 0.0]);
+        s.vigor = 0.3;
+        let mut out = Vec::new();
+        s.boost_vigor_to_max(&mut out);
+        assert_eq!(s.vigor, 1.0);
+        assert_eq!(out, vec![Action::Vigor(1.0)]);
     }
 }

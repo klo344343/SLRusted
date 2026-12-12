@@ -73,7 +73,8 @@ fn scp1509_attack_cooldown_is_tolerant() {
     let serial = 41;
     inv.scp1509s.on_added(serial, AddReason::AdminCommand);
     inv.scp1509s.on_equipped(serial, 0.0);
-    // 0.6 s cooldown, 0.2 s tolerance.
+    // 0.66 s cooldown (15.0 prefab `_meleeCooldown`), 0.2 s tolerance:
+    // ready from 1.0 + 0.66 - 0.2 = 1.46.
     inv.scp1509s
         .on_command(serial, &[msg::ATTACK_TRIGGERED], 1.0)
         .unwrap();
@@ -84,7 +85,7 @@ fn scp1509_attack_cooldown_is_tolerant() {
     assert!(out.is_empty(), "too soon even with tolerance");
     let out = inv
         .scp1509s
-        .on_command(serial, &[msg::ATTACK_TRIGGERED], 1.45)
+        .on_command(serial, &[msg::ATTACK_TRIGGERED], 1.5)
         .unwrap();
     assert!(!out.is_empty(), "within the 0.2 s tolerance");
 }

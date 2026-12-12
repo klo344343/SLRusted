@@ -48,6 +48,9 @@ pub struct Scp1507Params {
     pub vocalize: u8,
     pub swarm: u8,
     pub peck_damage: f32,
+    /// Alpha flamingo peck damage: its `Scp1507AttackAbility._damage` differs from
+    /// the base role's in the 15.0 role registry (25 vs 20).
+    pub alpha_peck_damage: f32,
     pub detection_radius: f32,
     pub detection_offset: f32,
 }
@@ -69,15 +72,37 @@ impl Scp1507Params {
         };
         let float = |v: &serde_json::Value| v.as_f64().map(|f| f as f32);
         let attack = fields(".Scp1507AttackAbility")?;
+        let peck_damage = float(&attack["_damage"])?;
+        // The alpha variant carries its own `_damage`; fall back to the base
+        // role's when the registry extract has no alpha entry.
+        let alpha_peck_damage = base_role(roles, role::ALPHA_FLAMINGO as i32)
+            .and_then(|alpha| {
+                alpha
+                    .subroutines
+                    .iter()
+                    .find(|s| s.script.ends_with(".Scp1507AttackAbility"))
+            })
+            .and_then(|s| float(&s.fields["_damage"]))
+            .unwrap_or(peck_damage);
         Some(Self {
             attack: index(".Scp1507AttackAbility")?,
             peck_audio: index(".Scp1507PeckAudio")?,
             vocalize: index(".Scp1507VocalizeAbility")?,
             swarm: index(".Scp1507SwarmAbility")?,
-            peck_damage: float(&attack["_damage"])?,
+            peck_damage,
+            alpha_peck_damage,
             detection_radius: float(&attack["_detectionRadius"])?,
             detection_offset: float(&attack["_detectionOffset"])?,
         })
+    }
+
+    /// Peck damage for a flamingo variant (`Scp1507AttackAbility._damage`).
+    pub fn peck_damage_for(&self, role: i8) -> f32 {
+        if role == crate::roles::role::ALPHA_FLAMINGO {
+            self.alpha_peck_damage
+        } else {
+            self.peck_damage
+        }
     }
 }
 
@@ -122,6 +147,7 @@ impl Me {
             player_id: self.player_id,
             nickname: self.nickname.clone(),
             role: self.role,
+            unit_name_id: 0,
         }
     }
 }
@@ -221,10 +247,11 @@ impl Scp1507 {
                 .iter()
                 .find(|v| v.conn == victim)
                 .is_some_and(|v| v.team == crate::roles::team::SCPS as i32);
+            let base_damage = p.peck_damage_for(me.role);
             let damage = if victim_scp {
-                p.peck_damage * PECK_SCP_MULTIPLIER
+                base_damage * PECK_SCP_MULTIPLIER
             } else {
-                p.peck_damage
+                base_damage
             };
             let handler = DamageHandler {
                 attacker: Some(me.attacker()),
@@ -280,7 +307,7 @@ impl Scp1507 {
                 me.camera.position,
                 me.camera.forward(),
                 PECK_ATTACK_DISTANCE,
-                c.world.layers.mask(&["Default", "Door", "Glass"]),
+                c.world.layers().mask(&["Default", "Door", "Glass"]),
             )
             && hit.group != 0
         {
@@ -439,13 +466,129 @@ mod tests {
                 {"script": "PlayerRoles.PlayableScps.Scp1507.Scp1507VocalizeAbility", "fields": {}}
             ]
         });
-        let roles: Vec<HumanRoleData> = serde_json::from_value(serde_json::json!([json])).unwrap();
+        // The alpha variant's registry entry carries its own `_damage` (25 in 15.0).
+        let alpha = serde_json::json!({
+            "role": role::ALPHA_FLAMINGO, "team": 7, "object": "Scp1507Alpha", "active": true,
+            "subroutines": [
+                {"script": "PlayerRoles.PlayableScps.Scp1507.Scp1507AttackAbility",
+                 "fields": {"_damage": 25.0, "_detectionRadius": 0.7, "_detectionOffset": 0.5}}
+            ]
+        });
+        let roles: Vec<HumanRoleData> =
+            serde_json::from_value(serde_json::json!([json, alpha])).unwrap();
         let p = Scp1507Params::from_roles(&roles).expect("params");
         assert_eq!(p.attack, 4);
         assert_eq!(p.peck_audio, 5);
         assert_eq!(p.vocalize, 6);
         assert_eq!(p.swarm, 2);
         assert_eq!(p.peck_damage, 20.0);
+        assert_eq!(p.alpha_peck_damage, 25.0);
+        assert_eq!(p.peck_damage_for(role::ALPHA_FLAMINGO), 25.0);
+        assert_eq!(p.peck_damage_for(role::FLAMINGO), 20.0);
+    }
+
+    /// The alpha/base damage split at the real attack entry point: params parsed
+    /// from registry-shaped role data drive `on_command`, and the resulting
+    /// peck damage is 25 for the alpha flamingo and 20 for the base role.
+    #[test]
+    fn alpha_peck_damage_reaches_the_attack_entry_point() {
+        let base = serde_json::json!({
+            "role": role::FLAMINGO, "team": 7, "object": "Scp1507", "active": true,
+            "subroutines": [
+                {"script": "PlayerRoles.PlayableScps.Scp1507.Scp1507Indicators", "fields": {}},
+                {"script": "PlayerRoles.PlayableScps.Scp1507.Scp1507SwarmAbility", "fields": {}},
+                {"script": "PlayerRoles.PlayableScps.Scp1507.Scp1507HostileVision", "fields": {}},
+                {"script": "PlayerRoles.PlayableScps.Scp1507.Scp1507AttackAbility",
+                 "fields": {"_damage": 20.0, "_detectionRadius": 0.7, "_detectionOffset": 0.5}},
+                {"script": "PlayerRoles.PlayableScps.Scp1507.Scp1507PeckAudio", "fields": {}},
+                {"script": "PlayerRoles.PlayableScps.Scp1507.Scp1507VocalizeAbility", "fields": {}}
+            ]
+        });
+        let alpha = serde_json::json!({
+            "role": role::ALPHA_FLAMINGO, "team": 7, "object": "Scp1507Alpha", "active": true,
+            "subroutines": [
+                {"script": "PlayerRoles.PlayableScps.Scp1507.Scp1507AttackAbility",
+                 "fields": {"_damage": 25.0, "_detectionRadius": 0.7, "_detectionOffset": 0.5}}
+            ]
+        });
+        let roles: Vec<HumanRoleData> =
+            serde_json::from_value(serde_json::json!([base, alpha])).unwrap();
+        let p = Scp1507Params::from_roles(&roles).expect("params");
+
+        let camera = crate::geometry::Camera {
+            position: [0.0, 1.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let victim_camera = crate::geometry::Camera {
+            position: [0.0, 1.0, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let viewer = Viewer {
+            conn: 2,
+            player_id: 2,
+            team: crate::roles::team::FOUNDATION_FORCES as i32,
+            fpc: true,
+            position: [0.0, 1.0, 0.5],
+            camera: victim_camera,
+            x_screen_edge: 0.0,
+            recent: crate::geometry::Bounds::point([0.0, 1.0, 0.5]),
+            radius: 0.3,
+            height: 1.8,
+        };
+        let waypoints = crate::waypoints::Waypoints::default();
+        let ctx = Context {
+            waypoints: &waypoints,
+            collisions: None,
+            now: 10.0,
+        };
+        // A peck command payload: a nonzero-waypoint position, then the
+        // rotation quaternion bytes the attack command carries.
+        let mut payload = NetworkWriter::new();
+        crate::waypoints::RelativePosition {
+            waypoint: 32,
+            x: 0,
+            y: 0,
+            z: 0,
+            out_of_range: false,
+        }
+        .write(&mut payload);
+        for _ in 0..4 {
+            payload.write_i8(0);
+        }
+        let peck_damage = |attacking_role: i8| {
+            let me = Me {
+                conn: 1,
+                player_id: 1,
+                net_id: 1,
+                nickname: "flamingo".into(),
+                role: attacking_role,
+                team: crate::roles::team::FLAMINGOS as i32,
+                position: [0.0, 1.0, 0.0],
+                camera,
+            };
+            let mut attacker = Scp1507::spawn(false);
+            let actions = attacker
+                .on_command(
+                    &p,
+                    &ctx,
+                    p.attack,
+                    payload.as_bytes(),
+                    &me,
+                    std::slice::from_ref(&viewer),
+                )
+                .expect("peck command");
+            actions
+                .iter()
+                .find_map(|action| match action {
+                    Action::Damage { handler, .. } => Some(handler.damage),
+                    _ => None,
+                })
+                .expect("peck must damage the victim in front")
+        };
+        assert_eq!(peck_damage(role::ALPHA_FLAMINGO), 25.0);
+        assert_eq!(peck_damage(role::FLAMINGO), 20.0);
     }
 
     #[test]

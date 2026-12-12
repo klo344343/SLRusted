@@ -837,6 +837,81 @@ fn scp914_recharges_the_same_disruptor_serial_on_the_ground_and_in_inventory() {
 }
 
 #[test]
+fn scp914_rough_consumes_inventory_scp244_jars() {
+    let Some(mut f) = Fixture::new(false) else {
+        return;
+    };
+    let first = f.give(item::SCP244A);
+    let second = f.give(item::SCP244B);
+    f.session.scp914_upgrade_inventory(
+        OWNER,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.0,
+        knob::ROUGH,
+        false,
+    );
+    let inventory = f.session.inventories().unwrap();
+    assert!(!inventory.contains_serial(first));
+    assert!(!inventory.contains_serial(second));
+    assert!(f.session.searches.pickup_views(&f.world).is_empty());
+}
+
+#[test]
+fn scp914_very_fine_consumes_inventory_scp2176_when_no_result_is_returned() {
+    let Some(mut f) = Fixture::new(false) else {
+        return;
+    };
+    let serial = f.give(item::SCP2176);
+    f.session.scp914_upgrade_inventory_with_random(
+        OWNER,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.0,
+        knob::VERY_FINE,
+        false,
+        || 0.1,
+    );
+    assert!(!f.session.inventories().unwrap().contains_serial(serial));
+    assert!(f.session.searches.pickup_views(&f.world).is_empty());
+}
+
+#[test]
+fn scp914_rough_consumes_an_inventory_scp2176() {
+    let Some(mut f) = Fixture::new(false) else {
+        return;
+    };
+    let serial = f.give(item::SCP2176);
+    assert!(
+        f.session
+            .inventories()
+            .unwrap()
+            .items(OWNER)
+            .iter()
+            .any(|(s, _)| *s == serial)
+    );
+    f.session.scp914_upgrade_inventory(
+        OWNER,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.0,
+        knob::ROUGH,
+        false,
+    );
+    assert!(
+        !f.session
+            .inventories()
+            .unwrap()
+            .items(OWNER)
+            .iter()
+            .any(|(s, _)| *s == serial)
+    );
+}
+
+#[test]
 fn scp914_places_upgrade_overflow_near_the_player() {
     let Some(mut f) = Fixture::new(false) else {
         return;
@@ -908,10 +983,10 @@ fn scp914_recharges_an_upgraded_radio_without_changing_its_settings() {
     let serial = f.give(item::RADIO);
     {
         let inv = f.session.inventories_mut().unwrap();
-        assert!(inv.on_radio_command(OWNER, &[2])); // MR -> LR
-        inv.update(600.0);
+        assert!(inv.on_radio_command(OWNER, &[2])); // LR wraps to SR (15.0 has two ranges)
+        inv.update(3600.0);
         let state = inv.radio_state(serial).unwrap();
-        assert_eq!(state.range, 2);
+        assert_eq!(state.range, 0);
         assert!(
             state.battery < 0.9,
             "the radio must start partially drained"
@@ -931,7 +1006,7 @@ fn scp914_recharges_an_upgraded_radio_without_changing_its_settings() {
         );
         let state = inv.radio_state(serial).unwrap();
         assert!(state.enabled);
-        assert_eq!(state.range, 2);
+        assert_eq!(state.range, 0);
         assert_eq!(state.battery, 1.0);
     }
     let messages = f
@@ -947,7 +1022,7 @@ fn scp914_recharges_an_upgraded_radio_without_changing_its_settings() {
         mirror_proto::message_id(crate::item_states::RADIO_STATUS)
     );
     let mut r = NetworkReader::new(bytes);
-    assert_eq!(r.read_i8().unwrap(), 2);
+    assert_eq!(r.read_i8().unwrap(), 0);
     assert_eq!(r.read_u8().unwrap(), 100);
     assert_eq!(r.read_u32().unwrap(), f.players.get(OWNER).unwrap().net_id);
 }
@@ -1046,4 +1121,53 @@ fn scp914_adds_armor_results_even_when_another_armor_is_carried() {
         .collect();
     assert_eq!(armor, [item::ARMOR_COMBAT, item::ARMOR_HEAVY]);
     assert!(f.session.searches.pickup_views(&f.world).is_empty());
+}
+
+/// Flashlight on Fine becomes a Radio: the extracted
+/// `StandardItemProcessor._fineOutputs` for ItemType 15 is the single
+/// choice [12], so the dropped-pickup cycle must produce exactly one
+/// Radio pickup on the output side. (OneToOne keeping the flashlight is
+/// already covered by the door-cycle test above.)
+#[test]
+fn scp914_fine_turns_a_dropped_flashlight_into_a_radio() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let fixtures_ready = [
+        "schema/schema.json",
+        "world/identities.json",
+        "world/roles.json",
+        "world/items.json",
+    ]
+    .iter()
+    .all(|p| root.join(p).exists());
+    if !fixtures_ready {
+        assert_ne!(
+            std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+            Ok("1"),
+            "missing SCP-914 fixtures"
+        );
+    }
+    let Some(mut f) = Fixture::new(false) else {
+        return;
+    };
+    f.register_doors();
+    let intake = f.station().intake_position;
+    let config = Config {
+        mode: mode::DROPPED,
+        ..f.config
+    };
+    let controller = &mut f.session.scp914.as_mut().unwrap().controller;
+    *controller = crate::scp914::Controller::new(config, knob::FINE, true).unwrap();
+    let _pickup = f.pickup(item::FLASHLIGHT, intake, false);
+    f.stand_at(interact::ACTIVATE);
+    assert!(f.interact(interact::ACTIVATE));
+    f.run_cycle(f.config.total_sequence_time + 0.2);
+    assert!(!f.station().controller.upgrading());
+    let views = f.session.searches.pickup_views(&f.world);
+    assert_eq!(views.len(), 1, "one processing result");
+    assert_eq!(
+        views[0].item_type,
+        item::RADIO,
+        "Fine turns the flashlight into a radio"
+    );
+    assert_output_position(views[0].position, f.station().output_position);
 }

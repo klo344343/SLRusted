@@ -69,6 +69,8 @@ pub struct Template {
     pub(crate) load: Option<Sequence>,
     pub(crate) load_chamber: Option<Sequence>,
     pub(crate) chamber: Option<Sequence>,
+    /// Animator reload/load transition to a cycle-action state when IsCocked is false.
+    pub(crate) charge_after_uncocked_reload: bool,
     pub(crate) pickup: Option<Sequence>,
     pub(crate) draw: Option<DrawAnimation>,
     /// `AudioModule` registry: gunshot definitions and the dry-fire clip.
@@ -194,6 +196,26 @@ impl Template {
             load: find(&|s| s.has(insert) && !s.has(remove) && !s.has(cycle)),
             load_chamber: find(&|s| s.has(insert) && !s.has(remove) && s.has(cycle)),
             chamber: find(&|s| s.has(cycle) && !s.has(insert) && !s.has(remove) && !s.has(equip)),
+            charge_after_uncocked_reload: raw.animator.as_ref().is_some_and(|animator| {
+                let sequences = Sequence::by_state(&raw.events);
+                animator.layers.iter().any(|layer| {
+                    layer.states.iter().any(|state| {
+                        sequences.get(&state.hash).is_some_and(|s| s.has(insert))
+                            && state.transitions.iter().any(|transition| {
+                                transition.conditions.iter().any(|condition| {
+                                    condition.param == "IsCocked"
+                                        && condition.matches(0.0)
+                                        && !condition.matches(1.0)
+                                }) && layer
+                                    .states
+                                    .iter()
+                                    .find(|next| Some(next.index) == transition.destination_state)
+                                    .and_then(|next| sequences.get(&next.hash))
+                                    .is_some_and(|s| s.has(cycle))
+                            })
+                    })
+                })
+            }),
             pickup: find(&|s| s.has(equip) && s.has(cycle)),
             draw: DrawAnimation::parse(raw),
             audio,
@@ -603,7 +625,7 @@ impl State {
         _audio_tmpl: &audio_penalty::Template,
         _audio_state: &mut audio_penalty::State,
         serial: u16,
-        _item_type: i32,
+        item_type: i32,
         code: u32,
         sync_id: u8,
         r: &mut NetworkReader,
@@ -637,18 +659,36 @@ impl State {
             };
             let ammo_max = tmpl.ammo_max(table, code);
             let prevent = table.value(code, param::PREVENT_RELOAD, ctx.scp1853_intensity) > 0.0;
+            let scp127 = item_type == crate::inventory::item::GUN_SCP127;
+            // EventBasedEquipperModule.IsBusy stays true until the draw's Equip event.
+            // SCP-127 requests reload every client frame while its chamber is empty, including
+            // during its first draw. Do not replace that draw's pending animation events.
+            let drawing = scp127
+                && self.draw.as_mut().is_some_and(|draw| {
+                    !draw.advance(now, AnimationRates::for_owner(table, code, ctx))
+                });
             // `AutomaticActionModule.IsBusy`: queued shots and its rate limiter also block reload.
             let action_busy = !self.queue.is_empty() || self.cooldown > 0.0;
-            let allowed = !self.busy()
+            let allowed = !drawing
+                && !self.busy()
                 && !action_busy
                 && !prevent
-                && if reload {
+                && if scp127 {
+                    // Scp127ActionModule allows reload only with an empty chamber; its
+                    // magazine vetoes it while empty and does not use reserve ammo.
+                    reload
+                        && self.chambered == 0
+                        && self.magazine_ammo() > 0
+                        && tmpl.chamber.is_some()
+                } else if reload {
                     self.magazine_ammo() < ammo_max && bank.ammo(tmpl.ammo_type) > 0
                 } else {
                     self.magazine_ammo() > 0
                 };
             if !allowed {
-                let why = if self.busy() {
+                let why = if drawing {
+                    "drawing"
+                } else if self.busy() {
                     "busy"
                 } else if action_busy {
                     "action busy"
@@ -701,7 +741,9 @@ impl State {
             } else {
                 None
             };
-            let (sequence, chamber_after) = if !reload {
+            let (sequence, chamber_after) = if scp127 {
+                (tmpl.chamber.clone(), false)
+            } else if !reload {
                 (tmpl.unload.clone(), false)
             } else if let Some(sequence) = selected_reload {
                 (Some(sequence), false)
@@ -797,7 +839,12 @@ impl State {
         let Some(job) = self.job.take() else {
             return;
         };
-        if job.chamber_after && self.chambered == 0 && self.magazine_ammo() > 0 && !tmpl.open_bolt {
+        let charge_uncocked = matches!(job.kind, JobKind::Reload)
+            && tmpl.charge_after_uncocked_reload
+            && !self.cocked;
+        if (charge_uncocked || (job.chamber_after && self.chambered == 0 && !tmpl.open_bolt))
+            && self.magazine_ammo() > 0
+        {
             if let Some(seq) = &tmpl.chamber {
                 self.job = Some(Job {
                     kind: JobKind::Chamber,
@@ -937,6 +984,8 @@ impl State {
             let fired = if tmpl.open_bolt {
                 let n = self.magazine_ammo().min(tmpl.chamber_size);
                 self.set_magazine_ammo(self.magazine_ammo() - n);
+                // MagazineModule.ServerModifyAmmo resynchronizes the shared serial immediately.
+                out.push(tmpl.magazine_sync(serial, self));
                 n
             } else {
                 std::mem::take(&mut self.chambered)

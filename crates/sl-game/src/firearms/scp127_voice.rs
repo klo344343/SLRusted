@@ -400,6 +400,14 @@ impl State {
             to: To::All,
             payload: w.into_bytes(),
         });
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("SLRUSTED_SCP127_VOICE_TRACE").as_deref() == Ok("1"))
+        {
+            out.push(Effect::Log(format!(
+                "SCP-127 voice sent trigger={} translation={translation} priority={priority}",
+                trigger as u8
+            )));
+        }
         // Every voice line resets `Scp127IdleChatterVoiceTrigger`'s stopwatch.
         if self
             .friends

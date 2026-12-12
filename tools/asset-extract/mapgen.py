@@ -383,7 +383,7 @@ def _hierarchy(ex, root_go) -> dict:
             elif script == "Mirror.NetworkIdentity":
                 # StaticBaker reparents extracted objects to a scale-1 root keeping their world
                 # pose, so their spawn localScale is the accumulated (lossy) scale, not their own.
-                identities.append({"path": path, "object": go.m_Name, "local_position": local_position,
+                identities.append({"path": path, "source_key": _key(reader), "object": go.m_Name, "local_position": local_position,
                                    "local_rotation": rotation, "local_scale": _matrix_scale(matrix),
                                    "active_self": bool(go.m_IsActive),
                                    "active": active, "extracted": extracted})

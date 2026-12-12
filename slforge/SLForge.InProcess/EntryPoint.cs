@@ -86,9 +86,7 @@ public static unsafe class EntryPoint
     {
         try
         {
-            SLForge.SDK.SlForgeNative.Call = (delegate* unmanaged[Cdecl]<IntPtr, byte*, int, uint, byte*, int, byte*, int, byte*, int, int*, int>)call;
-            SLForge.SDK.SlForgeNative.Drain = (delegate* unmanaged[Cdecl]<IntPtr, byte*, int, int*, int>)drain;
-            SLForge.SDK.SlForgeNative.CallContext = context;
+            SLForge.SDK.SlForgeNative.Configure(call, drain, context);
             return 0;
         }
         catch (Exception) { return 2; }
@@ -106,6 +104,20 @@ public static unsafe class EntryPoint
         catch (Exception) { return 2; }
     }
 
+    /// Optional additive export for per-plugin cost attribution. ABI version stays 2.
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    public static unsafe int SetCallCostSink(IntPtr context, delegate* unmanaged[Cdecl]<IntPtr, byte*, int, byte*, int, ulong, void> sink)
+    {
+        try
+        {
+            var host = manager ?? throw new InvalidOperationException("Host is not started");
+            if (context == IntPtr.Zero || sink == null) host.ClearCostSink();
+            else host.SetCostSink(context, sink);
+            return 0;
+        }
+        catch (Exception) { return 2; }
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     public static int HostCommand(int command, byte* text, int length)
     {
@@ -117,6 +129,7 @@ public static unsafe class EntryPoint
             else if (command == 1) host.Load(arg);
             else if (command == 2) host.Unload(arg);
             else if (command == 3) host.Reload(arg);
+            else if (command == 5) host.LoadScopes(arg);
             else return 1;
             return 0;
         }
@@ -229,6 +242,7 @@ public static unsafe class EntryPoint
         {
             var host = manager;
             if (host is null) return 1;
+            host.ClearCostSink();
             host.Dispose();
             manager = null;
             SLForge.SDK.SlForgeNative.Reset();
@@ -239,7 +253,7 @@ public static unsafe class EntryPoint
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    public static int AbiVersion() => 1;
+    public static int AbiVersion() => 2;
 
     // This fixture only touches a borrowed event and a separate native counter.
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]

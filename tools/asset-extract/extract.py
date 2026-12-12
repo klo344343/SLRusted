@@ -93,6 +93,74 @@ class Extractor:
 
     # -- helpers -------------------------------------------------------------------------------
 
+    def _install_ref_fallback(self):
+        """Patch UnityPy's managed-reference lookup for stripped files.
+
+        Ref types in stripped SerializedFiles carry no names or nodes, so the
+        pure-Python reader cannot resolve `[SerializeReference]` payloads (the
+        boost reader fails outright). The fallback generates the concrete
+        type's typetree from the game DLLs on demand; managed-reference data
+        has no MonoBehaviour header, so that prefix is stripped.
+        """
+        if getattr(self, "_ref_patch_installed", False):
+            return
+        self._ref_patch_installed = True
+        self._ref_type_cache: dict = {}
+        import UnityPy.helpers.TypeTreeHelper as tth
+
+        orig = tth.get_ref_type_node
+        extractor = self
+
+        def fallback(ref_object, assetfile):
+            try:
+                return orig(ref_object, assetfile)
+            except Exception:  # noqa: BLE001 - generate the node from the DLLs instead
+                pass
+            typ = ref_object["type"]
+            if isinstance(typ, dict):
+                cls, ns, asm = typ["class"], typ["ns"], typ["asm"]
+            else:
+                cls, ns, asm = getattr(typ, "class"), typ.ns, typ.asm
+            if not cls or extractor.generator is None:
+                return None
+            fullname = f"{ns}.{cls}" if ns else cls
+            key = (asm, fullname)
+            if key in extractor._ref_type_cache:
+                return extractor._ref_type_cache[key]
+            dll = asm if asm.endswith(".dll") else f"{asm}.dll"
+            root = None
+            nested = fullname.rsplit(".", 1)[0] + "+" + fullname.rsplit(".", 1)[1] if "." in fullname else fullname
+            for candidate in {fullname, nested}:
+                try:
+                    nodes = extractor.generator.get_nodes(dll, candidate)
+                except Exception:  # noqa: BLE001
+                    continue
+                stack: list[tuple[int, object]] = []
+                root = None
+                for node in nodes:
+                    node.m_Children = []
+                    while stack and stack[-1][0] >= node.m_Level:
+                        stack.pop()
+                    if stack:
+                        stack[-1][1].m_Children.append(node)
+                    elif root is None:
+                        root = node
+                    stack.append((node.m_Level, node))
+                if root is not None:
+                    break
+            if root is not None and root.m_Children:
+                first = root.m_Children[0]
+                if first.m_Name == "m_GameObject" and "PPtr" in first.m_Type:
+                    root.m_Children = [
+                        c
+                        for c in root.m_Children
+                        if c.m_Name not in ("m_GameObject", "m_Enabled", "m_Script", "m_Name")
+                    ]
+            extractor._ref_type_cache[key] = root
+            return root
+
+        tth.get_ref_type_node = fallback
+
     def load(self, *names: str):
         env = UnityPy.load(*(str(self.data_dir / n) for n in names))
         if self.generator is None:
@@ -100,6 +168,7 @@ class Extractor:
             self.unity_version = first.unity_version
             self.generator = TypeTreeGenerator(self.unity_version)
             self.generator.load_local_game(str(self.data_dir.parent))
+            self._install_ref_fallback()
         env.typetree_generator = self.generator
         return env
 
@@ -121,6 +190,20 @@ class Extractor:
     def typetree(self, obj, script: str) -> dict | None:
         try:
             return obj.read_typetree()
+        except Exception:  # noqa: BLE001 - retry via the managed-reference fallback
+            pass
+        try:
+            import UnityPy.helpers.TypeTreeHelper as tth
+
+            saved = tth.read_typetree_boost
+            tth.read_typetree_boost = None
+            try:
+                try:
+                    return obj.read_typetree(check_read=True)
+                except Exception:  # noqa: BLE001
+                    return obj.read_typetree(check_read=False)
+            finally:
+                tth.read_typetree_boost = saved
         except Exception:  # noqa: BLE001 - generator gaps are reported, not fatal
             self.failures[script] += 1
             return None
@@ -129,6 +212,15 @@ class Extractor:
     def game_object(mb_obj):
         try:
             return mb_obj.read().m_GameObject.read()
+        except Exception:  # noqa: BLE001
+            pass
+        # Raw MonoBehaviour header: m_GameObject PPtr (fileID int32, pathID int64).
+        try:
+            raw = mb_obj.get_raw_data()
+            file_id, path_id = struct.unpack_from("<iq", raw, 0)
+            pptr = PPtr[object](m_FileID=file_id, m_PathID=path_id)
+            pptr.assetsfile = mb_obj.assets_file
+            return pptr.read()
         except Exception:  # noqa: BLE001
             return None
 
@@ -298,7 +390,7 @@ def write_server_roles(ex, out_dir: Path, prefab_files: list[str]) -> None:
 
 
 def main() -> int:
-    targets = ([], ["identities"], ["colliders"], ["chopper"], ["items"], ["server_roles"], ["roles"], ["seasonal"], ["cassie"], ["lockers"])
+    targets = ([], ["identities"], ["colliders"], ["chopper"], ["items"], ["server_roles"], ["roles"], ["seasonal"], ["cassie"], ["lockers"], ["disguises"])
     if len(sys.argv) not in (3, 4) or sys.argv[3:] not in targets:
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2
@@ -331,6 +423,13 @@ def main() -> int:
         roles = extract_roles(ex, identity_files)
         (out_dir / "roles.json").write_text(json.dumps(roles, indent=1), encoding="utf-8")
         print(f"roles.json         {len(roles)} human roles")
+        return 0
+    if sys.argv[3:] == ["disguises"]:
+        from disguises import extract_disguises
+
+        disguises = extract_disguises(ex)
+        (out_dir / "disguises.json").write_text(json.dumps(disguises, indent=1), encoding="utf-8")
+        print(f"disguises.json     {len(disguises['disguises'])} SCP-953 disguises")
         return 0
     scenes = ex.build_scenes()
     facility_level = f"level{scenes.index(FACILITY_SCENE)}"
@@ -381,6 +480,11 @@ def main() -> int:
     write_server_roles(ex, out_dir, identity_files)
     items = extract_items(ex)
     (out_dir / "items.json").write_text(json.dumps(items, indent=1), encoding="utf-8")
+    from disguises import extract_disguises
+
+    disguises = extract_disguises(ex)
+    (out_dir / "disguises.json").write_text(json.dumps(disguises, indent=1), encoding="utf-8")
+    print(f"disguises.json     {len(disguises['disguises'])} SCP-953 disguises")
 
     manifest = {
         "unity_version": ex.unity_version,

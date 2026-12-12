@@ -38,12 +38,25 @@ public static unsafe class SlForgeGame
 {
     internal static GameApiNative Api;
     internal static int ApiReady;
+    static int ownerThread;
 
-    internal static void SetApi(GameApiNative api) { Api = api; ApiReady = 1; }
-    internal static void Reset() { Api = default; ApiReady = 0; }
+    internal static void SetApi(GameApiNative api)
+    {
+        Api = api;
+        ApiReady = 1;
+        System.Threading.Volatile.Write(ref ownerThread, Environment.CurrentManagedThreadId);
+    }
+    internal static void Reset()
+    {
+        System.Threading.Volatile.Write(ref ownerThread, 0);
+        ApiReady = 0;
+        Api = default;
+    }
 
     static void Ensure()
     {
+        if (System.Threading.Volatile.Read(ref ownerThread) != Environment.CurrentManagedThreadId)
+            throw new InvalidOperationException("Game API requires the host owner thread");
         if (ApiReady == 0) throw new InvalidOperationException("Game API is not available");
     }
 

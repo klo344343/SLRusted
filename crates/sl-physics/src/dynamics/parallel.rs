@@ -6,6 +6,8 @@
 //! the mode is selected and reused by every step, so a physics tick never spawns threads.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use rapier3d::prelude as r;
 use thiserror::Error;
@@ -49,6 +51,8 @@ pub enum PhysicsModeError {
     ZeroWorkers,
     #[error("parallel Rapier physics requires the sl-physics/rapier-parallel feature")]
     ParallelUnavailable,
+    #[error("a Dynamics instance using a shared compute phase cannot replace its executor")]
+    SharedExecutor,
     #[cfg(feature = "rapier-parallel")]
     #[error("failed to build the Rapier worker pool: {0}")]
     Pool(String),
@@ -92,6 +96,123 @@ pub(crate) struct PhysicsPool {
     pool: Option<std::sync::Arc<rapier3d::rayon::ThreadPool>>,
 }
 
+/// Persistent Rapier executor owned by the caller. Reusing it across scene builds
+/// keeps worker count independent of the lifetime of any one collision world.
+#[derive(Clone)]
+pub struct PhysicsExecutor {
+    stable: PhysicsPool,
+    parallel: Option<PhysicsPool>,
+    phase: Option<std::sync::Arc<ComputePhase>>,
+}
+
+/// A lease shared by the existing executors. The guard covers the synchronous pool call,
+/// including its join. No simulation state lives inside the mutex.
+#[derive(Default)]
+pub struct ComputePhase {
+    gate: Mutex<()>,
+    owner: AtomicU8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ComputePhaseOwner {
+    #[default]
+    Idle,
+    Gameplay,
+    Rapier,
+}
+
+pub struct ComputeLease<'a> {
+    phase: &'a ComputePhase,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl Drop for ComputeLease<'_> {
+    fn drop(&mut self) {
+        self.phase
+            .owner
+            .store(ComputePhaseOwner::Idle as u8, Ordering::Relaxed);
+    }
+}
+
+impl ComputePhase {
+    pub fn try_gameplay(&self) -> Option<ComputeLease<'_>> {
+        let guard = match self.gate.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        Some(self.acquired(ComputePhaseOwner::Gameplay, guard))
+    }
+
+    pub(crate) fn rapier(&self) -> ComputeLease<'_> {
+        let guard = self.gate.lock().unwrap_or_else(|err| err.into_inner());
+        self.acquired(ComputePhaseOwner::Rapier, guard)
+    }
+
+    fn acquired<'a>(
+        &'a self,
+        owner: ComputePhaseOwner,
+        guard: MutexGuard<'a, ()>,
+    ) -> ComputeLease<'a> {
+        self.owner.store(owner as u8, Ordering::Relaxed);
+        ComputeLease {
+            phase: self,
+            _guard: guard,
+        }
+    }
+
+    /// Instantaneous telemetry sample. Admission is governed by the mutex.
+    pub fn owner(&self) -> ComputePhaseOwner {
+        match self.owner.load(Ordering::Relaxed) {
+            value if value == ComputePhaseOwner::Gameplay as u8 => ComputePhaseOwner::Gameplay,
+            value if value == ComputePhaseOwner::Rapier as u8 => ComputePhaseOwner::Rapier,
+            _ => ComputePhaseOwner::Idle,
+        }
+    }
+}
+
+impl PhysicsExecutor {
+    /// Checks the feature in this crate, including Cargo feature unification.
+    pub const fn parallel_compiled() -> bool {
+        cfg!(feature = "rapier-parallel")
+    }
+
+    pub fn new(mode: PhysicsMode) -> Result<Self, PhysicsModeError> {
+        let stable = PhysicsPool::new(PhysicsMode::Sequential)?;
+        let parallel = match mode {
+            PhysicsMode::Sequential => None,
+            PhysicsMode::Parallel { .. } => Some(PhysicsPool::new(mode)?),
+        };
+        Ok(Self {
+            stable,
+            parallel,
+            phase: None,
+        })
+    }
+
+    pub fn mode(&self) -> PhysicsMode {
+        self.parallel.as_ref().unwrap_or(&self.stable).mode()
+    }
+
+    pub(crate) fn pool(&self) -> PhysicsPool {
+        self.stable.clone()
+    }
+
+    pub(crate) fn parallel_pool(&self) -> Option<PhysicsPool> {
+        self.parallel.clone()
+    }
+
+    pub fn with_compute_phase(mut self, phase: std::sync::Arc<ComputePhase>) -> Self {
+        self.phase = Some(phase);
+        self
+    }
+
+    pub fn compute_phase(&self) -> Option<&std::sync::Arc<ComputePhase>> {
+        self.phase.as_ref()
+    }
+}
+
 impl PhysicsPool {
     pub(crate) fn new(mode: PhysicsMode) -> Result<Self, PhysicsModeError> {
         if matches!(mode, PhysicsMode::Parallel { workers: 0 }) {
@@ -128,6 +249,17 @@ impl PhysicsPool {
         self.mode
     }
 
+    /// Rapier's separate collision-only pipeline does not use `PhysicsPipeline::set_thread_pool`.
+    /// Install it explicitly so its parallel iterators use this pool instead of the global one.
+    pub(crate) fn install(&self, work: impl FnOnce() + Send) {
+        #[cfg(feature = "rapier-parallel")]
+        if let Some(pool) = &self.pool {
+            pool.install(work);
+            return;
+        }
+        work();
+    }
+
     /// Points Rapier at this instance's persistent pool. Rapier clones the `Arc` into the
     /// pipeline, so every later `step` runs inside the same pool without building a new one.
     pub(crate) fn attach(&self, _world: &mut r::PhysicsWorld) {
@@ -148,6 +280,30 @@ impl PhysicsPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_tracks_only_the_current_compute_lease() {
+        let phase = ComputePhase::default();
+        assert_eq!(phase.owner(), ComputePhaseOwner::Idle);
+        let rapier = phase.rapier();
+        assert_eq!(phase.owner(), ComputePhaseOwner::Rapier);
+        assert!(phase.try_gameplay().is_none());
+        drop(rapier);
+        let gameplay = phase.try_gameplay().unwrap();
+        assert_eq!(phase.owner(), ComputePhaseOwner::Gameplay);
+        drop(gameplay);
+        assert_eq!(phase.owner(), ComputePhaseOwner::Idle);
+    }
+
+    #[cfg(feature = "rapier-parallel")]
+    #[test]
+    fn collision_only_work_runs_in_the_configured_pool() {
+        let pool = PhysicsPool::new(PhysicsMode::Sequential).unwrap();
+        pool.install(|| {
+            assert_eq!(std::thread::current().name(), Some("slr-physics-seq-0"));
+            assert_eq!(rapier3d::rayon::current_num_threads(), 1);
+        });
+    }
 
     #[test]
     fn sequential_is_the_default_and_zero_workers_is_rejected() {

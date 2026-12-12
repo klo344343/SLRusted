@@ -2,6 +2,94 @@
 //! objects that show them (`RoundStart.Timer`, the host's `CharacterClassManager.RoundStarted`,
 //! `RpcRoundStarted`, `RoleSyncInfo`).
 
+#[derive(Clone, Copy)]
+pub enum PhysicsQueryPhase {
+    MotorClearance,
+    ExplosionOcclusion,
+    /// `TryRaycastRoom`'s vertical zone probes for the SCP-1853 visibility pass.
+    VisionZone,
+    /// The SCP-1853 line-of-sight queries for every observer's candidates.
+    VisionLine,
+}
+
+/// Synchronous preparation of read-only queries and disjoint output buffers.
+/// Why motor preparation was, or was not, submitted for the current gameplay update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MotorPreparationGate {
+    TraceEnabled,
+    PhysicsUnavailable,
+    CandidateThreshold,
+    NoEligibleInputs,
+    EligibleThreshold,
+    Ready,
+}
+
+pub trait GameplayPreparation {
+    fn parallel_physics_queries(&self, candidates: usize) -> bool {
+        candidates > 1
+    }
+
+    /// Whether the SCP-1853 visibility queries may use the worker pool. The default keeps
+    /// every caller on the owner thread until an execution backend opts in.
+    fn parallel_visibility(&self, _queries: usize) -> bool {
+        false
+    }
+
+    fn run(
+        &mut self,
+        view: sl_physics::query_batch::QueryView<'_>,
+        queries: &[sl_physics::query_batch::IndexedQuery],
+    ) -> Result<
+        sl_physics::query_batch::Batch<Vec<sl_physics::query_batch::IndexedResult>>,
+        sl_physics::query_batch::QueryBatchError,
+    >;
+
+    fn run_for(
+        &mut self,
+        _phase: PhysicsQueryPhase,
+        view: sl_physics::query_batch::QueryView<'_>,
+        queries: &[sl_physics::query_batch::IndexedQuery],
+    ) -> Result<
+        sl_physics::query_batch::Batch<Vec<sl_physics::query_batch::IndexedResult>>,
+        sl_physics::query_batch::QueryBatchError,
+    > {
+        self.run(view, queries)
+    }
+
+    fn parallel_positions(&self, _recipients: usize, _targets: usize) -> bool {
+        false
+    }
+
+    fn encode_positions(&mut self, _packets: &mut [crate::fpc::PositionPacket]) {}
+
+    fn parallel_motor_sweeps(&self, _candidates: usize) -> bool {
+        false
+    }
+
+    fn solve_motors(&mut self, _jobs: &mut [MotorSolveJob<'_>]) {}
+
+    fn observe_motor_sweeps(&mut self, _accepted: usize) {}
+
+    /// Owner-side eligibility diagnostics, called once per movement update when a backend exists.
+    fn observe_motor_gate(
+        &mut self,
+        _gate: MotorPreparationGate,
+        _candidates: usize,
+        _eligible: usize,
+    ) {
+    }
+
+    fn parallel_hitboxes(&self, _players: usize) -> bool {
+        false
+    }
+
+    fn classify_hitboxes(&mut self, _jobs: &mut [HitboxMotionJob<'_>]) {}
+}
+
+pub use GameplayPreparation as LineOfSightBatch;
+pub use hitreg::HitboxMotionJob;
+pub use movement::MotorSolveJob;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -20,29 +108,23 @@ use sl_proto::{ObjectTemplate, Schema};
 
 use crate::announcements::Part;
 use crate::damage::{
-    Attacker, DAMAGE_INDICATOR, DamageHandler, DeadPlayer, HITMARKER, Health, Hitbox, Kind,
-    Outcome, Ragdolls, Victim, apply_damage, cassie_death, translation, write_hitmarker,
+    Attacker, DamageHandler, DeadPlayer, Health, Hitbox, Kind, Outcome, Ragdolls, Victim,
+    apply_damage, cassie_death, translation, write_hitmarker,
 };
 use crate::doors::{Doors, lock};
 use crate::effects::{Effect as Status, Effects};
 use crate::elevators::{ChamberFrame, Elevators};
 use crate::escape::Scenario;
-use crate::firearms::{
-    ATTACHMENT_CODE, ATTACHMENT_CODE_PACK, ATTACHMENTS_PREFERENCE, AUTOSYNC_MESSAGE,
-};
-use crate::fpc::{FPC_FROM_CLIENT, FPC_POSITION, FpcState, SyncData, write_positions};
+use crate::fpc::{FpcState, PositionHistory, SyncData};
 use crate::geometry::{Bounds, Camera, Vec3, add, euler, scale, sqr_distance, sub};
 use crate::grenades::Grenades;
 use crate::inventory::{Inventories, item};
-use crate::lockers::{LockerInteraction, Lockers};
+use crate::lockers::{LockerInteraction, LockerPhysicsChange, Lockers};
 use crate::nickname::{Nickname, clean_nick_command};
 use crate::objects::set_sync_var;
 use crate::players::Players;
 use crate::respawn::{self, UnitNames, Wave, Waves};
-use crate::roles::{
-    PlayerRole, ROLE_SYNC_INFO, ROLE_SYNC_INFO_PACK, RoleAssigner, role, write_role_pack,
-    write_role_sync,
-};
+use crate::roles::{PlayerRole, RoleAssigner, role, write_role_pack, write_role_sync_with_screen};
 use crate::roles::{is_enemy, is_flamingo, is_scp, role_name, team};
 use crate::round::{Round, RoundEvent};
 use crate::round_end::{self, ClassList, RoundEnd};
@@ -52,27 +134,18 @@ use crate::scp173::{
     Scp173, Scp173Params, TARGET_BACKTRACKING, Viewer,
 };
 use crate::spawnpoints::RoleSpawnpoints;
-use crate::stats::{STAT_MESSAGE, StatValues, SyncMode, can_receive, class_changed, write_stat};
-use crate::subroutines::{SUBROUTINE_MESSAGE, SubroutineMessage};
+use crate::stats::{
+    StatValues, SyncMode, can_receive, class_changed, stamina_mode_for_role, write_stat,
+};
+use crate::subroutines::SubroutineMessage;
 use crate::subtitles::ty;
 use crate::voice::{self, Voice, VoiceRole};
 use crate::waypoints::Waypoints;
 
-const SPAWN_PREFERENCES: &str = "PlayerRoles.RoleAssign.ScpSpawnPreferences+SpawnPreferences";
-/// `ReserveAmmoSync.ReserveAmmoMessage`.
-const RESERVE_AMMO_MESSAGE: &str =
-    "InventorySystem.Items.Firearms.Ammo.ReserveAmmoSync+ReserveAmmoMessage";
 const NICKNAME: &str = "NicknameSync";
 const RPC_ROUND_STARTED: &str = "System.Void CharacterClassManager::RpcRoundStarted()";
 const ROUND_START: &str = "GameCore.RoundStart";
 const CLASS_MANAGER: &str = "CharacterClassManager";
-const POSITION_OVERRIDE: &str =
-    "PlayerRoles.FirstPersonControl.NetworkMessages.FpcPositionOverrideMessage";
-const ROTATION_OVERRIDE: &str =
-    "PlayerRoles.FirstPersonControl.NetworkMessages.FpcRotationOverrideMessage";
-/// `SyncedGravityMessages.GravityMessage`.
-const GRAVITY_MESSAGE: &str = "PlayerRoles.FirstPersonControl.SyncedGravityMessages+GravityMessage";
-const SCALE_MESSAGE: &str = "PlayerRoles.FirstPersonControl.SyncedScaleMessages+ScaleMessage";
 /// How long positions are kept for backtracking (`FpcBacktracker`).
 const HISTORY_SECONDS: f64 = 1.0;
 
@@ -213,6 +286,7 @@ mod marshmallow;
 mod microhid;
 mod movement;
 mod objectives;
+mod pit_death;
 mod pocket_dimension;
 mod scp021_j;
 mod scp049;
@@ -230,6 +304,7 @@ mod scp3114;
 mod scp330;
 mod scp914;
 mod scp939;
+mod scp953;
 mod scp_throwables;
 mod seasonal_objects;
 pub mod spectating;
@@ -335,6 +410,11 @@ pub(crate) struct PrismaticCloudState {
     pub expires: f64,
 }
 
+struct ActiveLockerWaypoint {
+    id: u8,
+    frame: crate::waypoints::LockerFrame,
+}
+
 pub struct Session {
     pub(crate) facility: crate::facility::FacilityObjects,
     pub(crate) windows: crate::windows::BreakableWindows,
@@ -347,8 +427,18 @@ pub struct Session {
     deadman: crate::deadman::DeadmanSwitch,
     pub config: SessionConfig,
     pub round: Round,
+    /// Message ids: one immutable owner, no loose numbers in the tick loop.
+    pub(crate) network: crate::resources::NetworkIds,
+    /// Lifecycle ledger and generation used to reject stale prepared work.
+    pub(crate) lifecycle: crate::resources::ResourceLifecycle,
+    /// Process-wide identity of this world instance. Never reused, so work
+    /// prepared against a previous `Session` is rejected even after a fast
+    /// restart reuses the same connection ids.
+    pub(crate) world_id: u64,
     /// `DrawableLine.DrawableLines`: the debug line system's server-side statics.
     pub drawable_lines: crate::drawable_lines::DrawableLines,
+    /// `DisplayKitManager.ServerCanvases`: server DisplayKit canvases.
+    pub(crate) display_canvases: crate::displaykit::CanvasRegistry,
     /// The spawned `ServerConfigSynchronizer` (`setconfig` refreshes its SyncVars live).
     config_synchronizer: Option<(sl_proto::ObjectTemplate, u32)>,
     pub waypoints: Waypoints,
@@ -384,6 +474,8 @@ pub struct Session {
     /// `RoleAssigner.AlreadySpawnedPlayers` contains the shared `ID_Dummy` for this round.
     dummy_spawned_this_round: bool,
     role_started_at: HashMap<ConnectionId, f64>,
+    /// Trigger overlaps at the previous authoritative motor sample, including ignored entries.
+    pit_contacts: HashMap<ConnectionId, Vec<usize>>,
     /// Local, opt-in `role_trace` diagnostics (never records tokens, IPs or Steam ids).
     role_trace: crate::role_trace::RoleTrace,
     /// Wave whose spawn loop is currently assigning roles; recorded in `role_trace`.
@@ -395,23 +487,15 @@ pub struct Session {
     /// Players whose `Start` has not sent them the role pack yet.
     pending_pack: Vec<ConnectionId>,
     started_at: Option<f64>,
-    role_sync_id: u16,
-    role_pack_id: u16,
-    stat_id: u16,
-    /// `InventorySystem.Items.Firearms.Ammo.ReserveAmmoSync+ReserveAmmoMessage`.
-    reserve_ammo_id: u16,
     /// `ReserveAmmoSync.ServerLastSent`: the last (ammo type, reserve) told per owner.
     reserve_last_sent: HashMap<ConnectionId, (i32, u16)>,
     /// `ScpSpawnPreferences.Preferences`, by connection.
     preferences: HashMap<ConnectionId, Preferences>,
-    preferences_id: u16,
     /// `RoleAssigner.ScpsOverflowing` for this round.
     scps_overflowing: bool,
     scp_shield_overflow_bonus: f32,
     /// Players whose stats changed role this frame (sent on the next update).
     pending_stats: Vec<ConnectionId>,
-    fpc_position_id: u16,
-    fpc_from_client_id: u16,
     /// The movement of every player with a first person role.
     pub(crate) fpc: HashMap<ConnectionId, FpcState>,
     /// The server side of each first person player's movement module.
@@ -422,21 +506,9 @@ pub struct Session {
     /// `FpcGravityController.SyncedValues`: the gravity of each player it was changed for.
     pub(crate) gravities: HashMap<ConnectionId, Vec3>,
     /// `FpcServerPositionDistributor.PreviouslySent`: (receiver, target) → what it last got.
-    sent: HashMap<(ConnectionId, ConnectionId), FpcState>,
-    /// Reused scratch for `distribute_positions` (the per-receiver entry list and writers),
-    /// so the O(players²) send tick does not allocate a Vec and two buffers per receiver.
-    position_entries: Vec<(i32, SyncData)>,
-    position_writer: NetworkWriter,
-    position_packet: NetworkWriter,
-    /// Reused scratch for the per-tick firearm owner contexts, so the gameplay tick does not
-    /// allocate a fresh `HashMap` for every player each frame.
-    firearm_context_scratch: HashMap<ConnectionId, crate::firearms::OwnerContext>,
-    /// Reused scratch for due status-effect ticks, so the gameplay tick does not allocate a fresh
-    /// Vec every frame.
-    effect_ticks_scratch: Vec<(ConnectionId, Status, u32)>,
-    /// Seconds per position message (`1 / clamp(server_tickrate, 10, 60)`).
-    send_rate: f64,
-    send_cooldown: f64,
+    sent: PositionHistory,
+    /// Per-tick buffers and network cadence, owned by the runtime.
+    pub(crate) runtime: crate::resources::RuntimeScratch,
     last_update: Option<f64>,
     pub(crate) simulation_now: f64,
     /// Inventories, when item data is available.
@@ -454,13 +526,10 @@ pub struct Session {
     /// The detector actions waiting for the main loop.
     pub(crate) friendly_fire_triggers: Vec<crate::friendly_fire::Trigger>,
     /// `Footprint.LogUserID` and `IpAddress` of every connection for the detector's bans.
-    pub(crate) player_identities: HashMap<ConnectionId, (Option<String>, String)>,
     /// The identities of players who already left, by net id (`Footprint` keeps them).
-    pub(crate) retired_identities: HashMap<u32, (Option<String>, String)>,
     candy: scp330::State,
     cold: HashMap<ConnectionId, scp244::Cold>,
     fog_layout: crate::scp244::transfer::Layout,
-    physics_updates: Vec<(u32, Motion)>,
     generators: crate::generators::Generators,
     pub(crate) medicines: crate::medicines::Medicines,
     /// `Scp1576Item`: the headset use, its transmission and the validated receivers.
@@ -468,8 +537,8 @@ pub struct Session {
     pub(crate) scp268: crate::scp268::Scp268,
     pub(crate) effects: Effects,
     pub(crate) hume_shield: crate::hume_shield::HumanHumeShield,
-    scp_shield_regen_at: HashMap<ConnectionId, f64>,
-    scp_shield_sent_max: HashMap<ConnectionId, f32>,
+    /// Private SCP shield timing caches, separate from the public effect owners.
+    pub(crate) shields: crate::resources::ShieldResources,
     pub(crate) scp1853: crate::scp1853::Scp1853s,
     pub(crate) grenades: Grenades,
     /// `Scp018Projectile._damagedPlayersSinceLastBounce`, keyed by projectile net id.
@@ -506,6 +575,16 @@ pub struct Session {
     /// The Amnestic Cloud Hazard prefab and the spawned cloud objects by owner.
     scp939_cloud_template: Option<ObjectTemplate>,
     scp939_cloud_ids: HashMap<ConnectionId, u32>,
+    scp953_params: Option<crate::scp953::Scp953Params>,
+    chaoscar_params: Option<crate::chaoscar::ChaosCarParams>,
+    scp953: HashMap<ConnectionId, crate::scp953::Scp953>,
+    scp953_prefab: Option<crate::scp953::physics::GrapplePrefab>,
+    scp953_serial_clock: u16,
+    scp953_simulators: std::collections::BTreeMap<u16, crate::scp953::physics::Simulator>,
+    scp953_snapshot_receivers: HashMap<ConnectionId, u32>,
+    /// Moved, not copied: an attacker death and its role change cannot enqueue twice.
+    scp953_pending_gone: VecDeque<scp953::DepartedGrapple>,
+    detached_scp939_clouds: Vec<(u32, crate::scp939::Cloud)>,
     /// The TantrumObj prefab and the spawned tantrums (`TantrumEnvironmentalHazard`).
     tantrum_template: Option<ObjectTemplate>,
     tantrums: Vec<tantrum::Tantrum>,
@@ -582,14 +661,10 @@ pub struct Session {
     x_screen_edges: HashMap<ConnectionId, f32>,
     /// `NicknameSync.MyNick`.
     pub(crate) nicknames: HashMap<ConnectionId, String>,
-    /// `NicknameSync._displayName`: the raw custom name (`setname`), `None` when reset.
-    display_names: HashMap<ConnectionId, String>,
-    /// `NicknameSync._customPlayerInfoString` (`custominfo`).
-    custom_infos: HashMap<ConnectionId, String>,
+    /// Player metadata with its own disconnect lifecycle.
+    pub(crate) player_meta: crate::resources::PlayerIdentityResources,
     /// `FpcScaleController.SyncedValues`: the scale of each player it was changed for.
     pub(crate) scales: HashMap<ConnectionId, Vec3>,
-    /// `VoiceChatPrivacySettings.FlagsOfPlayers`: the last `VcPrivacyMessage` of each client.
-    vc_privacy: HashMap<ConnectionId, u8>,
     /// `Scp1344NetworkHandler.AlreadySyncedJoinNetIds`.
     scp1344_synced: std::collections::HashSet<u32>,
     scp1344: scp1344::State,
@@ -613,21 +688,25 @@ pub struct Session {
     chopper: Option<crate::chopper::Chopper>,
     /// Door collision states last applied to the physics world.
     door_states: HashMap<u32, crate::doors::DoorPhysics>,
-    /// The flap progress last applied to each locker chamber's collision group.
-    locker_states: HashMap<u32, f32>,
+    /// The flap change last applied to each locker chamber's collision group.
+    locker_states: HashMap<u32, LockerPhysicsChange>,
     /// The inner-door progress last applied to each elevator chamber's collision group.
     chamber_states: HashMap<u32, f32>,
     /// Queued door operations from firearm/throwable/special-weapon ticks.
     pub(crate) pending_door_ops: Vec<crate::doors::DoorOp>,
+    /// `PryableDoor` snapshots for SCP-096. `Session` never owns `Doors`: the gameplay frame
+    /// refreshes this before movement, and a pry command validates against the snapshot.
+    pry_gates: HashMap<(u32, usize), crate::doors::PryableGate>,
     /// Damageable doors by net id, with the world position of their object (`ExplodeDoor`
     /// measures the distance to `DoorVariant.transform.position`).
     pub(crate) door_targets: HashMap<u32, [f32; 3]>,
     /// Death screens for the spectator spawn data a player gets next.
-    death_screens: HashMap<ConnectionId, Vec<u8>>,
     /// Health of living players.
     pub(crate) health: HashMap<ConnectionId, Health>,
     pub(crate) elevators: Elevators,
     pub(crate) lockers: Lockers,
+    locker_waypoints: std::collections::BTreeMap<(u32, usize), ActiveLockerWaypoint>,
+    locker_waypoint_ids: HashMap<(u32, usize), u8>,
     /// The scene's `DecontaminationController`, when its phases are extracted.
     decontamination: Option<crate::decontamination::Decontamination>,
     /// Controller events waiting for the players' side of `update`.
@@ -647,18 +726,6 @@ pub struct Session {
     lockdown_unlock: Option<(Option<i32>, f64)>,
     /// Players who still need the firearm state of everyone (`ServerOnPlayerConnected`).
     pending_firearm_sync: Vec<ConnectionId>,
-    pub(crate) damage_indicator_id: u16,
-    pub(crate) autosync_id: u16,
-    pub(crate) attachment_code_id: u16,
-    pub(crate) attachment_pack_id: u16,
-    attachment_preference_id: u16,
-    subroutine_id: u16,
-    pub(crate) hitmarker_id: u16,
-    position_override_id: u16,
-    rotation_override_id: u16,
-    spectatable_visibility_id: u16,
-    gravity_id: u16,
-    scale_id: u16,
 }
 
 struct RoundSummary {
@@ -697,7 +764,16 @@ impl Session {
             deadman: crate::deadman::DeadmanSwitch::new(config.dms_activation_time),
             config,
             round,
+            network: crate::resources::NetworkIds::new(),
+            lifecycle: {
+                let mut lifecycle = crate::resources::ResourceLifecycle::default();
+                // The ledger must be authoritative in release builds too.
+                lifecycle.record(crate::resources::LifecycleEvent::SessionCreated);
+                lifecycle
+            },
+            world_id: crate::resources::next_world_id(),
             drawable_lines: crate::drawable_lines::DrawableLines::default(),
+            display_canvases: Default::default(),
             config_synchronizer: None,
             waypoints,
             schema: schema.clone(),
@@ -720,38 +796,26 @@ impl Session {
             visualized_colliders: HashMap::new(),
             dummy_spawned_this_round: false,
             role_started_at: HashMap::new(),
+            pit_contacts: HashMap::new(),
             role_trace: crate::role_trace::RoleTrace::default(),
             active_wave: None,
             trace_note: "none",
             order: vec![HOST_CONNECTION],
             pending_pack: Vec::new(),
             started_at: None,
-            role_sync_id: message_id(ROLE_SYNC_INFO),
-            role_pack_id: message_id(ROLE_SYNC_INFO_PACK),
-            stat_id: message_id(STAT_MESSAGE),
-            reserve_ammo_id: message_id(RESERVE_AMMO_MESSAGE),
             reserve_last_sent: HashMap::new(),
             preferences: HashMap::new(),
-            preferences_id: message_id(SPAWN_PREFERENCES),
             scps_overflowing: false,
             scp_shield_overflow_bonus: 0.0,
             pending_stats: Vec::new(),
-            fpc_position_id: message_id(FPC_POSITION),
-            fpc_from_client_id: message_id(FPC_FROM_CLIENT),
             fpc: HashMap::new(),
             motors: HashMap::new(),
             motor_trace_last: HashMap::new(),
             gravities: HashMap::new(),
             sent: HashMap::new(),
-            position_entries: Vec::new(),
-            position_writer: NetworkWriter::new(),
-            position_packet: NetworkWriter::new(),
-            firearm_context_scratch: HashMap::new(),
-            effect_ticks_scratch: Vec::new(),
-            send_rate: 1.0 / 60.0,
-            send_cooldown: 0.0,
             last_update: None,
             simulation_now: 0.0,
+            runtime: crate::resources::RuntimeScratch::default(),
             inventories: None,
             searches: crate::pickups::Searches::with_schema(schema.clone()),
             admin_toys: crate::admin_toys::AdminToys::with_schema(schema),
@@ -759,20 +823,16 @@ impl Session {
             sss_permission_cache: HashMap::new(),
             friendly_fire,
             friendly_fire_triggers: Vec::new(),
-            player_identities: HashMap::new(),
-            retired_identities: HashMap::new(),
             candy: Default::default(),
             cold: HashMap::new(),
             fog_layout: Default::default(),
-            physics_updates: Vec::new(),
             generators: crate::generators::Generators::default(),
             medicines: Default::default(),
             scp1576: Default::default(),
             scp268: Default::default(),
             effects: Effects::default(),
             hume_shield: Default::default(),
-            scp_shield_regen_at: HashMap::new(),
-            scp_shield_sent_max: HashMap::new(),
+            shields: crate::resources::ShieldResources::default(),
             scp1853: Default::default(),
             grenades: Grenades::default(),
             scp018_damaged: HashMap::new(),
@@ -797,6 +857,15 @@ impl Session {
             scp939: HashMap::new(),
             scp939_cloud_template: None,
             scp939_cloud_ids: HashMap::new(),
+            detached_scp939_clouds: Vec::new(),
+            scp953_params: None,
+            chaoscar_params: None,
+            scp953: HashMap::new(),
+            scp953_prefab: None,
+            scp953_serial_clock: 0,
+            scp953_simulators: Default::default(),
+            scp953_snapshot_receivers: HashMap::new(),
+            scp953_pending_gone: VecDeque::new(),
             tantrum_template: None,
             tantrums: Vec::new(),
             prismatic_cloud_template: None,
@@ -840,11 +909,9 @@ impl Session {
             locomotion_poses: Default::default(),
             hitbox_motion: HashMap::new(),
             x_screen_edges: HashMap::new(),
+            player_meta: crate::resources::PlayerIdentityResources::default(),
             nicknames: HashMap::new(),
-            display_names: HashMap::new(),
-            custom_infos: HashMap::new(),
             scales: HashMap::new(),
-            vc_privacy: HashMap::new(),
             scp1344_synced: std::collections::HashSet::new(),
             scp1344: Default::default(),
             admin_flags: HashMap::new(),
@@ -860,8 +927,8 @@ impl Session {
             locker_states: HashMap::new(),
             chamber_states: HashMap::new(),
             pending_door_ops: Vec::new(),
+            pry_gates: HashMap::new(),
             door_targets: HashMap::new(),
-            death_screens: HashMap::new(),
             health: HashMap::new(),
             elevators: Elevators::default(),
             decontamination: None,
@@ -873,21 +940,179 @@ impl Session {
             rooms: crate::zones::Rooms::default(),
             connector_poses: Vec::new(),
             lockers: Lockers::default(),
+            locker_waypoints: Default::default(),
+            locker_waypoint_ids: HashMap::new(),
             timed_173_done: false,
             lockdown_unlock: None,
             pending_firearm_sync: Vec::new(),
-            damage_indicator_id: message_id(DAMAGE_INDICATOR),
-            autosync_id: message_id(AUTOSYNC_MESSAGE),
-            attachment_code_id: message_id(ATTACHMENT_CODE),
-            attachment_pack_id: message_id(ATTACHMENT_CODE_PACK),
-            attachment_preference_id: message_id(ATTACHMENTS_PREFERENCE),
-            subroutine_id: message_id(SUBROUTINE_MESSAGE),
-            hitmarker_id: message_id(HITMARKER),
-            position_override_id: message_id(POSITION_OVERRIDE),
-            rotation_override_id: message_id(ROTATION_OVERRIDE),
-            spectatable_visibility_id: message_id(spectating::SPECTATABLE_VISIBILITY_MESSAGE),
-            gravity_id: message_id(GRAVITY_MESSAGE),
-            scale_id: message_id(SCALE_MESSAGE),
+        }
+    }
+
+    /// Disjoint mutable projections of one authoritative world. This is the
+    /// only API that hands out several resource groups at once; no field is
+    /// borrowed twice and nothing is copied.
+    pub fn resources_mut(&mut self) -> crate::resources::SessionViews<'_> {
+        use crate::resources as r;
+        let Self {
+            roles,
+            health,
+            player_meta,
+            inventories,
+            searches,
+            medicines,
+            physics,
+            waypoints,
+            pending_door_ops,
+            scp173,
+            scp079,
+            grenades,
+            facility,
+            elevators,
+            rooms,
+            round,
+            waves,
+            cassie,
+            effects,
+            hume_shield,
+            shields,
+            network,
+            sent,
+            reserve_last_sent,
+            runtime,
+            simulation_now,
+            lifecycle,
+            ..
+        } = self;
+        r::SessionViews {
+            player: r::PlayerResources {
+                roles,
+                health,
+                identity: player_meta,
+            },
+            inventory: r::InventoryResources {
+                inventories,
+                searches,
+                medicines,
+            },
+            physics: r::PhysicsResources {
+                physics,
+                waypoints,
+                pending_door_ops,
+            },
+            scp: r::ScpResources {
+                scp173,
+                scp079,
+                grenades,
+            },
+            facility: r::FacilityResources {
+                facility,
+                elevators,
+                rooms,
+            },
+            round: r::RoundResources {
+                round,
+                waves,
+                cassie,
+            },
+            effect: r::EffectResources {
+                effects,
+                hume_shield,
+                shields,
+            },
+            network: r::NetworkResources {
+                ids: &*network,
+                sent,
+                reserve_last_sent,
+            },
+            runtime: r::RuntimeResources {
+                scratch: runtime,
+                simulation_now,
+                lifecycle: &*lifecycle,
+            },
+        }
+    }
+
+    /// Read-only lifecycle ledger for diagnostics and prepared-work epochs.
+    pub fn resource_lifecycle(&self) -> &crate::resources::ResourceLifecycle {
+        &self.lifecycle
+    }
+
+    /// Marks the final lifecycle transition. The integrator calls this once
+    /// when the runtime stops before dropping the session; it returns `false`
+    /// if a transition is already in progress.
+    pub fn note_shutdown(&mut self) -> bool {
+        self.lifecycle
+            .record(crate::resources::LifecycleEvent::Shutdown)
+    }
+
+    /// Marks that a restart request was accepted but the new world is not built
+    /// yet. Cached plans are invalidated immediately; the round generation is
+    /// advanced only after [`Self::note_round_restarted`].
+    pub fn note_round_restart_requested(&mut self) -> bool {
+        self.lifecycle
+            .record(crate::resources::LifecycleEvent::RoundRestartRequested)
+    }
+
+    /// Marks a successfully rebuilt world. Must be called by the integrator
+    /// after the replacement `Session` is ready, before any prepared work is
+    /// accepted for the new round.
+    pub fn note_round_restarted(&mut self) -> bool {
+        self.lifecycle
+            .record(crate::resources::LifecycleEvent::RoundRestarted)
+    }
+
+    /// Identity of this world instance; never reused during the process.
+    pub fn world_id(&self) -> u64 {
+        self.world_id
+    }
+
+    /// Carries monotonic lifecycle epochs into the `Session` built for the
+    /// next round. The world id is deliberately *not* inherited: the rebuilt
+    /// scene is a different instance.
+    pub fn carry_resource_lifecycle(&mut self, previous: &Self) {
+        self.lifecycle.inherit(&previous.lifecycle);
+    }
+
+    /// Captures the full validity stamp for prepared work. `player` is the
+    /// connection whose identity/role the task reads, `object` is an optional
+    /// net id, and `input_epoch` is supplied by the system that produced the
+    /// input snapshot.
+    pub fn work_epoch(
+        &self,
+        player: Option<sl_net::ConnectionId>,
+        object: Option<u32>,
+        input_epoch: u64,
+    ) -> crate::resources::WorkEpoch {
+        crate::resources::WorkEpoch {
+            world_id: self.world_id,
+            generation: self.lifecycle.generation(),
+            plan_revision: self.lifecycle.plan_revision(),
+            player_epoch: player
+                .and_then(|conn| self.player_meta.incarnation(conn))
+                .unwrap_or(0),
+            object_epoch: object.unwrap_or(0) as u64,
+            input_epoch,
+        }
+    }
+
+    /// Validates a prepared result against the current epoch. Returns the
+    /// payload only when every component still matches; otherwise the caller
+    /// should count a rejected result and drop it.
+    pub fn accept_work<T>(
+        &self,
+        work: crate::resources::PreparedWork<T>,
+        current: crate::resources::WorkEpoch,
+    ) -> Option<T> {
+        // The world/round/plan components are owned by the session and must
+        // not be supplied by the caller: a stale result cannot be rescued by
+        // passing a stale "current" stamp.
+        let session_current = current.world_id == self.world_id
+            && current.generation == self.lifecycle.generation()
+            && current.plan_revision == self.lifecycle.plan_revision();
+        if session_current && work.epoch().matches(current) {
+            Some(work.into_payload())
+        } else {
+            None
         }
     }
 
@@ -945,7 +1170,35 @@ impl Session {
         self.pocket_dimension = crate::pocket_dimension::PocketDimension::new(count);
     }
 
-    /// Enables SCP-939's abilities.
+    /// Load the grapple rig alongside the other extracted role data.
+    pub fn load_scp953_rig(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.scp953_prefab = Some(serde_json::from_slice(&std::fs::read(path)?)?);
+        Ok(())
+    }
+
+    /// Enables SCP-953's abilities.
+    pub fn set_scp953(&mut self, params: crate::scp953::Scp953Params) {
+        self.scp953_params = Some(params);
+        // Valid registry data: SCP-953 may enter the round-start pool. Without
+        // this call (missing/broken `disguises.json`) it stays excluded.
+        self.assigner.set_scp953_available(true);
+    }
+
+    /// Whether SCP-953's abilities were initialized from valid extracted data.
+    pub fn scp953_available(&self) -> bool {
+        self.scp953_params.is_some()
+    }
+
+    /// Enables the ChaosCar frame relay (`ChaosCarSynchronizer` indices).
+    pub fn set_chaoscar(&mut self, params: crate::chaoscar::ChaosCarParams) {
+        self.chaoscar_params = Some(params);
+    }
+
+    /// Whether the ChaosCar relay was initialized from valid extracted data.
+    pub fn chaoscar_available(&self) -> bool {
+        self.chaoscar_params.is_some()
+    }
+
     pub fn set_scp939(&mut self, params: crate::scp939::Scp939Params) {
         self.scp939_params = Some(params);
     }
@@ -990,10 +1243,13 @@ impl Session {
         }
         self.admin_toys.attach_physics(&mut physics, world);
         self.chamber_states.clear();
+        self.locker_states.clear();
+        self.lockers.refresh_physics();
         if let Some(chopper) = self.chopper.as_mut() {
             chopper.attach(&physics);
         }
         self.physics = Some(physics);
+        self.pit_contacts.clear();
         self.pose_chambers();
         self.sync_chopper_physics(0.0);
     }
@@ -1055,8 +1311,14 @@ impl Session {
                 dynamics.relocate_chamber(change.net_id, change.offset);
             }
         }
-        for (net_id, position, rotation) in self.elevators.chamber_poses() {
-            physics.set_body_pose(net_id, position, rotation);
+        for chamber in self.elevators.chamber_frames() {
+            physics.set_body_pose(chamber.net_id, chamber.position, chamber.rotation);
+            // `ElevatorSquish.Update`: the trigger is enabled on arrival at level zero.
+            physics.set_group_enabled(
+                crate::collision::elevator_pit_group(chamber.net_id),
+                chamber.destination == 0
+                    && chamber.sequence == crate::elevators::Sequence::Arriving,
+            );
         }
         // The body is at this frame's pose first: a chamber leaf's collider is local to it, so
         // applying the animation after the move keeps the query and Rapier worlds in step.
@@ -1155,6 +1417,15 @@ impl Session {
         self.physics.as_ref()
     }
 
+    pub fn physics_events(&self) -> &crate::physics_events::PhysicsEvents {
+        &self.runtime.physics_events
+    }
+
+    /// The live owner sets this once per frame when adaptive Rapier is enabled.
+    pub fn set_pickup_physics_deadline(&mut self, deadline: std::time::Instant) {
+        self.runtime.pickup_physics_deadline = Some(deadline);
+    }
+
     fn update_pickup_dynamics(
         &mut self,
         world: &mut World,
@@ -1162,15 +1433,49 @@ impl Session {
         now: f64,
         simulation_dt: f64,
     ) {
+        let deadline = self.runtime.pickup_physics_deadline.take();
         let Some(dynamics) = self.physics.as_mut().and_then(PhysicsWorld::dynamics_mut) else {
             return;
         };
         self.searches.sync_bodies(dynamics, world, &self.waypoints);
-        dynamics.advance(simulation_dt, &mut self.physics_updates);
+        if let Some(deadline) = deadline {
+            dynamics.set_physics_cpu_budget(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+        } else {
+            dynamics.clear_physics_cpu_budget();
+        }
+        dynamics.advance_with_contacts(
+            simulation_dt,
+            &mut self.runtime.physics_updates,
+            &mut self.runtime.pickup_contact_scratch,
+        );
+        for contact in self.runtime.pickup_contact_scratch.drain(..) {
+            if let Some(item_type) = self.searches.pickup_item(contact.net_id) {
+                self.runtime.physics_events.pickup_contacts.push(
+                    crate::physics_events::PickupContactEvent {
+                        item_type,
+                        network_time: now,
+                        simulation_time: self.simulation_now - contact.seconds_before_update,
+                        contact,
+                    },
+                );
+            }
+        }
         Self::sample_chambers(&self.elevators, dynamics, &mut self.waypoints);
-        for (id, motion) in self.physics_updates.drain(..) {
-            self.searches
-                .sync_motion(id, motion, &self.waypoints, world, server, now);
+        for (id, motion) in self.runtime.physics_updates.drain(..) {
+            if let Some(serial) =
+                self.searches
+                    .sync_motion(id, motion, &self.waypoints, world, server, now)
+            {
+                Self::retire_pickup_state(
+                    &mut self.inventories,
+                    &mut self.lockers,
+                    &mut self.pocket_dimension,
+                    id,
+                    serial,
+                );
+            }
         }
         self.searches.remove_bodies(dynamics);
     }
@@ -1193,25 +1498,41 @@ impl Session {
         }
     }
 
-    /// Applies every locker chamber's flap animation to the collision world: both the query
-    /// world's colliders and the rigid-body map (pickups collide with the flap where it is now).
+    /// Applies changed locker flaps to the query world and the rigid-body map (pickups
+    /// collide with the flap where it is now).
     /// Called on the same ticks as `sync_door_physics`.
     pub fn sync_locker_physics(&mut self) {
         let Some(physics) = &mut self.physics else {
             return;
         };
-        for (group, progress) in self.lockers.physics_states() {
-            if self.locker_states.insert(group, progress) == Some(progress) {
+        for (group, change) in self.lockers.take_physics_changes() {
+            if self.locker_states.get(&group) == Some(&change) {
                 continue;
             }
-            physics.set_group_progress(group, progress);
+            match &change {
+                LockerPhysicsChange::Linear(progress) => {
+                    physics.set_group_progress(group, *progress)
+                }
+                LockerPhysicsChange::Native(motions) => {
+                    if !physics.set_group_panel_affines(group, motions) {
+                        // A failed apply must not suppress a later update for this group.
+                        self.locker_states.remove(&group);
+                        continue;
+                    }
+                }
+            }
             if locker_trace(group) {
+                let progress = match &change {
+                    LockerPhysicsChange::Linear(progress) => Some(*progress),
+                    LockerPhysicsChange::Native(_) => None,
+                };
                 for (index, position, rotation, path) in physics.group_panel_poses(group) {
                     eprintln!(
-                        "physics trace locker group={group} progress={progress:.3} collider={index} pos={position:?} rotation={rotation:?} path={path}"
+                        "physics trace locker group={group} progress={progress:?} collider={index} pos={position:?} rotation={rotation:?} path={path}"
                     );
                 }
             }
+            self.locker_states.insert(group, change);
         }
     }
 
@@ -1221,12 +1542,19 @@ impl Session {
     pub fn set_locker_panels(&mut self, panels: crate::lockers::LockerPanelSet) {
         self.lockers.set_panels(panels);
         self.locker_states.clear();
+        self.lockers.refresh_physics();
     }
 
     /// Applies the doors' animation state to the collision world: panel progress, the closing
     /// trigger phase and destroyed-door disabling. Called every gameplay frame; only groups
     /// whose state changed touch the physics world.
     pub fn sync_door_physics(&mut self, world: &World, doors: &Doors) {
+        self.pry_gates.clear();
+        self.pry_gates.extend(
+            doors
+                .pryable_gates(world)
+                .map(|gate| ((gate.net_id, usize::from(gate.component)), gate)),
+        );
         let Some(physics) = &mut self.physics else {
             return;
         };
@@ -1242,6 +1570,10 @@ impl Session {
             physics.set_group_enabled(net_id, state.enabled);
             physics.set_group_trigger(net_id, state.trigger);
             physics.set_group_progress(net_id, state.progress);
+            let native = doors.native_panel_affines(net_id);
+            if let Some(motions) = native {
+                physics.set_group_panel_affines(net_id, &motions);
+            }
             if door_trace() {
                 eprintln!(
                     "door trace id={net_id} enabled={} trigger={} progress={:.3} panels={}",
@@ -1307,11 +1639,32 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) -> usize {
-        let count = self.searches.cleanup_items(limit, world, server, now);
+        let inventories = &mut self.inventories;
+        let lockers = &mut self.lockers;
+        let pocket = &mut self.pocket_dimension;
+        let count =
+            self.searches
+                .cleanup_items_retiring(limit, world, server, now, |id, serial| {
+                    Self::retire_pickup_state(inventories, lockers, pocket, id, serial);
+                });
         if let Some(dynamics) = self.physics.as_mut().and_then(PhysicsWorld::dynamics_mut) {
             self.searches.remove_bodies(dynamics);
         }
         count
+    }
+
+    fn retire_pickup_state(
+        inventories: &mut Option<Inventories>,
+        lockers: &mut crate::lockers::Lockers,
+        pocket: &mut crate::pocket_dimension::PocketDimension,
+        id: u32,
+        serial: u16,
+    ) {
+        if let Some(inventories) = inventories {
+            inventories.destroy_item_state(serial);
+        }
+        lockers.forget_pickup(id);
+        pocket.remove_item(id);
     }
 
     /// Enables ragdolls.
@@ -1390,7 +1743,8 @@ impl Session {
 
     /// `NicknameSync.DisplayName`: the cleaned custom name, or `MyNick` when none is set.
     pub fn display_name(&self, conn: ConnectionId) -> Option<String> {
-        self.display_names
+        self.player_meta
+            .display_names
             .get(&conn)
             .and_then(|raw| Self::clean_display_name(raw))
             .or_else(|| self.nicknames.get(&conn).cloned())
@@ -1437,10 +1791,10 @@ impl Session {
     ) {
         match name {
             Some(name) => {
-                self.display_names.insert(conn, name.to_owned());
+                self.player_meta.display_names.insert(conn, name.to_owned());
             }
             None => {
-                self.display_names.remove(&conn);
+                self.player_meta.display_names.remove(&conn);
             }
         }
         if let Some(handle) = players.get(conn)
@@ -1463,10 +1817,10 @@ impl Session {
     ) {
         match info {
             Some(info) => {
-                self.custom_infos.insert(conn, info.to_owned());
+                self.player_meta.custom_infos.insert(conn, info.to_owned());
             }
             None => {
-                self.custom_infos.remove(&conn);
+                self.player_meta.custom_infos.remove(&conn);
             }
         }
         if let Some(handle) = players.get(conn)
@@ -1482,6 +1836,7 @@ impl Session {
     pub fn combined_name(&self, conn: ConnectionId) -> String {
         let nick = self.nickname(conn).unwrap_or("(null)");
         match self
+            .player_meta
             .display_names
             .get(&conn)
             .and_then(|raw| Self::clean_display_name(raw))
@@ -1493,12 +1848,12 @@ impl Session {
 
     /// The message ids of `AutosyncMessage` and `AttachmentsSetupPreference`.
     pub fn autosync_id(&self) -> u16 {
-        self.autosync_id
+        self.network.autosync_id
     }
 
     /// The message id of `ReserveAmmoSync.ReserveAmmoMessage`.
     pub fn reserve_ammo_message_id(&self) -> u16 {
-        self.reserve_ammo_id
+        self.network.reserve_ammo_id
     }
 
     /// `(ammo type, reserve)` of every firearm the connection carries (`ReserveAmmoSync`).
@@ -1513,11 +1868,14 @@ impl Session {
     }
 
     pub fn attachment_preference_id(&self) -> u16 {
-        self.attachment_preference_id
+        self.network.attachment_preference_id
     }
 
     /// An `AutosyncMessage` from a client (its items' subcomponents).
     pub fn on_autosync(&mut self, conn: ConnectionId, payload: &[u8], now: f64) -> bool {
+        if self.scp953_grappled(conn) {
+            return crate::firearms::read_autosync(payload).is_ok();
+        }
         if self.has_severed_hands(conn) {
             return crate::firearms::read_autosync(payload).is_ok();
         }
@@ -1576,12 +1934,16 @@ impl Session {
         self.elevators.handles(net_id)
     }
 
-    /// An elevator panel used by a player: the target net id and the player's position.
-    /// `StandardDistanceVerification`: detained players need the config override.
+    /// `StandardDistanceVerification`: a live first-person role and no general blocker.
     pub fn can_interact(&self, conn: ConnectionId) -> bool {
         self.roles.get(&conn).is_some_and(|r| r.is_alive())
+            && self.fpc.contains_key(&conn)
             && (self.config.allow_disarmed_interaction || !self.is_disarmed(conn))
             && !self.has_severed_hands(conn)
+            && !self
+                .scp106
+                .get(&conn)
+                .is_some_and(|state| state.stalk_active)
     }
 
     pub fn elevator_interact(
@@ -1591,14 +1953,67 @@ impl Session {
         world: &mut World,
         doors: &Doors,
     ) -> bool {
+        self.elevator_interact_with_collider(conn, net_id, None, None, world, doors)
+    }
+
+    /// Handle an elevator command and retain its collider ID for diagnostics.
+    pub fn elevator_interact_with_collider(
+        &mut self,
+        conn: ConnectionId,
+        net_id: u32,
+        collider_id: Option<u8>,
+        now: Option<f64>,
+        world: &mut World,
+        doors: &Doors,
+    ) -> bool {
+        static FILTER: std::sync::OnceLock<Option<ConnectionId>> = std::sync::OnceLock::new();
+        let trace = crate::doors::interact_trace()
+            && FILTER
+                .get_or_init(|| {
+                    std::env::var("SLRUSTED_INTERACT_TRACE_CONN")
+                        .ok()?
+                        .parse()
+                        .ok()
+                })
+                .is_none_or(|selected| selected == conn);
         if !self.can_interact(conn) {
+            if trace {
+                let reason = if !self.roles.get(&conn).is_some_and(|role| role.is_alive()) {
+                    "dead_or_missing_role"
+                } else if !self.config.allow_disarmed_interaction && self.is_disarmed(conn) {
+                    "disarmed"
+                } else if self.has_severed_hands(conn) {
+                    "severed_hands"
+                } else {
+                    "player_blocked"
+                };
+                eprintln!(
+                    "interact trace: elevator conn={conn} target={net_id} collider={collider_id:?} reason={reason}"
+                );
+            }
             return false;
         }
         let Some(state) = self.roles.get(&conn).copied() else {
             return false;
         };
-        self.elevators
-            .interact(&self.schema, world, doors, net_id, state.position)
+        if trace {
+            let received = self.motors.get(&conn).and_then(|motor| motor.received());
+            let client = received.map(|position| self.waypoints.world(&position));
+            eprintln!(
+                "interact trace: elevator conn={conn} target={net_id} collider={collider_id:?} server={:?} client={client:?} received={received:?}",
+                state.position
+            );
+        }
+        self.elevators.interact(
+            &self.schema,
+            world,
+            doors,
+            net_id,
+            state.position,
+            collider_id,
+            now,
+            trace,
+        )
     }
 
     /// The frame update of the map's moving parts: elevator chambers, and SCP-173's gate opening
@@ -1659,20 +2074,83 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) -> bool {
-        if !self.roles.get(&conn).is_some_and(|r| r.is_alive()) || !self.fpc.contains_key(&conn) {
+        if !position.iter().all(|coordinate| coordinate.is_finite())
+            || !self.roles.get(&conn).is_some_and(|r| r.is_alive())
+        {
+            return false;
+        }
+        // `ChaosCarRole.ServerOverridePosition`: the car has no FPC motor; the
+        // override rides its position-receiver subroutine to the owner only.
+        if self
+            .roles
+            .get(&conn)
+            .is_some_and(|r| r.role == role::DRIVABLE_CHAOS_CAR)
+        {
+            let Some(p) = self.chaoscar_params else {
+                return false;
+            };
+            self.rooms.forget(conn);
+            self.hitbox_motion.remove(&conn);
+            self.history.remove(&conn);
+            if let Some(r) = self.roles.get_mut(&conn) {
+                r.position = position;
+            }
+            self.record_position(conn, position, now);
+            let player_id = self.scp079_player_ids.get(&conn).copied().unwrap_or(0);
+            let msg = SubroutineMessage {
+                index: p.position_override,
+                target: player_id,
+                role: role::DRIVABLE_CHAOS_CAR,
+                payload: {
+                    let mut w = NetworkWriter::new();
+                    for c in position {
+                        w.write_f32(c);
+                    }
+                    w.into_bytes()
+                },
+            };
+            let mut w = NetworkWriter::new();
+            msg.write(&mut w);
+            let packed = pack(self.network.subroutine_id, w.as_bytes());
+            server.send_packed(conn, &packed, sl_net::server::RELIABLE, now);
+            return true;
+        }
+        if !self.fpc.contains_key(&conn) {
             return false;
         }
         // `ServerOverridePosition`: `MainModule.Position` becomes the requested point and the
         // wire copy is its fixed-point encoding. Keeping the server's own pose continuous (not
         // the 1/256 m copy) is what keeps the movement sweep out of walls.
         let relative = self.waypoints.relative(position);
+        let previous_frame = self
+            .motors
+            .get(&conn)
+            .and_then(|motor| motor.received())
+            .map(|received| received.waypoint)
+            .or_else(|| self.fpc.get(&conn).map(|state| state.position.waypoint));
+        let grounded = self.teleport_grounded(conn, position);
+        if let Some(motor) = self.motors.get_mut(&conn) {
+            motor.overwrite_position(grounded, now);
+        }
         if let Some(f) = self.fpc.get_mut(&conn) {
+            if let Some(previous_frame) = previous_frame.filter(|&id| id != relative.waypoint) {
+                let yaw = self
+                    .waypoints
+                    .world_yaw(previous_frame, f.rot_h as f32 / 65535.0 * 360.0);
+                f.rot_h = crate::roles::sync_horizontal(
+                    self.waypoints.relative_yaw(relative.waypoint, yaw),
+                );
+            }
             f.position = relative;
+            if let Some(grounded) = grounded {
+                f.grounded = grounded;
+            }
         }
-        if let Some(m) = self.motors.get_mut(&conn) {
-            m.on_server_moved();
-        }
+        self.rooms.forget(conn);
         self.hitbox_motion.remove(&conn);
+        // The authoritative destination starts a new trace. A correction that only restates the
+        // current pose does not go through this path and retains its prior movement samples.
+        self.history.remove(&conn);
         if let Some(r) = self.roles.get_mut(&conn) {
             r.position = position;
         }
@@ -1688,26 +2166,173 @@ impl Session {
 
     /// The message id of `SubroutineMessage`.
     pub fn subroutine_id(&self) -> u16 {
-        self.subroutine_id
+        self.network.subroutine_id
+    }
+
+    /// The message id of `DisplayKit.Messages.CanvasConstructedMessage`.
+    pub fn canvas_constructed_id(&self) -> u16 {
+        self.network.canvas_constructed_id
+    }
+
+    /// `DisplayKitManager.OnCanvasConstructed`: the client acked a canvas.
+    /// `InternalPlayerCanvasConstructed` transitions only the sender's own
+    /// already-issued canvas (sender must be a registered observer of that
+    /// canvas); unknown or foreign ids change nothing. A malformed payload
+    /// disconnects like other client messages.
+    pub fn on_canvas_constructed(&mut self, conn: ConnectionId, payload: &[u8]) -> bool {
+        let Ok(canvas_id) = crate::displaykit::read_canvas_id(payload) else {
+            return false;
+        };
+        self.display_canvases.ack(conn, canvas_id);
+        true
+    }
+
+    /// `DisplayCanvas.Create()`: allocate and register a server canvas.
+    pub fn display_canvas_create(&mut self) -> i32 {
+        self.display_canvases.create_canvas()
+    }
+
+    fn send_display(
+        &self,
+        server: &mut MirrorServer,
+        now: f64,
+        id: u16,
+        outs: Vec<(ConnectionId, Vec<u8>)>,
+    ) {
+        for (conn, payload) in outs {
+            let packed = pack(id, &payload);
+            server.send_packed(conn, &packed, RELIABLE, now);
+        }
+    }
+
+    /// `DisplayCanvas.Spawn()`: construct to every listed non-observer.
+    pub fn display_canvas_spawn_all(
+        &mut self,
+        server: &mut MirrorServer,
+        now: f64,
+        canvas_id: i32,
+        connections: &[ConnectionId],
+    ) {
+        let outs = self.display_canvases.spawn_all(canvas_id, connections);
+        self.send_display(server, now, self.network.canvas_construct_id, outs);
+    }
+
+    /// `DisplayCanvas.Spawn(connectionId)`: construct to one new observer.
+    pub fn display_canvas_spawn_to(
+        &mut self,
+        server: &mut MirrorServer,
+        now: f64,
+        canvas_id: i32,
+        conn: ConnectionId,
+    ) {
+        let outs = self
+            .display_canvases
+            .spawn_to(canvas_id, conn)
+            .map(|payload| vec![(conn, payload)])
+            .unwrap_or_default();
+        self.send_display(server, now, self.network.canvas_construct_id, outs);
+    }
+
+    /// `DisplayCanvas.SetVisibility` (globally, or for one connection).
+    pub fn display_canvas_set_visibility(
+        &self,
+        server: &mut MirrorServer,
+        now: f64,
+        canvas_id: i32,
+        visible: bool,
+        only: Option<ConnectionId>,
+    ) {
+        let outs = self
+            .display_canvases
+            .set_visibility(canvas_id, visible, only);
+        self.send_display(server, now, self.network.canvas_visibility_id, outs);
+    }
+
+    /// `DisplayCanvas.Update` flush of pending element changes.
+    pub fn display_canvas_flush(&mut self, server: &mut MirrorServer, now: f64, canvas_id: i32) {
+        let outs = self.display_canvases.flush_updates(canvas_id);
+        self.send_display(server, now, self.network.canvas_update_id, outs);
+    }
+
+    /// `Element.AddElement()` under a parent; when the canvas is globally
+    /// spawned the add fan-out is sent to all observers.
+    pub fn display_canvas_add_element(
+        &mut self,
+        server: &mut MirrorServer,
+        now: f64,
+        canvas_id: i32,
+        parent_id: i32,
+    ) -> Option<i32> {
+        let (id, outs) = self.display_canvases.add_element(canvas_id, parent_id)?;
+        self.send_display(server, now, self.network.canvas_add_element_id, outs);
+        Some(id)
+    }
+
+    /// `Element.AddText(text)` under a parent.
+    pub fn display_canvas_add_text(
+        &mut self,
+        server: &mut MirrorServer,
+        now: f64,
+        canvas_id: i32,
+        parent_id: i32,
+        content: &str,
+    ) -> Option<i32> {
+        let (id, outs) = self
+            .display_canvases
+            .add_text(canvas_id, parent_id, content)?;
+        self.send_display(server, now, self.network.canvas_add_element_id, outs);
+        Some(id)
+    }
+
+    /// `Element.Remove()` of one element.
+    pub fn display_canvas_remove_element(
+        &mut self,
+        server: &mut MirrorServer,
+        now: f64,
+        canvas_id: i32,
+        element_id: i32,
+    ) {
+        if let Some(outs) = self.display_canvases.remove_element(canvas_id, element_id) {
+            self.send_display(server, now, self.network.canvas_remove_element_id, outs);
+        }
+    }
+
+    /// `DisplayCanvas.Destroy()`: notify observers, unregister, release the id.
+    pub fn display_canvas_destroy(&mut self, server: &mut MirrorServer, now: f64, canvas_id: i32) {
+        let outs = self.display_canvases.destroy(canvas_id);
+        self.send_display(server, now, self.network.canvas_destroy_id, outs);
+    }
+
+    /// Mutably borrow any element of a canvas tree by id (for field setters).
+    pub fn display_canvas_element_mut(
+        &mut self,
+        canvas_id: i32,
+        element_id: i32,
+    ) -> Option<&mut crate::displaykit::Element> {
+        self.display_canvases.element_mut(canvas_id, element_id)
     }
 
     /// `VoiceChatPrivacySettings.VcPrivacyMessage`: the client's consent flags. Their only
-    /// reader is `MimicryRecorder.IsPrivacyAccepted` (SCP-939 mimicry), which this server does
-    /// not implement; the flags are kept so that path can use them later.
+    /// reader is `MimicryRecorder.IsPrivacyAccepted` (SCP-939 mimicry).
     pub fn on_vc_privacy(&mut self, conn: ConnectionId, payload: &[u8], players: &Players) -> bool {
         let Ok(flags) = NetworkReader::new(payload).read_u8() else {
             return false;
         };
         // `ReferenceHub.TryGetHub(conn, out hub)`: a connection without a player is ignored.
         if players.get(conn).is_some() {
-            self.vc_privacy.insert(conn, flags);
+            self.player_meta.vc_privacy.insert(conn, flags);
+            if !crate::scp939_mimicry::consent(Some(flags)) {
+                for state in self.scp939.values_mut() {
+                    state.mimicry.queue_revocation(conn);
+                }
+            }
         }
         true
     }
 
     /// `VoiceChatPrivacySettings.FlagsOfPlayers[hub]`: `None` until the client sent a message.
     pub fn vc_privacy_flags(&self, conn: ConnectionId) -> Option<u8> {
-        self.vc_privacy.get(&conn).copied()
+        self.player_meta.vc_privacy.get(&conn).copied()
     }
 
     /// `NicknameSync.UserCode_CmdSetNick__String`. Returns `None` when the payload does not
@@ -1872,6 +2497,9 @@ impl Session {
     }
 
     pub fn on_player_added(&mut self, conn: ConnectionId) {
+        // Connection ids are reused by LiteNetLib's free list; a fresh incarnation
+        // prevents prepared work from the previous owner being applied here.
+        self.player_meta.touch(conn);
         self.roles.insert(conn, PlayerRole::default());
         self.friendly_fire
             .on_player_added(conn, self.simulation_now);
@@ -1915,19 +2543,14 @@ impl Session {
                 .get(target)
                 .is_some_and(|handle| handle.net_id == net_id)
         });
-        // `ISpectatableRole.SpectatorModule.IsSpectatingAllowed`: living role modules allow it.
-        // `setspectatable` only hides players from the spectator list, it does not restrict the
-        // targets (`SpectatorNetworking` accepts them). Unknown net ids remain accepted, as in
-        // the game handler.
-        let target_allowed = if net_id == 0 {
-            None
-        } else {
-            target_conn.map(|target| {
-                self.roles
-                    .get(&target)
-                    .is_some_and(|r| crate::roles::is_spectatable(r.role))
-            })
-        };
+        // `SpectatableModuleBase.IsSpectatingAllowed` reads the visibility manager. The native
+        // handler applies this gate only to a target that currently has a spectatable module.
+        let target_allowed = target_conn.and_then(|target| {
+            self.roles
+                .get(&target)
+                .filter(|role| crate::roles::is_spectatable(role.role))
+                .map(|_| !self.spectating.is_hidden(target))
+        });
         let previous = self.spectating.target_of(conn);
         let accepted = self
             .spectating
@@ -1992,6 +2615,37 @@ impl Session {
     /// The tracked floor pickups (`Searches.pickup_views`), for inspection and tests.
     pub fn pickup_views(&self, world: &World) -> Vec<crate::pickups::PickupView> {
         self.searches.pickup_views(world)
+    }
+
+    /// Prepare current ordinary-waypoint snapshots for this connection's mass spawn.
+    pub fn prepare_locker_late_join(&self, world: &mut World) {
+        let snapshots = self.searches.locker_late_join_snapshots(
+            world,
+            self.physics.as_ref().and_then(PhysicsWorld::dynamics),
+            &self.waypoints,
+        );
+        world.set_next_spawn_list_overrides(snapshots);
+    }
+
+    /// `AuthenticationResponse` is dispatched by the client's Unity Update after locker Start.
+    pub fn defer_locker_late_join(&self, conn: ConnectionId, world: &mut World) {
+        world.defer_pickups_until_authenticated(
+            conn,
+            self.searches.pickup_ids().collect(),
+            self.searches.pickup_asset_ids(),
+        );
+    }
+
+    /// Replay active assignments after the joining client has received the locker spawns.
+    pub fn send_locker_late_join(&self, conn: ConnectionId, server: &mut MirrorServer, now: f64) {
+        for (&key, active) in &self.locker_waypoints {
+            server.send_packed(
+                conn,
+                &Self::locker_waypoint_packet(key, active.id),
+                RELIABLE,
+                now,
+            );
+        }
     }
 
     /// `ItemDistributor.SpawnPickup` of a distributed item: a new serial (with the item's
@@ -2124,7 +2778,13 @@ impl Session {
         if let Some(feedback) = &feedback {
             self.on_keycard_permission_used(conn, feedback);
         }
-        if let LockerInteraction::Toggled { unlock, spawn, .. } = &result {
+        if let LockerInteraction::Toggled {
+            chamber,
+            unlock,
+            spawn,
+            ..
+        } = &result
+        {
             for &pickup in unlock {
                 self.searches.set_locked(world, pickup, false);
             }
@@ -2136,8 +2796,107 @@ impl Session {
                     }
                 }
             }
+            // LockerChamber.SetDoor calls OnFirstTimeOpen before OnDoorStatusSet.
+            self.begin_locker_waypoint(net_id, *chamber, world, server, now);
         }
         result
+    }
+
+    fn begin_locker_waypoint(
+        &mut self,
+        locker: u32,
+        chamber: usize,
+        world: &World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        let key = (locker, chamber);
+        if self.locker_waypoints.contains_key(&key) {
+            return;
+        }
+        let Some((frame, _)) = self.lockers.pickup_waypoint_frame(locker, chamber) else {
+            return;
+        };
+        let Some(id) = self
+            .locker_waypoint_ids
+            .get(&key)
+            .copied()
+            .or_else(|| self.waypoints.claim_id())
+        else {
+            return;
+        };
+        self.locker_waypoint_ids.insert(key, id);
+        self.searches.revalidate_locker_pickups(
+            id,
+            frame,
+            world,
+            self.physics.as_mut().and_then(PhysicsWorld::dynamics_mut),
+        );
+        self.searches.adopt_locker_pickups(
+            id,
+            frame,
+            world,
+            self.physics
+                .as_mut()
+                .and_then(PhysicsWorld::dynamics_mut)
+                .as_deref(),
+        );
+        self.locker_waypoints
+            .insert(key, ActiveLockerWaypoint { id, frame });
+        self.waypoints.set_locker_frame(id, frame, true);
+        // The client must register its animated Transform before any pickup snapshot uses the ID.
+        Self::send_locker_waypoint(server, key, id, now);
+    }
+
+    fn send_locker_waypoint(server: &mut MirrorServer, key: (u32, usize), id: u8, now: f64) {
+        let packet = Self::locker_waypoint_packet(key, id);
+        let mut ready = Vec::new();
+        server.ready_connections(&mut ready);
+        for conn in ready {
+            server.send_packed(conn, &packet, RELIABLE, now);
+        }
+    }
+
+    fn locker_waypoint_packet((locker, chamber): (u32, usize), id: u8) -> Vec<u8> {
+        let mut writer = NetworkWriter::new();
+        writer
+            .write_u32(locker)
+            .write_u8(chamber as u8)
+            .write_u8(id);
+        pack(
+            message_id("RelativePositioning.LockerWaypoint+LockerWaypointAssignMessage"),
+            writer.as_bytes(),
+        )
+    }
+
+    fn update_locker_waypoints(
+        &mut self,
+        server: &mut MirrorServer,
+        now: f64,
+    ) -> Vec<(
+        u8,
+        crate::waypoints::LockerFrame,
+        crate::waypoints::LockerFrame,
+        bool,
+    )> {
+        let mut transports = Vec::new();
+        self.locker_waypoints.retain(|&(locker, chamber), active| {
+            let Some((frame, until)) = self.lockers.pickup_waypoint_frame(locker, chamber) else {
+                self.waypoints
+                    .set_locker_frame(active.id, active.frame, false);
+                Self::send_locker_waypoint(server, (locker, chamber), 0, now);
+                return false;
+            };
+            let moving = now < until;
+            transports.push((active.id, active.frame, frame, !moving));
+            active.frame = frame;
+            self.waypoints.set_locker_frame(active.id, frame, moving);
+            if !moving {
+                Self::send_locker_waypoint(server, (locker, chamber), 0, now);
+            }
+            moving
+        });
+        transports
     }
 
     /// A door opened: a Micro-HID pedestal behind it releases its Micro-HID.
@@ -2212,6 +2971,9 @@ impl Session {
         // item's `OnHolstered` on the server before the refresh; stop a transmitting headset first.
         self.holster_scp1576(conn, serial, players, world, server, now);
         let motion = self.drop_motion(conn, serial, &role, try_throw);
+        // `InventoryExtensions.ServerCreatePickup` uses the inventory owner's transform position
+        // even when a physics prototype is unavailable.
+        let spawn_position = role.position;
         let id = {
             let Some(inv) = &mut self.inventories else {
                 return true;
@@ -2219,7 +2981,7 @@ impl Session {
             self.searches.drop_item_with_motion(
                 conn,
                 serial,
-                add(role.position, [0.0, 0.25, 0.0]),
+                spawn_position,
                 motion,
                 inv,
                 players,
@@ -2287,7 +3049,11 @@ impl Session {
         );
         let mut motion = Motion::at(state.position, rotation);
         if throw {
-            let player_velocity = self.velocity(conn);
+            // GetVelocity reads FpcMotor.Velocity, not the last two distinct movement samples.
+            let player_velocity = self
+                .motors
+                .get(&conn)
+                .map_or([0.0; 3], movement::Motor::frame_velocity);
             let mass = inv
                 .pickup_weight(serial, *weight)
                 .unwrap_or_default()
@@ -2305,6 +3071,16 @@ impl Session {
             motion.angular_velocity = inv.drop_torque(item, rand::thread_rng().r#gen());
         }
         Some(motion)
+    }
+
+    fn blocks_item_search(&self, conn: ConnectionId) -> bool {
+        self.is_disarmed(conn)
+            || self.scp953_grappled(conn)
+            || self.scp953_inventory_blocked(conn)
+            || self.has_severed_hands(conn)
+            || self.scp3114_blocks_grab(conn)
+            || self.scp3114_strangle_victim(conn)
+            || self.marshmallow_blocks(conn, crate::marshmallow::interaction::GRAB_ITEMS)
     }
 
     pub fn on_search(
@@ -2335,12 +3111,7 @@ impl Session {
                 return true;
             }
         };
-        if self.is_disarmed(conn)
-            || self.has_severed_hands(conn)
-            || self.scp3114_blocks_grab(conn)
-            || self.scp3114_strangle_victim(conn)
-            || self.marshmallow_blocks(conn, crate::marshmallow::interaction::GRAB_ITEMS)
-        {
+        if self.blocks_item_search(conn) {
             self.searches.cancel(conn, world, server, now);
             self.admin_toys.cancel(conn, world, server, now);
             SearchMessage::invalidate(server, conn, request_id, now);
@@ -2481,7 +3252,7 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) -> Option<crate::admin_toys::Interact> {
-        if !self.can_interact(conn) || !self.fpc.contains_key(&conn) {
+        if !self.can_interact(conn) {
             return None;
         }
         let state = self.roles.get(&conn).copied()?;
@@ -2515,6 +3286,8 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) -> Option<String> {
+        self.lifecycle
+            .record(crate::resources::LifecycleEvent::ObjectDestroyed);
         let camera_sync_id = self
             .admin_toys
             .camera_toys()
@@ -2910,7 +3683,8 @@ impl Session {
         }
         // `Inventory.UserCode_CmdSelectItem`: `CmdSelectItem` is ignored while
         // `BlockedInteraction.OpenInventory` is active.
-        if self.marshmallow_blocks(conn, crate::marshmallow::interaction::OPEN_INVENTORY)
+        if self.scp3114_blocks_grab(conn)
+            || self.marshmallow_blocks(conn, crate::marshmallow::interaction::OPEN_INVENTORY)
             || self
                 .effects
                 .active(conn, Status::Strangled, self.simulation_now)
@@ -3045,6 +3819,9 @@ impl Session {
                 .active(conn, crate::effects::Effect::Invisible, self.simulation_now);
         let mut packets: HashMap<voice::Channel, Vec<u8>> = HashMap::new();
         for &target in &self.order {
+            #[cfg(feature = "profiling")]
+            let voice_check =
+                sl_profiling::begin(sl_profiling::Scope::new("voice_recipient_check", "voice"));
             if target == conn
                 || target == HOST_CONNECTION
                 || !server.is_ready(target)
@@ -3104,9 +3881,16 @@ impl Session {
             let Some(received) = role.receive(sent, &ctx) else {
                 continue;
             };
-            let packet = packets
-                .entry(received)
-                .or_insert_with(|| frame.pack(received));
+            #[cfg(feature = "profiling")]
+            drop(voice_check);
+            let packet = packets.entry(received).or_insert_with(|| {
+                #[cfg(feature = "profiling")]
+                let _packing = sl_profiling::begin(sl_profiling::Scope::new("voice_pack", "voice"));
+                frame.pack(received)
+            });
+            #[cfg(feature = "profiling")]
+            let _sending =
+                sl_profiling::begin(sl_profiling::Scope::new("voice_send_packed", "voice"));
             server.send_packed(target, packet, RELIABLE, now);
         }
         true
@@ -3143,6 +3927,17 @@ impl Session {
         payload: &[u8],
         server: &mut MirrorServer,
         now: f64,
+    ) -> bool {
+        self.on_usable_with_simulation(conn, payload, server, now, now)
+    }
+
+    pub fn on_usable_with_simulation(
+        &mut self,
+        conn: ConnectionId,
+        payload: &[u8],
+        server: &mut MirrorServer,
+        now: f64,
+        simulation_now: f64,
     ) -> bool {
         let role = self.roles.get(&conn).map_or(role::NONE, |r| r.role);
         // A disguised SCP-3114 carries items but cannot use them (ItemPrimaryAction);
@@ -3216,10 +4011,14 @@ impl Session {
                 item,
             )
         });
-        let transition = match self
-            .medicines
-            .request_with_speed(conn, payload, held, speed_mult, now)
-        {
+        let transition = match self.medicines.request_with_clocks(
+            conn,
+            payload,
+            held,
+            speed_mult,
+            now,
+            simulation_now,
+        ) {
             Ok(t) => t,
             Err(_) => return false,
         };
@@ -3254,6 +4053,7 @@ impl Session {
             .roles
             .iter()
             .filter(|(_, r)| crate::roles::is_human(r.role))
+            .filter(|(c, _)| !self.scp953_grappled(**c))
             .filter_map(|(&c, _)| Some((c, self.inventories.as_ref()?.current(c)?)))
             .collect();
         // AhpStat.Update: processes decay (or wait out their sustain) every frame.
@@ -3271,17 +4071,23 @@ impl Session {
                 }
             }
         }
-        for event in self
-            .medicines
-            .advance_with_simulation(&held, now, simulation_now)
-        {
+        let effects = &self.effects;
+        let events =
+            self.medicines
+                .advance_with_speeds(&held, now, simulation_now, |conn, item| {
+                    Some(f64::from(crate::scp1853::usable_speed_multiplier(
+                        effects.intensity(conn, Status::Scp1853),
+                        item,
+                    )))
+                });
+        for event in events {
             use crate::medicines::Event;
             let heal = match event {
                 Event::Activated(c, s, item) => {
                     if let Some(inv) = &mut self.inventories {
                         inv.use_lock(s, Some(true));
                     }
-                    self.effects.use_medicine(c, item, players, world);
+                    self.effects.use_medicine(c, item, now, players, world);
                     if Self::cola_effect(item).is_some() {
                         self.activate_cola(c, item, players, world);
                     } else if item == crate::inventory::item::ADRENALINE {
@@ -3499,7 +4305,7 @@ impl Session {
 
     /// `server_tickrate`: positions go out at this rate, between 10 and 60 per second.
     pub fn set_tickrate(&mut self, tickrate: u32) {
-        self.send_rate = 1.0 / tickrate.clamp(10, 60) as f64;
+        self.runtime.set_send_rate(tickrate);
     }
 
     /// Enables or disables the local diagnostic role trace. Off by default.
@@ -3627,7 +4433,7 @@ impl Session {
 
     /// The message id of `ScpSpawnPreferences.SpawnPreferences`.
     pub fn preferences_id(&self) -> u16 {
-        self.preferences_id
+        self.network.preferences_id
     }
 
     /// `ScpSpawnPreferences.OnMessageReceived`.
@@ -3643,7 +4449,7 @@ impl Session {
 
     /// The message id of a player's own movement.
     pub fn fpc_from_client_id(&self) -> u16 {
-        self.fpc_from_client_id
+        self.network.fpc_from_client_id
     }
 
     /// The server's copy of a player's movement sync state, for inspection and tests.
@@ -3654,13 +4460,63 @@ impl Session {
     /// `FpcFromClientMessage.ProcessMessage`: the player's own movement. With a motor the
     /// requested state and position wait for `update_movement`; the rotation applies now.
     pub fn on_fpc_from_client(&mut self, conn: ConnectionId, payload: &[u8]) -> bool {
+        self.on_fpc_from_client_at(conn, payload, None)
+    }
+
+    /// Also records owner-thread dispatch time when explicit per-player packet tracing is enabled.
+    pub fn on_fpc_from_client_at(
+        &mut self,
+        conn: ConnectionId,
+        payload: &[u8],
+        now: Option<f64>,
+    ) -> bool {
         let Some(state) = self.fpc.get_mut(&conn) else {
             return true;
         };
-        let Ok(data) = SyncData::read(&mut NetworkReader::new(payload)) else {
+        let Ok(mut data) = SyncData::read(&mut NetworkReader::new(payload)) else {
             return false;
         };
         if let Some(motor) = self.motors.get_mut(&conn) {
+            if let Some(raw) = data.position {
+                let previous = motor.received().unwrap_or(state.position).waypoint;
+                let mut next = raw;
+                if self.waypoints.is_movable(raw.waypoint) {
+                    let pos = self.waypoints.world(&raw);
+                    if self.waypoints.cabin_contains(raw.waypoint, pos) == Some(false) {
+                        // This last step is on the floor, not attached to the lift.
+                        // Store its world point in its actual frame before the lift leaves.
+                        next = self.waypoints.relative(pos);
+                        data.position = Some(next);
+                    }
+                }
+                let basis = if data.rotation.is_some() {
+                    raw.waypoint
+                } else {
+                    previous
+                };
+                if basis != next.waypoint
+                    && (self.waypoints.is_movable(basis)
+                        || self.waypoints.is_movable(next.waypoint))
+                {
+                    let (h, v) = data.rotation.unwrap_or((state.rot_h, state.rot_v));
+                    let yaw = self
+                        .waypoints
+                        .world_yaw(basis, f32::from(h) / 65535.0 * 360.0);
+                    data.rotation = Some((
+                        crate::roles::sync_horizontal(
+                            self.waypoints.relative_yaw(next.waypoint, yaw),
+                        ),
+                        v,
+                    ));
+                }
+            }
+            if movement::motor_packet_trace(conn) {
+                let ordinal = motor.next_trace_packet();
+                eprintln!(
+                    "motor packet trace conn={conn} dispatch_now={now:?} receive_ordinal={ordinal} wire_sequence=unavailable movement={} jump={} position={:?} rotation={:?}",
+                    data.movement_state, data.custom, data.position, data.rotation
+                );
+            }
             motor.receive(data.movement_state, data.position, data.custom);
             if let Some((h, v)) = data.rotation {
                 state.rot_h = h;
@@ -3683,11 +4539,17 @@ impl Session {
         let waypoint = self.waypoints.relative(position).waypoint;
         let movable = self.waypoints.is_movable(waypoint).then_some(waypoint);
         let h = self.history.entry(conn).or_default();
-        h.push_back(PositionSample {
+        let sample = PositionSample {
             time: now,
             position,
             waypoint: movable,
-        });
+        };
+        // Several accepted poses may share the same server update time.
+        if let Some(last) = h.back_mut().filter(|last| last.time == now) {
+            *last = sample;
+            return;
+        }
+        h.push_back(sample);
         while h
             .front()
             .is_some_and(|sample| sample.time < now - HISTORY_SECONDS)
@@ -3733,6 +4595,17 @@ impl Session {
         scale(sub(last.position, first.position), 1.0 / dt)
     }
 
+    /// `FpcMotor.Velocity` is updated on every server frame, including stationary frames.
+    /// Position history stores only movement, so an older sample must not give a stationary
+    /// corpse the velocity from an earlier frame.
+    fn ragdoll_velocity(&self, conn: ConnectionId) -> Vec3 {
+        let last_sample = self.history.get(&conn).and_then(|history| history.back());
+        match (last_sample, self.last_update) {
+            (Some(sample), Some(last_frame)) if sample.time >= last_frame => self.velocity(conn),
+            _ => [0.0; 3],
+        }
+    }
+
     fn sampled_velocity(&self, conn: ConnectionId, now: f64) -> Vec3 {
         // Average several FPC position deltas. A stopped player stops sending position changes.
         const SAMPLE_WINDOW: f64 = 0.1;
@@ -3762,6 +4635,9 @@ impl Session {
     }
 
     pub fn on_disconnected(&mut self, conn: ConnectionId, net_id: Option<u32>) {
+        self.scp953_snapshot_receivers.remove(&conn);
+        self.lifecycle
+            .record(crate::resources::LifecycleEvent::PlayerDisconnected);
         self.dummy_followers
             .retain(|dummy, target| *dummy != conn && *target != conn);
         self.forget_dummy_keys(conn);
@@ -3775,6 +4651,7 @@ impl Session {
         self.disarming.forget(conn);
         self.searches.forget(conn);
         self.admin_toys.forget(conn);
+        self.display_canvases.forget_connection(conn);
         self.sss_forget(conn);
         self.reset_candy(conn);
         self.cold.remove(&conn);
@@ -3786,19 +4663,12 @@ impl Session {
         self.scp1576.reset(conn);
         self.scp268.reset(conn);
         self.effects.forget(conn);
+        self.pocket_dimension.forget(conn);
         self.hume_shield.forget(conn);
-        self.scp_shield_regen_at.remove(&conn);
-        self.scp_shield_sent_max.remove(&conn);
+        self.shields.forget(conn);
         self.scp1853.reset(conn);
         self.friendly_fire.forget(conn);
-        if let Some(identity) = self.player_identities.remove(&conn)
-            && let Some(net_id) = net_id
-        {
-            if self.retired_identities.len() >= 4096 {
-                self.retired_identities.clear();
-            }
-            self.retired_identities.insert(net_id, identity);
-        }
+        self.player_meta.forget(conn, net_id);
         self.rooms.forget(conn);
         self.grenades.held.remove(&conn);
         self.voice.on_disconnected(conn);
@@ -3833,8 +4703,18 @@ impl Session {
         self.scp096.remove(&conn);
         self.scp096_shield_blocked.remove(&conn);
         self.scp106.remove(&conn);
-        self.scp939.remove(&conn);
-        self.scp939_cloud_ids.remove(&conn);
+        self.scp953_queue_gone_disconnect(conn, net_id);
+        self.scp953.remove(&conn);
+        self.detach_scp939_cloud(conn);
+        for state in self.scp939.values_mut() {
+            state.mimicry.forget(conn);
+            if let Some(cloud) = &mut state.cloud {
+                cloud.forget_player(conn);
+            }
+        }
+        for (_, cloud) in &mut self.detached_scp939_clouds {
+            cloud.forget_player(conn);
+        }
         self.resurrections.remove(&conn);
         self.cardiac_attacker.remove(&conn);
         self.corroding_attacker.remove(&conn);
@@ -3865,30 +4745,38 @@ impl Session {
             }
         }
         self.scp3114.remove(&conn);
+        self.scp3114_history.forget(conn);
+        self.scp953_queue_gone_disconnect(conn, net_id);
+        self.scp953.remove(&conn);
         self.scp1507.remove(&conn);
         self.pending_actions.retain(|(c, _)| *c != conn);
+        self.pending_scp049_actions.retain(|(c, _)| *c != conn);
+        self.scp079_pending_signal_loss.retain(|(c, _)| *c != conn);
+        self.motor_trace_last.remove(&conn);
+        for damaged in self.scp018_damaged.values_mut() {
+            damaged.remove(&conn);
+        }
+        self.scp018_damaged.retain(|_, damaged| !damaged.is_empty());
         self.pending_scp3114_actions.retain(|(c, _)| *c != conn);
         self.history.remove(&conn);
         self.hitbox_motion.remove(&conn);
         self.x_screen_edges.remove(&conn);
         self.nicknames.remove(&conn);
-        self.display_names.remove(&conn);
-        self.custom_infos.remove(&conn);
         self.scales.remove(&conn);
-        self.vc_privacy.remove(&conn);
         self.admin_flags.remove(&conn);
         self.mute_flags.remove(&conn);
         self.remove_intercom_override(conn);
         self.noclip_permitted.remove(&conn);
-        self.death_screens.remove(&conn);
         self.health.remove(&conn);
         self.pending_firearm_sync.retain(|c| *c != conn);
         self.fpc.remove(&conn);
         self.motors.remove(&conn);
         self.gravities.remove(&conn);
-        self.sent.retain(|(r, t), _| *r != conn && *t != conn);
+        self.sent.remove(&conn);
+        self.clear_sent_position(conn);
         self.roles.remove(&conn);
         self.role_started_at.remove(&conn);
+        self.pit_contacts.remove(&conn);
         self.previous_wave.remove(&conn);
         self.scp_damage_steps.remove(&conn);
         self.preferences.remove(&conn);
@@ -3899,28 +4787,42 @@ impl Session {
     }
 
     /// `ForceRoundStart` (the `forcestart` command).
-    pub fn force_start(&mut self, world: &mut World) -> bool {
+    pub fn force_start(&mut self, world: &mut World, now: f64) -> bool {
         match self.round.force_start() {
             Some(RoundEvent::Timer(t)) => {
-                self.set_timer(world, t);
+                self.set_timer(world, t, now);
                 true
             }
             _ => false,
         }
     }
 
-    fn set_timer(&mut self, world: &mut World, value: i16) {
+    fn set_timer(&mut self, world: &mut World, value: i16, now: f64) {
         let Some((net_id, template)) = &self.round_start else {
             return;
         };
+        let template = template.clone();
         if let Some(object) = world.get_mut(*net_id) {
             let _ = set_sync_var(
                 &self.schema,
-                template,
+                &template,
                 object,
                 ROUND_START,
                 "Timer",
                 json!(value),
+            );
+        }
+        // 15.0 `RoundStart.StartTimer`: the countdown start timestamp at Timer=-1.
+        if value == -1
+            && let Some(object) = world.get_mut(*net_id)
+        {
+            let _ = set_sync_var(
+                &self.schema,
+                &template,
+                object,
+                ROUND_START,
+                "RoundStartTimestamp",
+                json!(now),
             );
         }
     }
@@ -3935,6 +4837,21 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) -> Option<Log> {
+        self.send_locker_late_join(conn, server, now);
+        self.send_scp953_late_join(conn, players, server, now);
+        // 15.0 `SendElapsedTime` on player added.
+        if self.decontamination.is_some() {
+            let elapsed = self
+                .decontamination
+                .as_ref()
+                .and_then(|d| d.elapsed(now))
+                .unwrap_or(0.0) as f32;
+            let msg = pack(
+                message_id("LightContainmentZoneDecontamination.DecontaminationElapsedMessage"),
+                &elapsed.to_le_bytes(),
+            );
+            server.send_packed(conn, &msg, RELIABLE, now);
+        }
         self.send_wave_state(conn, server, None, now);
         // `SpectatableVisibilityManager.OnPlayerAdded`: the hidden players this client missed.
         self.send_hidden_spectatables(conn, players, server, now);
@@ -4284,10 +5201,16 @@ impl Session {
     pub fn wave_debug(&self, wave: Wave, now: f64) -> respawn::WaveDebug {
         let base_paused =
             self.waves.pause_time_left(wave, now) > 0.0 || self.waves.tokens(wave) <= 0;
-        let deadman_paused =
-            self.deadman.sequence_active() && !self.warhead.as_ref().is_some_and(|w| w.detonated());
-        self.waves
-            .debug(wave, self.order.len(), now, base_paused || deadman_paused)
+        self.waves.debug(
+            wave,
+            self.order.len(),
+            now,
+            base_paused || self.wave_deadman_paused(),
+        )
+    }
+
+    fn wave_deadman_paused(&self) -> bool {
+        self.deadman.sequence_active() && !self.warhead.as_ref().is_some_and(|w| w.detonated())
     }
 
     fn send_wave_state(
@@ -4439,7 +5362,11 @@ impl Session {
                     .then_some(*c)
             })
             .collect();
-        let event = self.waves.advance(now, !spectators.is_empty());
+        let event = self.waves.advance_with_deadman_pause(
+            now,
+            !spectators.is_empty(),
+            self.wave_deadman_paused(),
+        );
         let log = match event {
             Some(respawn::Event::Trigger(wave)) => {
                 self.deadman.on_wave_spawned(wave.is_mini());
@@ -4506,6 +5433,8 @@ impl Session {
                     now,
                 )
             {
+                self.lifecycle
+                    .record(crate::resources::LifecycleEvent::RoundEnded);
                 log = Some(format!("round finished: {winner:?}"));
             }
         }
@@ -4515,6 +5444,7 @@ impl Session {
             Some(round_end::Action::Dim) => (round_end::DIM, Vec::new()),
             Some(round_end::Action::Restart) => {
                 self.restart_requested = true;
+                self.note_round_restart_requested();
                 return log;
             }
             None => return log,
@@ -4546,12 +5476,26 @@ impl Session {
         now: f64,
         simulation_now: f64,
     ) {
-        let mut effect_ticks = std::mem::take(&mut self.effect_ticks_scratch);
+        let mut effect_ticks = std::mem::take(&mut self.runtime.effect_ticks_scratch);
         effect_ticks.clear();
         self.effects
             .take_ticks_into(simulation_now, &mut effect_ticks);
         for &(conn, effect, ticks) in &effect_ticks {
             match effect {
+                Status::PocketCorroding => {
+                    if !self.pocket_dimension.is_captive(conn) {
+                        self.effects
+                            .disable(conn, Status::PocketCorroding, players, world);
+                    }
+                }
+                Status::BarbedWire => {
+                    // `BarbedWire.OnTick`: a tenth of the max health, Bleeding translation.
+                    let Some(max) = self.health.get(&conn).map(|h| h.max_health) else {
+                        continue;
+                    };
+                    let handler = DamageHandler::universal(max / 10.0, translation::BLEEDING);
+                    self.deal_damage(conn, handler, None, players, world, server, now);
+                }
                 Status::Decontaminating => {
                     // Decontaminating.OnTick: a tenth of the max health, 5 more every tick.
                     let Some(max) = self.health.get(&conn).map(|h| h.max_health) else {
@@ -4675,7 +5619,7 @@ impl Session {
                 _ => {}
             }
         }
-        self.effect_ticks_scratch = effect_ticks;
+        self.runtime.effect_ticks_scratch = effect_ticks;
     }
 
     /// The frame update: role packs for players who just started, and the lobby.
@@ -4729,16 +5673,64 @@ impl Session {
         simulation_now: f64,
         simulation_dt: f64,
     ) -> Vec<Log> {
+        self.update_with_doors_and_los(
+            players,
+            world,
+            server,
+            ready_clients,
+            doors,
+            None,
+            now,
+            simulation_now,
+            simulation_dt,
+        )
+    }
+
+    /// Updates gameplay with an optional synchronous line-of-sight batch executor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_doors_and_los(
+        &mut self,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        ready_clients: &[(ConnectionId, String)],
+        doors: Option<&Doors>,
+        mut los: Option<&mut dyn LineOfSightBatch>,
+        now: f64,
+        simulation_now: f64,
+        simulation_dt: f64,
+    ) -> Vec<Log> {
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::GAMEPLAY);
         self.simulation_now = simulation_now;
-        let wall_dt = self
-            .last_update
-            .map_or(0.0, |previous| (now - previous).max(0.0)) as f32;
+        self.runtime.physics_events.clear();
+        let fixed_step = self
+            .physics
+            .as_ref()
+            .and_then(PhysicsWorld::dynamics)
+            .map_or(
+                crate::grenades::PHYSICS_STEP,
+                sl_physics::dynamics::Dynamics::fixed_step,
+            );
+        self.waypoints
+            .sample_toy_history(simulation_now, fixed_step);
         let mut logs = Vec::new();
+        #[cfg(feature = "profiling")]
+        let join_span = sl_profiling::begin(sl_profiling::scopes::GAMEPLAY_JOIN);
+        // Dummies have a PlayerHub but no Mirror recipient. Their server-side setup has
+        // already run; these two queues only prepare messages for the addressed client.
         for conn in std::mem::take(&mut self.pending_pack) {
+            if !server.has_connection(conn) {
+                continue;
+            }
             self.sync_deadman_to(conn, server, now);
             self.send_role_pack(conn, players, server, now);
+            self.send_mimic_points(conn, players, server, now);
         }
         for conn in std::mem::take(&mut self.pending_firearm_sync) {
+            if !server.has_connection(conn) {
+                continue;
+            }
             self.send_firearm_sync(conn, server, now);
             server.send_packed(conn, &self.disarming.snapshot(players), RELIABLE, now);
             if let Some(inv) = &self.inventories {
@@ -4750,12 +5742,24 @@ impl Session {
                 }
             }
         }
+        #[cfg(feature = "profiling")]
+        drop(join_span);
         self.facility
             .update(&self.schema, world, simulation_dt as f32);
         self.update_intercom(world, server, now);
-        self.update_workstations(world, wall_dt);
+        self.update_workstations(world, now);
         self.update_disarming(players, world, server, now);
         self.update_generators(world, server, now, simulation_dt as f32);
+        // The interaction blocker can change after the search promise was sent.
+        for &conn in &self.order {
+            if (self.searches.active_id(conn).is_some()
+                || self.admin_toys.active_id(conn).is_some())
+                && self.blocks_item_search(conn)
+            {
+                self.searches.cancel(conn, world, server, now);
+                self.admin_toys.cancel(conn, world, server, now);
+            }
+        }
         if let Some(inv) = &mut self.inventories {
             self.searches.update(
                 &self.roles,
@@ -4810,8 +5814,12 @@ impl Session {
         self.update_cold(players, world, server, doors, now, simulation_dt as f32);
         self.update_dummy_keys(players, now);
         self.update_dummy_role_keys(players, world, server, now);
+        #[cfg(feature = "profiling")]
+        let context_span = sl_profiling::begin(sl_profiling::scopes::FIREARM_CONTEXT);
         self.rebuild_firearm_context_scratch(now);
-        let contexts = &self.firearm_context_scratch;
+        #[cfg(feature = "profiling")]
+        drop(context_span);
+        let contexts = &self.runtime.firearm_context_scratch;
         if let Some(inv) = &mut self.inventories {
             inv.expire_single_use_keycards(simulation_dt as f32, players, world, server, now);
             inv.update_with_contexts(now, self.voice.radio_speakers(now), |c| {
@@ -4819,14 +5827,23 @@ impl Session {
             });
         }
         self.update_cola(players, world, server, now, simulation_now);
-        self.update_scp1853(players, world, simulation_now, simulation_dt as f32);
+        self.update_scp1853(
+            players,
+            world,
+            simulation_now,
+            simulation_dt as f32,
+            los.as_mut()
+                .map(|executor| &mut **executor as &mut dyn LineOfSightBatch),
+        );
         logs.extend(self.update_microhid(players, world, server, now, simulation_dt as f32));
         logs.extend(self.update_jailbird(players, world, server, now, simulation_dt as f32));
         logs.extend(self.update_marshmallow(players, world, server, now, simulation_dt as f32));
         logs.extend(self.update_scp1509(players, world, server, now, simulation_dt as f32));
         self.update_human_hume_shields(players, server, simulation_now, now, simulation_dt as f32);
         self.update_scp_hume_shields(players, server, now, simulation_dt as f32);
-        // PocketDimensionTeleport.OnTriggerEnter and PocketCorroding.OnTick.
+        // Scp106PocketItemManager.Update and PocketDimensionTeleport.OnTriggerEnter /
+        // PocketCorroding.OnTick.
+        self.update_pocket_item_lifecycle(world, server, now);
         self.update_pocket_dimension(players, world, server, now, doors);
         let wall_dt = self
             .last_update
@@ -4836,21 +5853,75 @@ impl Session {
         } else {
             1.0
         };
-        self.update_pickup_dynamics(world, server, now, simulation_dt);
-        self.update_grenades(players, world, server, now, simulation_scale);
-        logs.extend(self.process_firearms(players, world, server, now));
-        for conn in std::mem::take(&mut self.pending_stats) {
-            self.send_stats(conn, players, server, now);
-        }
-        // Door panels follow their animation before the movement sweeps run.
+        // Publish this frame's moving colliders to both physics worlds before running pickup
+        // contacts, projectile casts, or motors. Door animation has already advanced in the map.
         if let Some(doors) = doors {
             self.sync_door_physics(world, doors);
         }
-        // Locker flaps use the same clock and must be solid where they are before the sweeps.
         self.lockers.update(simulation_dt as f32);
+        // Animator state is now current. Move locker-owned pickups in that same frame, before
+        // contacts and the normal PickupStandardPhysics publication pass.
+        let locker_transports = self.update_locker_waypoints(server, now);
+        for (id, before, after, finished) in locker_transports {
+            self.searches.adopt_locker_pickups(
+                id,
+                before,
+                world,
+                self.physics
+                    .as_mut()
+                    .and_then(PhysicsWorld::dynamics_mut)
+                    .as_deref(),
+            );
+            self.searches.transport_locker_pickups(
+                id,
+                before,
+                after,
+                world,
+                self.physics.as_mut().and_then(PhysicsWorld::dynamics_mut),
+            );
+            if finished {
+                self.searches.adopt_locker_pickups(
+                    id,
+                    after,
+                    world,
+                    self.physics
+                        .as_mut()
+                        .and_then(PhysicsWorld::dynamics_mut)
+                        .as_deref(),
+                );
+                self.searches.revalidate_locker_pickups(
+                    id,
+                    after,
+                    world,
+                    self.physics.as_mut().and_then(PhysicsWorld::dynamics_mut),
+                );
+            }
+        }
         self.sync_locker_physics();
-        // The OH-58D's Animator advances on Unity's scaled `Time.deltaTime`, like the motor.
         self.sync_chopper_physics(simulation_dt.max(0.0) as f32);
+        #[cfg(feature = "profiling")]
+        let pickup_span = sl_profiling::begin(sl_profiling::scopes::PICKUP_DYNAMICS);
+        self.update_pickup_dynamics(world, server, now, simulation_dt);
+        self.simulate_scp953(simulation_dt);
+        self.publish_scp939_pickup_ripples(players, server);
+        #[cfg(feature = "profiling")]
+        drop(pickup_span);
+        #[cfg(feature = "profiling")]
+        let projectile_span = sl_profiling::begin(sl_profiling::scopes::PROJECTILES);
+        self.update_grenades_prepared(
+            players,
+            world,
+            server,
+            now,
+            simulation_scale,
+            los.as_mut()
+                .map(|executor| &mut **executor as &mut dyn GameplayPreparation),
+        );
+        #[cfg(feature = "profiling")]
+        drop(projectile_span);
+        for conn in std::mem::take(&mut self.pending_stats) {
+            self.send_stats(conn, players, server, now);
+        }
         let dt = self.last_update.map_or(0.0, |t| (now - t).max(0.0)) as f32;
         // `FpcMotor` moves with `Time.deltaTime`, not wall time. `IdleMode` scales Unity time
         // to 0.01x, so wall time here would run the motor, gravity and stamina 100x too fast
@@ -4858,8 +5929,22 @@ impl Session {
         let motor_dt = simulation_dt.max(0.0) as f32;
         // `PlayerFollower.Update` uses the same scaled `Time.deltaTime` as the motor.
         self.update_dummy_followers(server, motor_dt, now);
-        self.update_movement(players, world, server, motor_dt, now);
-        self.update_hitbox_motion(now);
+        self.update_movement_with_preparation(
+            players,
+            world,
+            server,
+            motor_dt,
+            now,
+            los.as_mut()
+                .map(|executor| &mut **executor as &mut dyn GameplayPreparation),
+        );
+        self.publish_scp939_footstep_ripples(players, server);
+        self.update_hitbox_motion(
+            now,
+            los.as_mut()
+                .map(|executor| &mut **executor as &mut dyn LineOfSightBatch),
+        );
+        logs.extend(self.process_firearms(players, world, server, now));
         // SCP-3114's subroutines run every frame (the strangle damage is per-frame).
         logs.extend(self.update_scp3114(players, world, server, now, dt));
         logs.extend(self.update_scp1507(players, world, server, now, dt));
@@ -4868,7 +5953,7 @@ impl Session {
             logs.push(l);
         }
         logs.extend(self.update_seasonal_objects(players, world, server, now, dt));
-        let tick = self.distribute_positions(players, server, ready_clients, now);
+        let tick = self.distribute_positions(players, server, ready_clients, now, los);
         for (owner, a) in std::mem::take(&mut self.pending_actions) {
             logs.extend(self.run_action(owner, a, players, world, server, now));
         }
@@ -4885,16 +5970,18 @@ impl Session {
             logs.extend(self.update_scp096(players, world, server, now, dt));
             logs.extend(self.update_scp106(players, world, server, doors, now, dt));
             logs.extend(self.update_scp939(players, world, server, now, dt));
+            logs.extend(self.update_scp953(players, world, server, now, dt));
             logs.extend(self.update_tantrums(players, world, server, now, dt));
             logs.extend(self.update_escapes(players, world, server, ready_clients, now));
         }
+        self.update_detached_scp939_clouds(players, world, server, now);
         logs.extend(self.update_scp079(players, world, server, doors, now, simulation_dt as f32));
         // `TeslaGateController.FixedUpdate` reads the roles' current positions and special
         // states (SCP-079's camera, SCP-106's sinkhole), which are refreshed above.
         self.update_tesla(players, world, server, now, simulation_dt as f32);
         for event in self.round.update(now, ready_clients.len()) {
             match event {
-                RoundEvent::Timer(t) => self.set_timer(world, t),
+                RoundEvent::Timer(t) => self.set_timer(world, t, now),
                 RoundEvent::Started => {
                     logs.extend(self.start_round(players, world, server, ready_clients, now))
                 }
@@ -4915,40 +6002,100 @@ impl Session {
         server: &mut MirrorServer,
         ready_clients: &[(ConnectionId, String)],
         now: f64,
+        preparation: Option<&mut dyn LineOfSightBatch>,
     ) -> bool {
         let dt = self.last_update.map_or(0.0, |t| now - t);
         self.last_update = Some(now);
-        self.send_cooldown += dt;
-        if self.send_cooldown < self.send_rate {
+        self.runtime.send_cooldown += dt;
+        if self.runtime.send_cooldown < self.runtime.send_rate {
             return false;
         }
-        self.send_cooldown -= self.send_rate;
-        for &(receiver, _) in ready_clients {
-            self.position_entries.clear();
-            for &target in &self.order {
-                if target == HOST_CONNECTION || target == receiver {
-                    continue;
-                }
-                let (Some(state), Some(handle)) = (self.fpc.get(&target), players.get(target))
-                else {
-                    continue;
-                };
-                let prev = self
-                    .sent
-                    .insert((receiver, target), *state)
-                    .unwrap_or_default();
-                self.position_entries
-                    .push((handle.player_id, SyncData::delta(&prev, state)));
+        self.runtime.send_cooldown -= self.runtime.send_rate;
+        if ready_clients.is_empty() {
+            return true;
+        }
+        #[cfg(feature = "profiling")]
+        let _span = sl_profiling::begin(sl_profiling::scopes::FPC_DISTRIBUTION);
+        let targets = &mut self.runtime.position_targets;
+        targets.clear();
+        targets.extend(self.order.iter().copied().filter_map(|conn| {
+            if conn == HOST_CONNECTION {
+                return None;
             }
-            self.position_writer.clear();
-            write_positions(&mut self.position_writer, &self.position_entries);
-            self.position_packet.clear();
-            self.position_packet
-                .write_u16(self.fpc_position_id)
-                .write_bytes(self.position_writer.as_bytes());
-            server.send_packed(receiver, self.position_packet.as_bytes(), RELIABLE, now);
+            Some((conn, players.get(conn)?.player_id, *self.fpc.get(&conn)?))
+        }));
+        if let Some(preparation) = preparation.filter(|executor| {
+            // A bounded staging area. Larger games use the same immediate owner path.
+            ready_clients.len() <= 128
+                && targets.len() <= 128
+                && executor.parallel_positions(ready_clients.len(), targets.len())
+        }) {
+            let packets = &mut self.runtime.position_batches;
+            packets.resize_with(ready_clients.len(), crate::fpc::PositionPacket::new);
+            for (ordinal, ((receiver, _), packet)) in
+                ready_clients.iter().zip(packets.iter_mut()).enumerate()
+            {
+                Self::prepare_position_packet(
+                    &mut self.sent,
+                    *receiver,
+                    targets,
+                    packet.reset(self.network.fpc_position_id, ordinal),
+                );
+            }
+            preparation.encode_positions(packets);
+            if packets
+                .iter()
+                .enumerate()
+                .any(|(ordinal, packet)| ordinal != packet.ordinal())
+            {
+                packets.sort_unstable_by_key(crate::fpc::PositionPacket::ordinal);
+            }
+            for ((receiver, _), packet) in ready_clients.iter().zip(packets) {
+                server.send_packed(*receiver, packet.bytes(), RELIABLE, now);
+            }
+        } else {
+            for &(receiver, _) in ready_clients {
+                let packet = &mut self.runtime.position_packet;
+                Self::prepare_position_packet(
+                    &mut self.sent,
+                    receiver,
+                    targets,
+                    packet.reset(self.network.fpc_position_id, 0),
+                );
+                server.send_packed(receiver, packet.bytes(), RELIABLE, now);
+            }
         }
         true
+    }
+
+    fn prepare_position_packet(
+        sent: &mut PositionHistory,
+        receiver: ConnectionId,
+        targets: &[(ConnectionId, i32, FpcState)],
+        entries: &mut Vec<(i32, SyncData)>,
+    ) {
+        let history = sent.entry(receiver).or_default();
+        // Reserve new target entries together when a recipient first sees a large roster.
+        // HashMap::reserve counts from len, and the receiver is never inserted.
+        if history.capacity() < targets.len() {
+            let additional = targets
+                .iter()
+                .filter(|(target, _, _)| *target != receiver && !history.contains_key(target))
+                .count();
+            history.reserve(additional);
+        }
+        for &(target, player_id, state) in targets {
+            if target != receiver {
+                let previous = history.insert(target, state).unwrap_or_default();
+                entries.push((player_id, SyncData::delta(&previous, &state)));
+            }
+        }
+    }
+
+    fn clear_sent_position(&mut self, conn: ConnectionId) {
+        for history in self.sent.values_mut() {
+            history.remove(&conn);
+        }
     }
 
     fn start_round(
@@ -5066,21 +6213,31 @@ impl Session {
         reason: &'static str,
     ) {
         self.change_role_inner(
-            conn, r, players, world, server, now, rng, false, true, true, source, reason,
+            conn,
+            r,
+            players,
+            world,
+            server,
+            now,
+            rng,
+            false,
+            crate::roles::spawn_flags::ALL,
+            source,
+            reason,
         );
     }
 
-    /// `ServerSetRole` with explicit `RoleSpawnFlags` (`use_spawnpoint`, `assign_inventory`), e.g.
-    /// `RoleSpawnFlags.None` (`false, false`) for `Scp1509Item` resurrection.
+    /// `ServerSetRole` with explicit `RoleSpawnFlags` (the `(byte)RoleSpawnFlags` value,
+    /// e.g. `RoleSpawnFlags.None` for `Scp1509Item` resurrection).
     ///
     /// Compatibility wrapper for tests; production call sites pass a `role_trace` context.
+    #[doc(hidden)]
     #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) fn set_role_with_flags(
+    pub fn set_role_with_flags(
         &mut self,
         conn: ConnectionId,
         r: i8,
-        use_spawnpoint: bool,
-        assign_inventory: bool,
+        spawn_flags: u8,
         players: &Players,
         world: &mut World,
         server: &mut MirrorServer,
@@ -5090,8 +6247,7 @@ impl Session {
         self.set_role_with_flags_and_context(
             conn,
             r,
-            use_spawnpoint,
-            assign_inventory,
+            spawn_flags,
             players,
             world,
             server,
@@ -5108,8 +6264,7 @@ impl Session {
         &mut self,
         conn: ConnectionId,
         r: i8,
-        use_spawnpoint: bool,
-        assign_inventory: bool,
+        spawn_flags: u8,
         players: &Players,
         world: &mut World,
         server: &mut MirrorServer,
@@ -5127,8 +6282,7 @@ impl Session {
             now,
             rng,
             false,
-            use_spawnpoint,
-            assign_inventory,
+            spawn_flags,
             source,
             reason,
         );
@@ -5155,8 +6309,7 @@ impl Session {
             now,
             rng,
             keep_escaped_items,
-            true,
-            true,
+            crate::roles::spawn_flags::ALL,
             "escape",
             "scenario",
         );
@@ -5173,11 +6326,19 @@ impl Session {
         now: f64,
         rng: &mut impl Rng,
         keep_escaped_items: bool,
-        use_spawnpoint: bool,
-        assign_inventory: bool,
+        spawn_flags: u8,
         source: &'static str,
         reason: &'static str,
     ) {
+        // `RoleSpawnpointManager.SetPosition` / `InventoryItemProvider.RoleChanged`:
+        // each named bit gates exactly one effect, independently of the others.
+        let use_spawnpoint = spawn_flags & crate::roles::spawn_flags::USE_SPAWNPOINT != 0;
+        let assign_inventory = spawn_flags & crate::roles::spawn_flags::ASSIGN_INVENTORY != 0;
+        self.lifecycle
+            .record(crate::resources::LifecycleEvent::RoleChanged);
+        // A role change replaces the player's authoritative state; work prepared
+        // against the previous role must be rejected at commit.
+        self.player_meta.touch(conn);
         self.facility.forget(conn);
         self.forget_dummy_keys(conn);
         self.disarming.release(conn);
@@ -5195,11 +6356,13 @@ impl Session {
         // effect survives becoming a flamingo but is cleared on every other role change.
         let keep = crate::roles::is_flamingo(r).then_some(Status::BecomingFlamingo);
         self.effects.reset(conn, players, world, keep);
+        self.pit_contacts.remove(&conn);
+        self.pocket_dimension.forget(conn);
+        self.rooms.forget(conn);
         self.sugar_high.remove(&conn);
         self.scp1509_save_at.remove(&conn);
         self.hume_shield.reset(conn);
-        self.scp_shield_regen_at.remove(&conn);
-        self.scp_shield_sent_max.remove(&conn);
+        self.shields.forget(conn);
         self.scp1853.reset(conn);
         // PlayerRoleManager.OnRoleChanged: a strangle hold on this player ends.
         if let Some(p) = self.scp3114_params.clone() {
@@ -5226,8 +6389,13 @@ impl Session {
             self.previous_wave.remove(&conn);
         }
         self.scp_damage_steps.remove(&conn);
-        let prev_role = self.roles.get(&conn).map_or(role::NONE, |s| s.role);
-        let prev = self.roles.get(&conn).copied().unwrap_or_default();
+        let prev = self.role_with_live_yaw(conn);
+        let prev_role = prev.role;
+        // `FirstPersonMovementModule.OnRoleDisabled` shuts down the old role's Noclip;
+        // the separate permission to toggle it remains until explicitly revoked.
+        if self.fpc.contains_key(&conn) {
+            self.set_admin_flag(conn, admin::admin_flag::NOCLIP, false, players, server, now);
+        }
         // Record before the role map is replaced: the trace needs the old role and whether that
         // old role was a spectator waiting for a wave. No tokens, IPs or Steam ids are stored.
         let handle = players.get(conn);
@@ -5261,9 +6429,30 @@ impl Session {
         let mut state = PlayerRole {
             role: r,
             unit_name_id: self.unit_names.current_id(),
-            ..self.roles.get(&conn).copied().unwrap_or_default()
+            spawn_flags,
+            ..prev
         };
-        if use_spawnpoint && let Some((position, yaw)) = self.spawnpoints.get(r as i32, rng) {
+        // RoleSpawnpointManager asks the handler before testing UseSpawnpoint.
+        // SCP-953 therefore chooses its start disguise even when it must stay put.
+        let scp953_spawn_disguise = if r == role::SCP_953 {
+            self.scp953_params.as_ref().and_then(|p| {
+                let defaults = p.default_disguises();
+                defaults.choose(rng).copied()
+            })
+        } else {
+            None
+        };
+        let spawn_role = scp953_spawn_disguise
+            .and_then(|i| {
+                self.scp953_params
+                    .as_ref()
+                    .and_then(|p| p.disguise(i))
+                    .map(|d| d.target_role as i8)
+            })
+            .unwrap_or(r);
+        if use_spawnpoint
+            && let Some((position, yaw)) = self.spawnpoints.get(spawn_role as i32, rng)
+        {
             state.position = position;
             state.yaw = yaw;
         }
@@ -5328,7 +6517,7 @@ impl Session {
             self.scp106
                 .insert(conn, crate::scp106::Scp106::spawn(p, position));
         }
-        self.scp939.remove(&conn);
+        self.detach_scp939_cloud(conn);
         if r == role::SCP_939 && self.scp939_params.is_some() {
             self.scp939.insert(conn, crate::scp939::Scp939::spawn(now));
         }
@@ -5364,6 +6553,16 @@ impl Session {
                 now,
             );
         }
+        self.scp953_queue_gone(conn, players);
+        self.scp953.remove(&conn);
+        if r == role::SCP_953
+            && let Some(p) = &self.scp953_params
+        {
+            let mut state953 =
+                crate::scp953::Scp953::spawn(now, scp953_spawn_disguise.unwrap_or(p.reveal_index));
+            state953.init_unlocks(p);
+            self.scp953.insert(conn, state953);
+        }
         self.scp1507.remove(&conn);
         if crate::roles::is_flamingo(r) && self.scp1507_params.is_some() {
             let revived = state.spawn_reason == crate::roles::change_reason::REVIVED;
@@ -5375,7 +6574,7 @@ impl Session {
         if state.is_alive() {
             self.record_position(conn, state.position, now);
         }
-        let death_screen = self.death_screens.remove(&conn);
+        let death_screen = self.player_meta.death_screens.remove(&conn);
         match self.spawn_health(&state) {
             Some(mut h) => {
                 // `ZombieRole.SpawnObject` sets HsCurrent = 0; the shield regenerates only near
@@ -5396,16 +6595,26 @@ impl Session {
         // The movement module of the new role, at the spawnpoint; what others were sent about the
         // old one is forgotten (ResetPlayer). SCP-079 has no first person body: its hub parks
         // at y 6000 (Scp079Role.SpawnObject) and the client renders through its camera.
-        self.sent.retain(|(_, t), _| *t != conn);
+        self.clear_sent_position(conn);
         if state.is_alive() && crate::roles::is_fpc(r) {
             let relative = self.waypoints.relative(state.position);
+            // `RoleSpawnpointManager.SetPosition` applies the spawnpoint's position
+            // and horizontal rotation only with `UseSpawnpoint`; the fresh movement
+            // module's vertical starts at 0 (`FpcMouseLook` constructor). Without
+            // the flag the player stays put, so the previously synced pitch is
+            // preserved into the new module (the next FPC sync carries it onward).
+            let rot_v = if use_spawnpoint {
+                // CurrentVertical 0: InverseLerp(-88, 88, 0) * 65535, rounded.
+                32768
+            } else {
+                self.fpc.get(&conn).map_or(32768, |f| f.rot_v)
+            };
             let fpc = FpcState {
                 position: relative,
                 rot_h: crate::roles::sync_horizontal(
                     self.waypoints.relative_yaw(relative.waypoint, state.yaw),
                 ),
-                // CurrentVertical 0: InverseLerp(-88, 88, 0) * 65535, rounded.
-                rot_v: 32768,
+                rot_v,
                 ..Default::default()
             };
             self.fpc.insert(conn, fpc);
@@ -5414,9 +6623,9 @@ impl Session {
             if let Some(physics) = self.physics.as_ref()
                 && let Some(stats) = self.spawnpoints.stats(r as i32)
                 && let Some(mask) = physics
-                    .layers
+                    .layers()
                     .index("Player")
-                    .map(|l| physics.layers.colliding_with(l))
+                    .map(|l| physics.layers().colliding_with(l))
             {
                 let half = (stats.height / 2.0 - stats.radius).max(0.0);
                 let origin = [
@@ -5431,6 +6640,9 @@ impl Session {
                     .is_some();
                 motor.probe_ground(grounded);
             }
+            if r == role::SCP_953 {
+                motor.set_stamina_use_rate(self.config.stamina.use_rate);
+            }
             self.motors.insert(conn, motor);
         } else {
             self.fpc.remove(&conn);
@@ -5444,28 +6656,19 @@ impl Session {
                 continue;
             }
             let mut w = NetworkWriter::new();
-            match &death_screen {
-                // SpectatorRole.WritePrivateSpawnData with the damage handler of the death.
-                Some(screen) if receiver == conn && state.role == role::SPECTATOR => {
-                    w.write_u32(target.net_id)
-                        .write_i8(state.role)
-                        .write_bytes(screen);
-                }
-                _ => {
-                    write_role_sync(
-                        &mut w,
-                        target.net_id,
-                        &state,
-                        receiver == conn,
-                        self.gameplay_data(receiver),
-                        &self.waypoints,
-                        self.zombie_health.get(&conn).copied(),
-                    );
-                }
-            }
+            write_role_sync_with_screen(
+                &mut w,
+                target.net_id,
+                &state,
+                receiver == conn,
+                self.gameplay_data(receiver),
+                &self.waypoints,
+                self.zombie_health.get(&conn).copied(),
+                death_screen.as_deref(),
+            );
             server.send_packed(
                 receiver,
-                &pack(self.role_sync_id, w.as_bytes()),
+                &pack(self.network.role_sync_id, w.as_bytes()),
                 RELIABLE,
                 now,
             );
@@ -5501,6 +6704,40 @@ impl Session {
                 );
             }
         }
+        // SCP-953 spawns disguised: grant the disguise role's loadout on top of the
+        // (empty) SCP loadout and broadcast the disguise. The disguise sync always
+        // runs, but its inventory effects honor `RoleSpawnFlags.AssignInventory`:
+        // without it the player's items and reserve ammo stay exactly as they were.
+        if r == role::SCP_953
+            && let Some(p) = self.scp953_params.clone()
+            && let Some(mut s) = self.scp953.remove(&conn)
+            && s.spawn_loadout_pending
+        {
+            s.spawn_loadout_pending = false;
+            let index = s.disguise;
+            let mut out = Vec::new();
+            s.apply_disguise_resolved(
+                &p,
+                index,
+                crate::scp953::disguise_request::NORMAL,
+                None,
+                true,
+                now,
+                &mut out,
+            );
+            self.scp953.insert(conn, s);
+            for a in out {
+                let inventory_effect = matches!(
+                    a,
+                    crate::scp953::Action::GrantLoadout(_)
+                        | crate::scp953::Action::DropSelfInventory
+                );
+                if inventory_effect && !assign_inventory {
+                    continue;
+                }
+                self.run_scp953_action(conn, a, players, world, server, now);
+            }
+        }
         // Without `RoleSpawnFlags.AssignInventory`, `InventoryItemProvider.RoleChanged` returns
         // before touching either the items or the reserve ammo: they stay exactly as they were.
         // `ReserveAmmoSync.PlayerRoleManager.OnServerRoleSet`: a non-alive role gets the reserve
@@ -5512,6 +6749,29 @@ impl Session {
         // (who may receive them is decided then, once every role of the round is set).
         if !self.pending_stats.contains(&conn) {
             self.pending_stats.push(conn);
+        }
+        // PocketCorroding.OnRoleChanged: an FPC role already in Pocket is enabled
+        // at intensity 106 without moving it back to the chamber entrance.
+        if crate::roles::is_fpc(r)
+            && self
+                .rooms
+                .room_at(state.position, self.physics.as_ref())
+                .and_then(|room| self.rooms.room_name(room))
+                == Some(crate::zones::room_name::POCKET)
+        {
+            self.pocket_dimension
+                .capture(conn, state.position, self.simulation_now);
+            self.rooms
+                .track(conn, state.position, self.physics.as_ref());
+            self.effects.set_state(
+                conn,
+                Status::PocketCorroding,
+                106,
+                0.0,
+                self.simulation_now,
+                players,
+                world,
+            );
         }
         // Scp3114InitialRagdollSpawner.OnServerRoleSet: the first SCP-3114 of the round
         // spawns the two starting ragdolls in its containment chamber.
@@ -5556,19 +6816,38 @@ impl Session {
         if let Some((serial, _)) = self.inventories.as_ref().and_then(|inv| inv.current(conn)) {
             self.holster_scp1576(conn, serial, players, world, server, now);
         }
-        let Some(inv) = &mut self.inventories else {
-            return Vec::new();
-        };
         if !position.iter().all(|v| v.is_finite()) {
             return Vec::new();
         }
-        inv.items(conn)
+        let Some(inv) = &self.inventories else {
+            return Vec::new();
+        };
+        // `ServerDropEverything` calls the same `ServerDropItem` as an ordinary non-throw.
+        let mut state = self.roles.get(&conn).copied();
+        if let Some(state) = &mut state {
+            state.position = position;
+        }
+        let drops: Vec<_> = inv
+            .items(conn)
             .into_iter()
-            .filter_map(|(serial, _)| {
-                self.searches.drop_item(
+            .map(|(serial, _)| {
+                let motion = state
+                    .as_ref()
+                    .and_then(|state| self.drop_motion(conn, serial, state, false));
+                (serial, motion)
+            })
+            .collect();
+        let Some(inv) = &mut self.inventories else {
+            return Vec::new();
+        };
+        drops
+            .into_iter()
+            .filter_map(|(serial, motion)| {
+                self.searches.drop_item_with_motion(
                     conn,
                     serial,
-                    add(position, [0.0, 0.25, 0.0]),
+                    position,
+                    motion,
                     inv,
                     players,
                     world,
@@ -5621,6 +6900,10 @@ impl Session {
         if msg.index == 0 || state.role != msg.role {
             return Ok(Vec::new());
         }
+        // `Grappled` blocks all interactions for the victim.
+        if self.scp953_grappled(conn) {
+            return Ok(Vec::new());
+        }
         if state.role == crate::scp3114::ROLE {
             return self.on_scp3114_subroutine(
                 conn,
@@ -5656,6 +6939,10 @@ impl Session {
             self.on_scp106_subroutine(conn, &msg, players, world, server, now)
         } else if state.role == role::SCP_939 {
             self.on_scp939_subroutine(conn, &msg, players, world, server, now)
+        } else if state.role == role::SCP_953 {
+            self.on_scp953_subroutine(conn, &msg, players, world, server, now)
+        } else if state.role == role::DRIVABLE_CHAOS_CAR {
+            self.on_chaoscar_subroutine(conn, &msg, players, server, now)
         } else {
             let (Some(p), Some(mut s)) = (self.scp173_params.clone(), self.scp173.remove(&conn))
             else {
@@ -5692,6 +6979,39 @@ impl Session {
             );
         }
         result
+    }
+
+    /// `ChaosCarSynchronizer.ServerProcessCmd`: validate the frame and rebroadcast
+    /// it unchanged to every observer (`ServerSendRpc(toAll: true)`).
+    fn on_chaoscar_subroutine(
+        &mut self,
+        conn: ConnectionId,
+        msg: &SubroutineMessage,
+        players: &Players,
+        server: &mut MirrorServer,
+        now: f64,
+    ) -> Result<Vec<Log>, ReadError> {
+        let Some(p) = self.chaoscar_params else {
+            return Ok(Vec::new());
+        };
+        let payload = if msg.index == p.synchronizer {
+            crate::chaoscar::validate_frame(&msg.payload)?;
+            msg.payload.clone()
+        } else if msg.index == p.settings {
+            crate::chaoscar::settings_rpc(&msg.payload)?
+        } else {
+            return Ok(Vec::new());
+        };
+        self.send_subroutine(
+            conn,
+            msg.index,
+            payload,
+            &Recipients::All,
+            players,
+            server,
+            now,
+        );
+        Ok(Vec::new())
     }
 
     /// The SCP-079 branch of `SubroutineMessage.ServerApplyTrigger`.
@@ -5773,6 +7093,13 @@ impl Session {
             });
         }
         out
+    }
+
+    // Movement stores look samples in FpcState, not in the role's spawn snapshot.
+    fn role_with_live_yaw(&self, conn: ConnectionId) -> PlayerRole {
+        let mut role = self.roles.get(&conn).copied().unwrap_or_default();
+        role.yaw = self.view_yaw(conn, role.yaw);
+        role
     }
 
     /// The player's look yaw in world space. `FpcMouseLook.GetSyncValues` encodes the
@@ -5867,7 +7194,7 @@ impl Session {
         };
         let mut w = NetworkWriter::new();
         msg.write(&mut w);
-        let packed = pack(self.subroutine_id, w.as_bytes());
+        let packed = pack(self.network.subroutine_id, w.as_bytes());
         for &receiver in &self.order {
             if receiver == HOST_CONNECTION {
                 continue;
@@ -5908,7 +7235,12 @@ impl Session {
             Action::Hitmarker => {
                 let mut w = NetworkWriter::new();
                 write_hitmarker(&mut w, 1.0);
-                server.send_packed(owner, &pack(self.hitmarker_id, w.as_bytes()), RELIABLE, now);
+                server.send_packed(
+                    owner,
+                    &pack(self.network.hitmarker_id, w.as_bytes()),
+                    RELIABLE,
+                    now,
+                );
                 Vec::new()
             }
             Action::Kill(victim) => {
@@ -5941,6 +7273,24 @@ impl Session {
                     Vec::new()
                 }
             }
+            Action::BreakWindowsNear { position, radius } => {
+                let attacker_is_scp = self
+                    .roles
+                    .get(&owner)
+                    .is_some_and(|state| is_scp(state.role));
+                let broken = self.windows.damage_near(
+                    position,
+                    radius,
+                    attacker_is_scp,
+                    Some(owner),
+                    &self.schema,
+                    world,
+                    self.physics.as_mut(),
+                );
+                vec![format!(
+                    "SCP-173 (connection {owner}) broke {broken} window(s) while blinking"
+                )]
+            }
             Action::Tantrum(position) => {
                 self.spawn_tantrum(position, None, tantrum::SOURCE_OFFSET, world, server, now);
                 vec![format!("SCP-173 (connection {owner}) left a tantrum")]
@@ -5955,6 +7305,7 @@ impl Session {
             player_id: handle.player_id,
             nickname: self.nicknames.get(&conn).cloned().unwrap_or_default(),
             role: self.roles.get(&conn)?.role,
+            unit_name_id: self.roles.get(&conn)?.unit_name_id,
         })
     }
 
@@ -5973,8 +7324,8 @@ impl Session {
     }
 
     /// `CassieScpTerminationAnnouncement.AnnounceScpTermination`: only an SCP (zombies excluded)
-    /// or the last remaining flamingo makes a termination announcement, and only when the death
-    /// handler overrides `CassieDeathAnnouncement` with a non-empty line.
+    /// or the last remaining flamingo makes a termination announcement, provided the death
+    /// handler supplies a non-empty `CassieDeathAnnouncement`.
     fn announce_scp_termination(&mut self, role: i8, kill: &DamageHandler) {
         let scp = crate::roles::team_of(role) == team::SCPS && role != role::SCP_049_2;
         let flamingo =
@@ -5982,11 +7333,58 @@ impl Session {
         if !scp && !flamingo {
             return;
         }
+        // The native footprint snapshots the unit ID at attack time. Looking at the
+        // attacker's current role here would select the wrong wave after a role change.
+        if kill.has_cassie_attacker_handler()
+            && let Some(attacker) = &kill.attacker
+            && crate::roles::team_of(attacker.role) == team::FOUNDATION_FORCES
+        {
+            let unit = self
+                .unit_names
+                .name_at(attacker.unit_name_id)
+                .unwrap_or_default();
+            let translated = respawn::unit_name_for_cassie(&unit);
+            let announcement = format!("CONTAINEDSUCCESSFULLY CONTAINMENTUNIT {translated}");
+            self.cassie
+                .enqueue(crate::cassie::Announcement::scp_termination(
+                    role,
+                    &announcement,
+                    vec![Part {
+                        kind: ty::CONTAIN_UNIT,
+                        data: vec![unit],
+                    }],
+                ));
+            return;
+        }
+        if kill.has_cassie_attacker_handler()
+            && let Some(attacker) = &kill.attacker
+            && crate::roles::team_of(attacker.role) == team::SCPS
+        {
+            let (number, spaced) = crate::roles::cassie_scp_number(attacker.role);
+            let announcement = format!("TERMINATED BY SCP {spaced}");
+            self.cassie
+                .enqueue(crate::cassie::Announcement::scp_termination(
+                    role,
+                    &announcement,
+                    vec![Part {
+                        kind: ty::TERMINATED_BY_SCP,
+                        data: vec![number.to_owned()],
+                    }],
+                ));
+            return;
+        }
         let Some((announcement, subtitles)) = (match &kill.kind {
             Kind::Marshmallow => Some((
                 cassie_death::MARSHMALLOW_ANNOUNCEMENT,
                 vec![Part {
                     kind: ty::TERMINATED_BY_MARSHMALLOW_MAN,
+                    data: Vec::new(),
+                }],
+            )),
+            Kind::Warhead => Some((
+                cassie_death::WARHEAD_ANNOUNCEMENT,
+                vec![Part {
+                    kind: ty::TERMINATED_BY_WARHEAD,
                     data: Vec::new(),
                 }],
             )),
@@ -6002,6 +7400,54 @@ impl Session {
                     data: Vec::new(),
                 }],
             )),
+            Kind::Universal { cassie: None, .. } => Some((
+                cassie_death::DEFAULT_ANNOUNCEMENT,
+                vec![Part {
+                    kind: ty::TERMINATION_CAUSE_UNSPECIFIED,
+                    data: Vec::new(),
+                }],
+            )),
+            Kind::Firearm { .. }
+            | Kind::CustomReasonFirearm { .. }
+            | Kind::Explosion { .. }
+            | Kind::Recontained
+            | Kind::GrayCandy
+            | Kind::MicroHid { .. }
+            | Kind::Scp018 { .. }
+            | Kind::Disruptor { .. }
+            | Kind::Jailbird { .. }
+            | Kind::Snowball { .. }
+            | Kind::Scp1509 { .. }
+            | Kind::Scp939 { .. }
+            | Kind::Scp953 { .. }
+            | Kind::Scp1507 => kill
+                .cassie_human_attacker()
+                .map(|(announcement, subtitle)| {
+                    (
+                        announcement,
+                        vec![Part {
+                            kind: subtitle,
+                            data: Vec::new(),
+                        }],
+                    )
+                })
+                .or_else(|| {
+                    let needs_default = kill.attacker.as_ref().is_none_or(|attacker| {
+                        matches!(
+                            crate::roles::team_of(attacker.role),
+                            team::DEAD | team::OTHER_ALIVE
+                        )
+                    });
+                    needs_default.then(|| {
+                        (
+                            cassie_death::DEFAULT_ANNOUNCEMENT,
+                            vec![Part {
+                                kind: ty::TERMINATION_CAUSE_UNSPECIFIED,
+                                data: Vec::new(),
+                            }],
+                        )
+                    })
+                }),
             _ => None,
         }) else {
             return;
@@ -6043,6 +7489,8 @@ impl Session {
                 .find(|&c| players.get(c).is_some_and(|p| p.net_id == att.net_id))
         });
         // `PlayerStats.OnAnyPlayerDied` fires before the ragdoll and the drops.
+        self.mimicry_on_death(victim, kill, players, server, now);
+        self.pocket_dimension.decayed(victim);
         self.queue_friendly_fire_death(victim, kill, attacker_conn);
         // `HidStoppedReward.OnAnyPlayerDied`: dying while holding a wound-up Micro-HID.
         let hid_readiness = self.inventories.as_ref().and_then(|inv| {
@@ -6063,6 +7511,14 @@ impl Session {
                     let effects = inv.firearms.on_owner_dying(serial, &victim_ctx, now);
                     inv.push_effects(victim, serial, item_type, effects);
                 }
+            }
+        }
+        // `Scp127TierManagerModule.OnAnyPlayerDied` scans every instance, not just the
+        // victim's equipped weapons: a gun passed to another player still holds their record.
+        if let Some(inv) = &mut self.inventories {
+            for (serial, item_type, effect) in inv.firearms.scp127_on_player_died(victim_ctx.net_id)
+            {
+                inv.push_effects(victim, serial, item_type, vec![effect]);
             }
         }
         if let Some(att_conn) = attacker_conn.filter(|&c| c != victim) {
@@ -6102,7 +7558,7 @@ impl Session {
             yaw: self.view_yaw(victim, state.yaw),
             velocity: kill
                 .scp939_velocity(state.position, &self.waypoints)
-                .unwrap_or_else(|| self.velocity(victim)),
+                .unwrap_or_else(|| self.ragdoll_velocity(victim)),
         };
         if leave_drops {
             // Scp3114Disguise._prevUnitIds and Scp3114Ragdoll.Network_disguiseRole.
@@ -6126,6 +7582,7 @@ impl Session {
                 disguise_role,
             ) {
                 self.ragdolls_alive.push((net_id, now));
+                self.scp953_grapple_ragdoll_created(victim, handle.net_id, net_id, server, now);
                 // `RagdollManager.AllRagdolls` with the data the corpse abilities read.
                 self.ragdoll_records.insert(
                     net_id,
@@ -6178,7 +7635,9 @@ impl Session {
         }
         let mut screen = NetworkWriter::new();
         kill.write_death_screen(&mut screen, dead.velocity);
-        self.death_screens.insert(victim, screen.into_bytes());
+        self.player_meta
+            .death_screens
+            .insert(victim, screen.into_bytes());
         self.set_role_with_context(
             victim,
             role::SPECTATOR,
@@ -6482,7 +7941,12 @@ impl Session {
     /// `authManager.UserId` and `connectionToClient.address`: what a `Footprint` of this player
     /// carries, kept for the detector's explosion-after-disconnection bans.
     pub fn set_player_identity(&mut self, conn: ConnectionId, user_id: Option<String>, ip: String) {
-        self.player_identities.insert(conn, (user_id, ip));
+        // The detector footprint and any prepared identity-dependent work both
+        // follow the newest identity for this connection id.
+        self.player_meta.touch(conn);
+        self.player_meta
+            .player_identities
+            .insert(conn, (user_id, ip));
     }
 
     /// The identity the detector's `Footprint` would have captured.
@@ -6492,9 +7956,9 @@ impl Session {
         net_id: u32,
     ) -> Option<(Option<String>, String)> {
         if let Some(conn) = conn {
-            return self.player_identities.get(&conn).cloned();
+            return self.player_meta.player_identities.get(&conn).cloned();
         }
-        self.retired_identities.get(&net_id).cloned()
+        self.player_meta.retired_identities.get(&net_id).cloned()
     }
 
     /// `PlayerStats.DealDamage`: the handler applied to the victim's health; a death runs
@@ -6517,12 +7981,34 @@ impl Session {
         let Some(mut stats) = self.health.get(&victim).cloned() else {
             return (Outcome::Nothing, 0.0);
         };
+        // `PitDeath.GetDamageModifier` cancels ordinary fall damage while pending.
+        if matches!(
+            handler.kind,
+            Kind::Universal {
+                translation: translation::FALLDOWN,
+                ..
+            }
+        ) && self
+            .effects
+            .active(victim, Status::PitDeath, self.simulation_now)
+        {
+            return (Outcome::Nothing, 0.0);
+        }
+        // `StandardDamageHandler.ApplyDamage` applies PitDeath's kill before effect modifiers.
+        let pit_kill = handler.damage == crate::damage::KILL
+            && matches!(
+                handler.kind,
+                Kind::Universal {
+                    translation: translation::CRUSHED,
+                    ..
+                }
+            );
         let role = self.roles.get(&victim).map_or(-1, |r| r.role);
         // `AttackerDamageHandler.ProcessDamage`/`DisableSpawnProtect` and
         // `SpawnProtected.GetDamageModifier`: a protected player takes nothing from anybody
         // but themselves (`prevent_all` covers non-player sources), and a protected shooter
         // deals no damage either while `spawn_protect_can_shoot` is set.
-        if self.config.spawn_protect.enabled {
+        if self.config.spawn_protect.enabled && !pit_kill {
             let protected_shooter = self.config.spawn_protect.can_shoot
                 && attacker.is_some_and(|a| a != victim && self.spawn_protected(a));
             let protected_victim = self.spawn_protected(victim)
@@ -6552,6 +8038,7 @@ impl Session {
         }
         // IDamageHandlerProcessingRole (Scp3114DamageProcessor) runs before ApplyDamage.
         self.scp3114_process_damage(victim, &mut handler);
+        self.scp953_process_damage(victim, &mut handler, now);
         let grenade = matches!(handler.kind, Kind::Explosion { .. });
         // `StandardDamageHandler.ProcessDamage` runs after the firearm's hitbox choice and
         // armor, multiplying by every enabled `IDamageModifierEffect`.
@@ -6682,6 +8169,9 @@ impl Session {
             server,
             now,
         );
+        if outcome != Outcome::Nothing {
+            self.mimicry_on_damage(victim, attacker, &handler, now);
+        }
         match outcome {
             Outcome::Nothing => {}
             Outcome::Damaged {
@@ -6694,7 +8184,8 @@ impl Session {
                 }
                 self.hume_shield.on_damaged(victim, self.simulation_now);
                 if let Some(shield) = self.spawnpoints.shield(role).filter(|s| s.dynamic()) {
-                    self.scp_shield_regen_at
+                    self.shields
+                        .scp_shield_regen_at
                         .insert(victim, now + f64::from(shield.regeneration_cooldown));
                 }
                 self.on_scp1853_damaged(
@@ -6708,10 +8199,24 @@ impl Session {
                 if role == role::SCP_096 && handler.attacker.is_some() {
                     self.on_scp096_damaged(victim, attacker, players, world, server, now);
                 }
+                if role == role::SCP_953 {
+                    let standard = !matches!(handler.kind, Kind::Universal { .. });
+                    self.on_scp953_damaged(
+                        victim,
+                        attacker,
+                        health_dealt + hume_dealt,
+                        standard,
+                        players,
+                        world,
+                        server,
+                        now,
+                    );
+                }
                 // `Scp939DamagedEffect.OnDamaged`.
                 if role == role::SCP_939 && handler.attacker.is_some() {
                     self.on_scp939_damaged(
                         victim,
+                        attacker,
                         health_dealt + hume_dealt,
                         health_dealt,
                         hume_dealt,
@@ -6746,6 +8251,10 @@ impl Session {
                 self.send_health(victim, players, server, now);
             }
             Outcome::Death => {
+                self.on_scp953_victim_died(victim, attacker, players, world, server, now);
+                if role == role::SCP_953 {
+                    self.scp953_queue_gone(victim, players);
+                }
                 // `PlayerStats.DealDamage` raises `OnAnyPlayerDamaged` before `OnAnyPlayerDied`.
                 self.queue_friendly_fire_damage(victim, &handler, attacker, handler.damage);
                 self.health.insert(victim, stats);
@@ -6901,7 +8410,7 @@ impl Session {
             let Some(target) = players.get(conn) else {
                 continue;
             };
-            if self.scp_shield_sent_max.insert(conn, max) != Some(max)
+            if self.shields.scp_shield_sent_max.insert(conn, max) != Some(max)
                 && !self.pending_stats.contains(&conn)
             {
                 let stat = StatValues {
@@ -6923,7 +8432,14 @@ impl Session {
                             .get(&doctor)
                             .is_some_and(|d| sqr_distance(d.position, zombie_pos) <= 100.0)
                 });
-                if !near_call || now <= self.scp_shield_regen_at.get(&conn).copied().unwrap_or(0.0)
+                if !near_call
+                    || now
+                        <= self
+                            .shields
+                            .scp_shield_regen_at
+                            .get(&conn)
+                            .copied()
+                            .unwrap_or(0.0)
                 {
                     continue;
                 }
@@ -6941,7 +8457,13 @@ impl Session {
             // stalking and hidden (fully submerged).
             if role.role == role::SCP_106 {
                 if !self.scp106_shield_regenerating(conn, now)
-                    || now <= self.scp_shield_regen_at.get(&conn).copied().unwrap_or(0.0)
+                    || now
+                        <= self
+                            .shields
+                            .scp_shield_regen_at
+                            .get(&conn)
+                            .copied()
+                            .unwrap_or(0.0)
                 {
                     continue;
                 }
@@ -6956,7 +8478,7 @@ impl Session {
                 continue;
             }
             if !shield.percentage()
-                || (now <= self.scp_shield_regen_at.get(&conn).copied().unwrap_or(0.0)
+                || (now <= self.shields.scp_shield_regen_at.get(&conn).copied().unwrap_or(0.0)
                     // AnomalousRegeneration.HumeRegenCooldownEnabled = false.
                     && !self.effects.active(
                         conn,
@@ -7045,7 +8567,7 @@ impl Session {
         const MESSAGE: &str =
             "PlayerRoles.PlayableScps.HumeShield.DynamicHumeShieldController+ShieldBreakMessage";
         let mut writer = NetworkWriter::new();
-        crate::fpc::write_player_id(&mut writer, target.player_id);
+        writer.write_u32(target.net_id);
         let packet = pack(message_id(MESSAGE), writer.as_bytes());
         for &receiver in &self.order {
             if receiver != HOST_CONNECTION && server.is_ready(receiver) {
@@ -7101,7 +8623,7 @@ impl Session {
     ) {
         let mut w = NetworkWriter::new();
         write_stat(&mut w, net_id, stat, max);
-        let packed = pack(self.stat_id, w.as_bytes());
+        let packed = pack(self.network.stat_id, w.as_bytes());
         for &receiver in &self.order {
             let Some(receiver_role) = self.roles.get(&receiver) else {
                 continue;
@@ -7139,7 +8661,12 @@ impl Session {
                 for max in [false, true] {
                     let mut w = NetworkWriter::new();
                     write_stat(&mut w, target.net_id, &stat, max);
-                    server.send_packed(receiver, &pack(self.stat_id, w.as_bytes()), RELIABLE, now);
+                    server.send_packed(
+                        receiver,
+                        &pack(self.network.stat_id, w.as_bytes()),
+                        RELIABLE,
+                        now,
+                    );
                 }
             }
         }
@@ -7191,6 +8718,23 @@ impl Session {
             hume_shield,
             self.admin_flags(conn),
         );
+        // `Scp939BreathController.SpawnObject` (server): the 939's stamina syncs
+        // publicly, unlike the `ClassChanged` default for every other role.
+        for stat in &mut stats {
+            if stat.sync_id == 2 {
+                stat.mode = stamina_mode_for_role(state.role);
+            }
+        }
+        // `SyncedStatMessages.SendAllStats`: the snapshot carries each stat's
+        // actual `CurValue`, so a late observer does not see a full stamina byte
+        // for a drained player (for SCP-939 that byte is public, see above).
+        if let Some(motor) = self.motors.get(&conn) {
+            for stat in &mut stats {
+                if stat.sync_id == 2 {
+                    stat.current = vec![motor.stamina_synced()];
+                }
+            }
+        }
         if let Some(current) = current_health {
             for stat in &mut stats {
                 let current_value = match stat.sync_id {
@@ -7242,7 +8786,12 @@ impl Session {
                 for max in [false, true] {
                     let mut w = NetworkWriter::new();
                     write_stat(&mut w, target.net_id, &stat, max);
-                    server.send_packed(observer, &pack(self.stat_id, w.as_bytes()), RELIABLE, now);
+                    server.send_packed(
+                        observer,
+                        &pack(self.network.stat_id, w.as_bytes()),
+                        RELIABLE,
+                        now,
+                    );
                 }
             }
         }
@@ -7265,12 +8814,7 @@ impl Session {
         let list: Vec<(u32, PlayerRole)> = self
             .order
             .iter()
-            .filter_map(|c| {
-                Some((
-                    players.get(*c)?.net_id,
-                    self.roles.get(c).copied().unwrap_or_default(),
-                ))
-            })
+            .filter_map(|c| Some((players.get(*c)?.net_id, self.role_with_live_yaw(*c))))
             .collect();
         let mut w = NetworkWriter::new();
         let zombie_health: HashMap<u32, (u16, bool)> = self
@@ -7286,7 +8830,12 @@ impl Session {
             &self.waypoints,
             &zombie_health,
         );
-        server.send_packed(conn, &pack(self.role_pack_id, w.as_bytes()), RELIABLE, now);
+        server.send_packed(
+            conn,
+            &pack(self.network.role_pack_id, w.as_bytes()),
+            RELIABLE,
+            now,
+        );
     }
 }
 
@@ -7357,7 +8906,7 @@ mod view_yaw_tests {
         assert!((yaw_of(yaw_rotation(yaw)) - 90.0).abs() < 0.01);
     }
 
-    fn test_session() -> Session {
+    pub(super) fn test_session() -> Session {
         let waypoints = Waypoints::from_net_ids(Vec::new());
         let schema = Arc::new(
             serde_json::from_value(serde_json::json!({
@@ -7371,6 +8920,132 @@ mod view_yaw_tests {
             &mut rand::thread_rng(),
         );
         Session::new(Default::default(), schema, roles, waypoints, None, 20)
+    }
+
+    #[test]
+    fn movement_history_keeps_the_final_position_at_each_time() {
+        let mut session = test_session();
+        let conn = 1;
+        session.record_position(conn, [0.0, 0.0, 0.0], 10.0);
+        session.record_position(conn, [0.5, 0.0, 0.0], 10.25);
+        session.record_position(conn, [1.0, 0.0, 0.0], 10.25);
+
+        assert_eq!(session.velocity(conn), [4.0, 0.0, 0.0]);
+        assert_eq!(session.history[&conn].len(), 2);
+    }
+
+    #[test]
+    fn late_snapshot_carries_actual_stamina_and_resets_with_the_role() {
+        // `SyncedStatMessages.SendAllStats` sends each stat's actual
+        // `CurValue`: a late observer must see the drained 939's real byte,
+        // publicly; after a role change the mode is the ordinary one again.
+        let mut session = test_session();
+        let conn = 1;
+        session.roles.insert(
+            conn,
+            PlayerRole {
+                role: role::SCP_939,
+                ..Default::default()
+            },
+        );
+        let mut motor = movement::Motor::new(role::SCP_939, &Default::default(), 0.0);
+        motor.set_stamina(0.5);
+        session.motors.insert(conn, motor);
+        let stamina = session
+            .stat_values_for(conn)
+            .into_iter()
+            .find(|stat| stat.sync_id == 2)
+            .expect("stamina stat");
+        assert_eq!(stamina.current, vec![128]);
+        assert_eq!(stamina.mode, SyncMode::Public);
+
+        session.roles.get_mut(&conn).unwrap().role = role::CLASS_D;
+        let stamina = session
+            .stat_values_for(conn)
+            .into_iter()
+            .find(|stat| stat.sync_id == 2)
+            .expect("stamina stat");
+        assert_eq!(stamina.mode, SyncMode::PrivateAndSpectators);
+    }
+
+    #[test]
+    fn stationary_ragdoll_does_not_inherit_stale_movement_velocity() {
+        let mut session = test_session();
+        let conn = 1;
+        session.record_position(conn, [0.0, 0.0, 0.0], 10.0);
+        session.record_position(conn, [1.0, 0.0, 0.0], 10.25);
+        session.last_update = Some(10.25);
+        assert_eq!(session.ragdoll_velocity(conn), [4.0, 0.0, 0.0]);
+        session.last_update = Some(10.26);
+        assert_eq!(session.ragdoll_velocity(conn), [0.0; 3]);
+    }
+
+    #[test]
+    fn scp3114_history_mapping_is_forgotten_on_disconnect() {
+        let mut session = test_session();
+        let conn = 1;
+        session.scp3114_history.spawn(conn, "Leaver".into(), 1.0);
+        session.scp3114_history.record_status(
+            conn,
+            Some("Victim".into()),
+            Some(role::CLASS_D),
+            2.0,
+        );
+        let before = session
+            .scp3114_history
+            .print(Some(0), 3.0, |_| String::new());
+        assert!(before.contains("Victim"));
+
+        session.on_disconnected(conn, None);
+        session
+            .scp3114_history
+            .record_status(conn, Some("Late".into()), Some(role::CLASS_D), 4.0);
+        let after = session
+            .scp3114_history
+            .print(Some(0), 5.0, |_| String::new());
+        assert!(
+            !after.contains("Late"),
+            "the disconnected SCP-3114 no longer owns a live history entry"
+        );
+    }
+
+    #[test]
+    fn movement_history_omits_self_and_restarts_after_role_change() {
+        let mut session = test_session();
+        let mut entries = Vec::new();
+        let receiver = 10;
+        let target = 20;
+        let state = FpcState {
+            rot_h: 22,
+            ..Default::default()
+        };
+        let targets = [(receiver, 1, FpcState::default()), (target, 2, state)];
+        Session::prepare_position_packet(&mut session.sent, receiver, &targets, &mut entries);
+        assert_eq!(
+            entries,
+            [(2, SyncData::delta(&FpcState::default(), &state))]
+        );
+        entries.clear();
+        Session::prepare_position_packet(&mut session.sent, receiver, &targets, &mut entries);
+        assert_eq!(entries, [(2, SyncData::delta(&state, &state))]);
+        session.clear_sent_position(target);
+        entries.clear();
+        Session::prepare_position_packet(&mut session.sent, receiver, &targets, &mut entries);
+        assert_eq!(entries[0].1.rotation, Some((22, 0)));
+    }
+
+    #[test]
+    fn position_history_keeps_only_other_players() {
+        let mut session = test_session();
+        let receiver: sl_net::ConnectionId = 10;
+        let targets: Vec<(sl_net::ConnectionId, i32, FpcState)> = (0..32)
+            .map(|id| (id as sl_net::ConnectionId, id, FpcState::default()))
+            .collect();
+        let mut entries = Vec::new();
+        Session::prepare_position_packet(&mut session.sent, receiver, &targets, &mut entries);
+        let history = &session.sent[&receiver];
+        assert_eq!(history.len(), targets.len() - 1);
+        assert!(!history.contains_key(&receiver));
     }
 
     #[test]
@@ -7395,23 +9070,38 @@ mod view_yaw_tests {
         );
 
         session.rebuild_firearm_context_scratch(1.0);
-        assert_eq!(session.firearm_context_scratch.len(), 2);
+        assert_eq!(session.runtime.firearm_context_scratch.len(), 2);
         assert_eq!(
-            session.firearm_context_scratch.get(&a).unwrap().role,
+            session
+                .runtime
+                .firearm_context_scratch
+                .get(&a)
+                .unwrap()
+                .role,
             role::CLASS_D
         );
         assert_eq!(
-            session.firearm_context_scratch.get(&b).unwrap().role,
+            session
+                .runtime
+                .firearm_context_scratch
+                .get(&b)
+                .unwrap()
+                .role,
             role::SCIENTIST
         );
 
         session.order.retain(|&c| c != a);
         session.roles.remove(&a);
         session.rebuild_firearm_context_scratch(2.0);
-        assert_eq!(session.firearm_context_scratch.len(), 1);
-        assert!(!session.firearm_context_scratch.contains_key(&a));
+        assert_eq!(session.runtime.firearm_context_scratch.len(), 1);
+        assert!(!session.runtime.firearm_context_scratch.contains_key(&a));
         assert_eq!(
-            session.firearm_context_scratch.get(&b).unwrap().role,
+            session
+                .runtime
+                .firearm_context_scratch
+                .get(&b)
+                .unwrap()
+                .role,
             role::SCIENTIST
         );
     }
@@ -7430,7 +9120,12 @@ mod view_yaw_tests {
         );
         session.rebuild_firearm_context_scratch(1.0);
         assert_eq!(
-            session.firearm_context_scratch.get(&conn).unwrap().role,
+            session
+                .runtime
+                .firearm_context_scratch
+                .get(&conn)
+                .unwrap()
+                .role,
             role::CLASS_D
         );
 
@@ -7444,8 +9139,369 @@ mod view_yaw_tests {
         );
         session.rebuild_firearm_context_scratch(2.0);
         assert_eq!(
-            session.firearm_context_scratch.get(&conn).unwrap().role,
+            session
+                .runtime
+                .firearm_context_scratch
+                .get(&conn)
+                .unwrap()
+                .role,
             role::FACILITY_GUARD
         );
+    }
+
+    #[test]
+    fn resource_views_mutate_the_same_authoritative_state() {
+        let mut session = test_session();
+        let conn: sl_net::ConnectionId = 3;
+        let generation = session.resource_lifecycle().generation();
+        {
+            let views = session.resources_mut();
+            views.player.roles.insert(
+                conn,
+                PlayerRole {
+                    role: role::CLASS_D,
+                    ..Default::default()
+                },
+            );
+            views
+                .player
+                .identity
+                .display_names
+                .insert(conn, "changed".into());
+            views.network.reserve_last_sent.insert(conn, (8, 12));
+            views.runtime.scratch.set_send_rate(128);
+            *views.runtime.simulation_now = 42.0;
+        }
+        assert_eq!(session.roles[&conn].role, role::CLASS_D);
+        assert_eq!(session.player_meta.display_names[&conn], "changed");
+        assert_eq!(session.reserve_last_sent[&conn], (8, 12));
+        assert!((session.runtime.send_rate - 1.0 / 60.0).abs() < f64::EPSILON);
+        assert_eq!(session.simulation_now, 42.0);
+        assert_eq!(session.resource_lifecycle().generation(), generation);
+    }
+
+    #[test]
+    fn disconnect_records_the_lifecycle_and_cleans_owned_resources() {
+        let mut session = test_session();
+        let conn: sl_net::ConnectionId = 4;
+        let net_id = 77;
+        session.set_player_identity(conn, Some("user-4".into()), "127.0.0.4".into());
+        session
+            .player_meta
+            .display_names
+            .insert(conn, "named".into());
+        session.shields.scp_shield_regen_at.insert(conn, 9.0);
+        session.on_disconnected(conn, Some(net_id));
+
+        let lifecycle = session.resource_lifecycle();
+        assert_eq!(
+            lifecycle.count(crate::resources::LifecycleEvent::PlayerDisconnected),
+            1
+        );
+        assert_eq!(lifecycle.active(), None);
+        assert_eq!(
+            session.friendly_fire_identity(None, net_id).unwrap().1,
+            "127.0.0.4"
+        );
+        assert!(!session.player_meta.display_names.contains_key(&conn));
+        assert!(!session.shields.scp_shield_regen_at.contains_key(&conn));
+    }
+
+    #[test]
+    fn shutdown_marks_a_new_generation() {
+        let mut session = test_session();
+        let generation = session.resource_lifecycle().generation();
+        assert!(session.note_shutdown());
+        assert_eq!(
+            session.resource_lifecycle().generation(),
+            generation.saturating_add(1)
+        );
+        assert_eq!(
+            session
+                .resource_lifecycle()
+                .count(crate::resources::LifecycleEvent::Shutdown),
+            1
+        );
+    }
+
+    #[test]
+    fn lifecycle_hooks_are_recorded_without_debug_assertions() {
+        let mut session = test_session();
+        assert_eq!(
+            session
+                .resource_lifecycle()
+                .count(crate::resources::LifecycleEvent::SessionCreated),
+            1,
+            "the constructor hook must be authoritative in release builds"
+        );
+        session.on_disconnected(9, Some(90));
+        assert_eq!(
+            session
+                .resource_lifecycle()
+                .count(crate::resources::LifecycleEvent::PlayerDisconnected),
+            1
+        );
+        assert!(session.note_round_restart_requested());
+        assert_eq!(
+            session
+                .resource_lifecycle()
+                .count(crate::resources::LifecycleEvent::RoundRestartRequested),
+            1
+        );
+        assert_eq!(
+            session
+                .resource_lifecycle()
+                .count(crate::resources::LifecycleEvent::RoundRestarted),
+            0,
+            "a request is not a completed restart"
+        );
+    }
+
+    #[test]
+    fn fast_restart_keeps_epochs_but_changes_world_identity() {
+        let mut previous = test_session();
+        let conn: sl_net::ConnectionId = 5;
+        previous.on_player_added(conn);
+        let stale_epoch = previous.work_epoch(Some(conn), Some(101), 7);
+        assert!(previous.note_round_restart_requested());
+        let inherited_epoch = previous.work_epoch(Some(conn), Some(101), 7);
+
+        let mut next = test_session();
+        next.carry_resource_lifecycle(&previous);
+        assert_eq!(
+            next.resource_lifecycle().generation(),
+            inherited_epoch.generation
+        );
+        assert_eq!(
+            next.resource_lifecycle().plan_revision(),
+            inherited_epoch.plan_revision
+        );
+        assert!(next.note_round_restarted());
+        assert_ne!(next.world_id(), previous.world_id());
+        assert_eq!(
+            next.resource_lifecycle().generation(),
+            inherited_epoch.generation + 1
+        );
+
+        let stale = crate::resources::PreparedWork::new(stale_epoch, 0, 1, 42);
+        assert_eq!(next.accept_work(stale, inherited_epoch), None);
+        let current = next.work_epoch(Some(conn), Some(101), 7);
+        assert_eq!(
+            next.accept_work(
+                crate::resources::PreparedWork::new(current, 1, 1, 7),
+                current
+            ),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn reconnect_changes_player_epoch_and_rejects_prepared_work() {
+        let mut session = test_session();
+        let conn: sl_net::ConnectionId = 6;
+        session.on_player_added(conn);
+        let epoch = session.work_epoch(Some(conn), None, 0);
+        session.on_disconnected(conn, Some(606));
+        session.on_player_added(conn);
+        let after = session.work_epoch(Some(conn), None, 0);
+        assert_ne!(epoch.player_epoch, after.player_epoch);
+        let stale = crate::resources::PreparedWork::new(epoch, 0, 1, 1);
+        assert_eq!(session.accept_work(stale, after), None);
+    }
+
+    #[test]
+    fn role_change_discards_pending_signal_loss_for_the_old_role() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let schema_path = data.join("schema/schema.json");
+        let identities_path = data.join("world/identities.json");
+        if !schema_path.exists() || !identities_path.exists() {
+            return;
+        }
+        let schema = Arc::new(sl_proto::Schema::load(&schema_path).unwrap());
+        let templates = sl_proto::Templates::load(&schema, &identities_path).unwrap();
+        let factory =
+            crate::player::PlayerFactory::new(schema, &templates, Default::default(), 0).unwrap();
+        let players = Players::new(factory, "signal loss fixture".into());
+        let mut world = World::new();
+        let mut server = MirrorServer::new(sl_net::ServerConfig::default());
+        let mut session = test_session();
+        session
+            .scp079_pending_signal_loss
+            .extend([(1, 10.0), (2, 10.0)]);
+
+        session.scp079_on_role_changed(1, role::SCP_079, &players, &mut world, &mut server, 10.0);
+
+        assert_eq!(session.scp079_pending_signal_loss, [(2, 10.0)]);
+    }
+
+    #[test]
+    fn disconnect_clears_every_per_connection_pending_table() {
+        let mut session = test_session();
+        let conn: sl_net::ConnectionId = 7;
+        session.motor_trace_last.insert(conn, (Some(1), 2));
+        session.scp018_damaged.entry(900).or_default().insert(conn);
+        session
+            .pending_scp049_actions
+            .push((conn, crate::scp049::Action::Hitmarker));
+        session.scp079_pending_signal_loss.push((conn, 12.0));
+        session.on_disconnected(conn, Some(707));
+        assert!(!session.motor_trace_last.contains_key(&conn));
+        assert!(session.scp018_damaged.is_empty());
+        assert!(
+            session
+                .pending_scp049_actions
+                .iter()
+                .all(|(c, _)| *c != conn)
+        );
+        assert!(
+            session
+                .scp079_pending_signal_loss
+                .iter()
+                .all(|(c, _)| *c != conn)
+        );
+    }
+}
+
+#[cfg(test)]
+mod pry_gate_tests {
+    use super::*;
+
+    use mirror_proto::component::{ComponentState, SyncVars};
+    use sl_net::ServerConfig;
+    use sl_proto::schema::Behaviour;
+    use sl_proto::templates::{BehaviourTemplate, DoorData};
+
+    fn behaviour(name: &str, base: Option<&str>) -> Behaviour {
+        Behaviour {
+            name: name.to_owned(),
+            base: base.map(str::to_owned),
+            is_abstract: false,
+            overrides_on_serialize: false,
+            overrides_serialize_sync_vars: false,
+            sync_vars: Vec::new(),
+            sync_objects: Vec::new(),
+            remote_calls: Vec::new(),
+        }
+    }
+
+    fn fixture() -> (Session, World, Doors, MirrorServer, (u32, usize)) {
+        let schema = Arc::new(Schema {
+            game_version: None,
+            messages: Vec::new(),
+            behaviours: vec![
+                behaviour("Mirror.NetworkBehaviour", None),
+                behaviour(
+                    "Interactables.Interobjects.BasicDoor",
+                    Some("Mirror.NetworkBehaviour"),
+                ),
+                behaviour(
+                    "Interactables.Interobjects.PryableDoor",
+                    Some("Interactables.Interobjects.BasicDoor"),
+                ),
+            ],
+            writers: HashMap::new(),
+            generated_writers: HashMap::new(),
+            status_effects: HashMap::new(),
+            central_master_key_pem: None,
+            enums: Vec::new(),
+        });
+        let behaviour = BehaviourTemplate {
+            script: "Interactables.Interobjects.PryableDoor".to_owned(),
+            path: "Door".to_owned(),
+            enabled: true,
+            state: ComponentState::new(
+                SyncVars::new(vec![3], vec![vec![0], vec![0, 0], vec![0]]),
+                0,
+            ),
+            custom_serialize: None,
+            unset: Vec::new(),
+            sync_vars: vec![
+                ("TargetState".to_owned(), "bool".to_owned()),
+                ("ActiveLocks".to_owned(), "ushort".to_owned()),
+                ("_destroyed".to_owned(), "bool".to_owned()),
+            ],
+            effects: Vec::new(),
+            settings: HashMap::new(),
+            door: Some(DoorData {
+                max_health: None,
+                ignored_damage_sources: 0,
+                damageable: false,
+                permissions: 0,
+                require_all: false,
+                cooldown: 0.0,
+                local_position: [0.0; 3],
+                open_loop_time: 0.0,
+                warning_time: 0.0,
+                sub_doors: Vec::new(),
+                event_opener: false,
+                bypass_2176: false,
+                ignore_lockdowns: false,
+                animation: None,
+                scp106_passable: false,
+                scp106_restrict_locked: false,
+                pry_block_mask: 0,
+                pry_anim_duration: 2.0,
+            }),
+            blast: None,
+            elevator: None,
+            airlock: None,
+            decontamination: Vec::new(),
+        };
+        let template = ObjectTemplate {
+            scene_id: 0,
+            asset_id: 0,
+            server_only: false,
+            object: "TestDoor".to_owned(),
+            local_scale: [1.0; 3],
+            local_position: [0.0; 3],
+            local_rotation: [0.0, 0.0, 0.0, 1.0],
+            net_id_waypoint: false,
+            colliders: Vec::new(),
+            behaviours: vec![behaviour],
+        };
+        let mut server = MirrorServer::new(ServerConfig::default());
+        let mut world = World::new();
+        let id = world.spawn(
+            &mut server,
+            crate::objects::instantiate(&template),
+            None,
+            0.0,
+        );
+        let mut doors = Doors::new(schema.clone());
+        doors.add(id, &template, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        let roles = crate::spawnpoints::RoleSpawnpoints::new(
+            &[],
+            &Default::default(),
+            &mut rand::thread_rng(),
+        );
+        let session = Session::new(
+            Default::default(),
+            schema,
+            roles,
+            Waypoints::from_net_ids(Vec::new()),
+            None,
+            20,
+        );
+        (session, world, doors, server, (id, 0))
+    }
+
+    /// The pry command validates against the snapshot refreshed by door physics sync, and the
+    /// queued door op starts the door's pry cooldown on the next flush.
+    #[test]
+    fn pry_gate_snapshot_and_queued_door_op() {
+        let (mut session, mut world, mut doors, mut server, key) = fixture();
+        session.sync_door_physics(&world, &doors);
+        let gate = session.pry_gates[&key];
+        assert_eq!(gate.net_id, key.0);
+        assert!(gate.can_pry);
+
+        session
+            .pending_door_ops
+            .push(crate::doors::DoorOp::PryGate { door: key });
+        assert_eq!(session.pending_door_ops.len(), 1);
+
+        session.flush_door_ops_with(&mut world, &mut doors, Some(&mut server), None, 1.0);
+        assert!(session.pending_door_ops.is_empty());
+        assert!(!doors.pryable_gate_at(&world, key).unwrap().can_pry);
     }
 }

@@ -41,6 +41,13 @@ pub struct UnitNames {
     names: Vec<[u8; 2]>,
 }
 
+/// `NineTailedFoxNamingRule.TranslateToCassie`.
+pub fn unit_name_for_cassie(unit: &str) -> String {
+    unit.split_once('-')
+        .and_then(|(name, number)| Some(format!("NATO_{} {number}", name.chars().next()?)))
+        .unwrap_or_else(|| "ERROR".to_owned())
+}
+
 impl UnitNames {
     pub fn add(&mut self, rng: &mut impl Rng) -> Option<Vec<u8>> {
         if self.names.len() > usize::from(u8::MAX) {
@@ -69,12 +76,17 @@ impl UnitNames {
 
     /// NineTailedFoxNamingRule.ReadName, using its asset-independent NATO code table.
     pub fn current_name(&self) -> Option<String> {
+        self.name_at(self.current_id())
+    }
+
+    /// Resolve a captured `Footprint.Unit` even after later waves have been named.
+    pub fn name_at(&self, id: u8) -> Option<String> {
         const CODES: [&str; 26] = [
             "ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT", "GOLF", "HOTEL", "INDIA",
             "JULIETT", "KILO", "LIMA", "MIKE", "NOVEMBER", "OSCAR", "PAPA", "QUEBEC", "ROMEO",
             "SIERRA", "TANGO", "UNIFORM", "VICTOR", "WHISKEY", "XRAY", "YANKEE", "ZULU",
         ];
-        let [letter, number] = *self.names.last()?;
+        let [letter, number] = *self.names.get(usize::from(id))?;
         Some(format!("{}-{number:02}", CODES.get(letter as usize)?))
     }
 
@@ -500,6 +512,15 @@ impl Waves {
     }
 
     pub fn advance(&mut self, now: f64, spectators_available: bool) -> Option<Event> {
+        self.advance_with_deadman_pause(now, spectators_available, false)
+    }
+
+    pub(crate) fn advance_with_deadman_pause(
+        &mut self,
+        now: f64,
+        spectators_available: bool,
+        deadman_paused: bool,
+    ) -> Option<Event> {
         let last = self.last_update?;
         self.last_update = Some(now);
         let dt = (now - last).max(0.0);
@@ -507,7 +528,7 @@ impl Waves {
             if clock.force_paused {
                 continue;
             }
-            let paused = if clock.tokens <= 0 {
+            let paused = if deadman_paused || clock.tokens <= 0 {
                 dt
             } else if clock.pause_until > last {
                 (clock.pause_until - last).min(dt)
@@ -534,8 +555,11 @@ impl Waves {
                     self.clocks[counter].tokens = 1;
                     let unlocked_at = objective.deadline.max(last).min(now);
                     let unlocked_dt = (now - unlocked_at).max(0.0);
-                    let pause_after_unlock =
-                        (self.clocks[counter].pause_until.min(now) - unlocked_at).max(0.0);
+                    let pause_after_unlock = if deadman_paused {
+                        unlocked_dt
+                    } else {
+                        (self.clocks[counter].pause_until.min(now) - unlocked_at).max(0.0)
+                    };
                     let clock = &mut self.clocks[counter];
                     if !clock.force_paused {
                         let until_threshold =
@@ -547,10 +571,15 @@ impl Waves {
                 }
             }
         }
-        if matches!(self.phase, Phase::Idle)
+        // `WaveManager.Update` considers only waves whose `WaveTimer.IsPaused` is false.
+        if !deadman_paused
+            && matches!(self.phase, Phase::Idle)
             && let Some(wave) = Wave::ALL.into_iter().find(|wave| {
                 let c = &self.clocks[*wave as usize];
-                self.enabled[*wave as usize] && c.tokens > 0 && c.elapsed >= c.interval
+                self.enabled[*wave as usize]
+                    && c.tokens > 0
+                    && c.pause_until <= now
+                    && c.elapsed >= c.interval
             })
         {
             self.phase = Phase::Waiting(wave);
@@ -738,6 +767,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn captured_unit_name_survives_later_wave_names() {
+        let names = UnitNames {
+            names: vec![[0, 7], [1, 12]],
+        };
+        assert_eq!(names.name_at(0).as_deref(), Some("ALPHA-07"));
+        assert_eq!(names.current_name().as_deref(), Some("BRAVO-12"));
+        assert_eq!(unit_name_for_cassie("ALPHA-07"), "NATO_A 07");
+        assert_eq!(unit_name_for_cassie(""), "ERROR");
+    }
+
+    #[test]
     fn forced_pause_stops_the_selected_timer_and_syncs_its_state() {
         let mut waves = Waves::default();
         waves.begin(0.0);
@@ -781,6 +821,23 @@ mod tests {
             before
         );
         assert!(waves.take_dirty());
+    }
+
+    #[test]
+    fn ready_wave_waits_for_its_timed_and_deadman_pauses() {
+        let mut waves = Waves::default();
+        waves.begin(0.0);
+        waves.set_timer(Wave::Ntf, INITIAL_INTERVAL);
+        waves.set_timer(Wave::Chaos, INITIAL_INTERVAL - 40.0);
+        waves.pause(Wave::Ntf, 0.0, 5.0);
+
+        assert_eq!(waves.advance(1.0, true), None);
+        assert_eq!(waves.advance_with_deadman_pause(20.0, true, true), None);
+        assert_eq!(
+            waves.clocks[Wave::Chaos as usize].elapsed,
+            INITIAL_INTERVAL - 30.0
+        );
+        assert_eq!(waves.advance(21.0, true), Some(Event::Trigger(Wave::Ntf)));
     }
 
     #[test]

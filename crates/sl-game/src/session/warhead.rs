@@ -212,14 +212,15 @@ impl Session {
                     }
                 }
                 Event::Detonate => {
-                    self.searches.destroy_scp244_pickups(world, server, now);
+                    self.destroy_scp244_for_warhead(world, server, now);
                     let victims: Vec<_> = self
                         .roles
                         .iter()
                         .filter(|(_, r)| {
                             r.is_alive()
-                                && (self.rooms.zone_at(r.position, self.physics.as_ref())
-                                    != zone::SURFACE
+                                && (!crate::roles::is_fpc(r.role)
+                                    || self.rooms.zone_at(r.position, self.physics.as_ref())
+                                        != zone::SURFACE
                                     || self.waypoints.inside_elevator(r.position))
                         })
                         .map(|(conn, _)| *conn)
@@ -240,7 +241,7 @@ impl Session {
                         }
                     }
                     if let Some(warhead) = &self.warhead {
-                        warhead.shake(world, server, now);
+                        warhead.detonate_rpc(world, server, now);
                     }
                     logs.push("Alpha Warhead detonated".into());
                 }

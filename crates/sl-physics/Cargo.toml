@@ -12,9 +12,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 rapier3d = "0.36.1"
+sl-profiling = { workspace = true, optional = true }
 
 [features]
 physics-profiler = ["rapier3d/profiler"]
+# Independent of Rapier's own profiler and the experimental parallel feature.
+profiling = ["dep:sl-profiling", "sl-profiling/profiling"]
 # Experimental only. Cargo unifies features, so enabling this changes every Rapier build
 # in the same invocation; keep it off for the production server until owner approval.
 rapier-parallel = ["rapier3d/parallel"]

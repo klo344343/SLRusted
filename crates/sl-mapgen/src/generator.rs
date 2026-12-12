@@ -104,6 +104,7 @@ pub struct SpawnedRoom {
 pub struct SpawnedIdentity {
     pub asset_id: u32,
     pub path: String,
+    pub source_key: Option<String>,
     pub object: String,
     /// World position (f32 math differs slightly from Unity's matrix chain; allow ~1e-3).
     pub position: [f32; 3],
@@ -216,6 +217,7 @@ impl<'a> MapGenerator<'a> {
             .map(|(i, identity)| SpawnedIdentity {
                 asset_id: base.wrapping_add(i as u32),
                 path: identity.path.clone(),
+                source_key: identity.source_key.clone(),
                 object: identity.object.clone(),
                 position: add(position, rotate(rotation, identity.local_position)),
                 rotation: qmul(rotation, identity.local_rotation),

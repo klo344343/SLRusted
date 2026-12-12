@@ -18,6 +18,10 @@ fn server_test_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[path = "../../../tools/sl-bot/src/local_schema_version.rs"]
+mod local_schema_version;
+use local_schema_version::schema_version;
+
 use litenet::{Config, DataReader, DataWriter, DeliveryMethod, Event, UdpHost};
 use mirror_proto::{
     Batcher, Message, NetworkReader, NetworkWriter, RemoteCall, function_hash, message_id, pack,
@@ -29,9 +33,13 @@ mod graceful_server;
 use graceful_server::Server;
 
 /// `CustomLiteNetLib4MirrorTransport`'s request: client type, version, challenge id and reply.
-fn request(challenge: Option<(i32, &[u8])>) -> Vec<u8> {
+fn request([major, minor, patch]: [u8; 3], challenge: Option<(i32, &[u8])>) -> Vec<u8> {
     let mut w = DataWriter::new();
-    w.put_u8(0).put_u8(14).put_u8(2).put_u8(9).put_bool(false);
+    w.put_u8(0)
+        .put_u8(major)
+        .put_u8(minor)
+        .put_u8(patch)
+        .put_bool(false);
     match challenge {
         None => {
             w.put_i32(0);
@@ -89,11 +97,15 @@ fn connect_logging(
         .unwrap();
     let server = Server(child);
     let server_addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let (client, peer, deadline) = connect_client(server_addr);
+    let (client, peer, deadline) = connect_client(server_addr, data);
     (server, client, peer, deadline)
 }
 
-fn connect_client(server_addr: SocketAddr) -> (UdpHost, litenet::PeerId, Instant) {
+fn connect_client(server_addr: SocketAddr, data: &Path) -> (UdpHost, litenet::PeerId, Instant) {
+    let schema =
+        sl_proto::Schema::load(&data.join("schema/schema.json")).expect("local test schema");
+    let version =
+        schema_version(schema.game_version.as_deref()).expect("validated local game version");
     let mut client = UdpHost::bind("127.0.0.1:0".parse().unwrap(), Config::default()).unwrap();
 
     // Preauthentication: the first request is answered with a challenge (repeat until the
@@ -101,7 +113,7 @@ fn connect_client(server_addr: SocketAddr) -> (UdpHost, litenet::PeerId, Instant
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut challenge = None;
     while challenge.is_none() && Instant::now() < deadline {
-        client.host.connect(server_addr, &request(None));
+        client.host.connect(server_addr, &request(version, None));
         challenge = client
             .run_until(
                 Duration::from_millis(500),
@@ -120,7 +132,7 @@ fn connect_client(server_addr: SocketAddr) -> (UdpHost, litenet::PeerId, Instant
     let (id, bytes) = challenge.expect("challenge");
     let peer = client
         .host
-        .connect(server_addr, &request(Some((id, &bytes))))
+        .connect(server_addr, &request(version, Some((id, &bytes))))
         .unwrap();
 
     (client, peer, deadline)
@@ -197,7 +209,7 @@ fn voice_and_transmitter_position_are_relayed_over_udp() {
     let (mut server, mut first, peer, _) = connect(&data, "");
     let first_id = wait_for_local_player(&mut first, peer);
     let address = first.host.peer_addr(peer).unwrap();
-    let (mut second, second_peer, _) = connect_client(address);
+    let (mut second, second_peer, _) = connect_client(address, &data);
     let second_id = wait_for_local_player(&mut second, second_peer);
     assert_ne!(first_id, second_id);
 
@@ -335,7 +347,7 @@ fn client_reloads_the_facility_three_times_on_the_same_connection() {
                     assert_eq!(NetworkReader::new(payload).read_i32().unwrap(), 12345);
                 } else if id == restart_id {
                     assert!(dimmed && !restart);
-                    assert_eq!(payload, [1]); // RoundRestartType.FastRestart
+                    assert_eq!(payload, [0]); // 15.0 RoundRestartType.RegularRestart, no extra data.
                     restart = true;
                     // A queued Ready/AddPlayer for the old scene cannot republish it.
                     client
@@ -675,6 +687,9 @@ fn client_joins_the_server_binary() {
                         continue;
                     }
                     assert_eq!(r.read_i8().unwrap(), expected);
+                    // 15.0 PlayerRoleBase.Serialize writes the flag byte to the owner
+                    // before public/private role data; /forceclass uses RoleSpawnFlags.All.
+                    assert_eq!(r.read_u8().unwrap(), 0xff, "owner spawn flags");
                     if expected == 2 {
                         assert_eq!(r.read_u8().unwrap(), 0, "no death screen");
                     } else {
@@ -748,7 +763,7 @@ fn client_joins_the_server_binary() {
         )
         .unwrap();
     let refresh = mirror_proto::function_hash(
-        "System.Void InventorySystem.Inventory::TargetRefreshItems(InventorySystem.Items.ItemIdentifier[])",
+        "System.Void InventorySystem.Inventory::TargetRefreshItems(InventorySystem.Items.Identifiers.ItemIdentifier[])",
     );
     let (mut promise, mut collected, mut destroyed) = (false, false, false);
     let deadline = Instant::now() + Duration::from_secs(5);

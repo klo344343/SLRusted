@@ -122,6 +122,10 @@ pub struct SyncList {
 }
 
 impl SyncList {
+    /// Temporarily replace the initial items while preserving pending deltas and their skip count.
+    pub fn swap_initial_items(&mut self, items: &mut Vec<Vec<u8>>) {
+        std::mem::swap(&mut self.items, items);
+    }
     pub fn items(&self) -> &[Vec<u8>] {
         &self.items
     }
@@ -287,11 +291,22 @@ impl Component for ComponentState {
 }
 
 /// `NetworkBehaviour.Serialize`: a placeholder byte, the body, then the byte becomes the body
-/// length's low 8 bits (the receiver's safety check).
+/// length's low 8 bits (the receiver's safety check). The body is written straight into `w`, so
+/// neither the body nor its writer has to be allocated for every component. If `on_serialize`
+/// panics, the writer is rolled back to `start` and the panic is resumed: no partial component may
+/// be emitted as if it were complete.
 pub fn serialize_component(c: &dyn Component, w: &mut NetworkWriter, initial: bool) {
-    let mut body = NetworkWriter::new();
-    c.on_serialize(&mut body, initial);
-    w.write_u8(body.len() as u8).write_bytes(body.as_bytes());
+    let start = w.len();
+    w.write_u8(0);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        c.on_serialize(w, initial);
+    }));
+    if let Err(payload) = result {
+        w.truncate(start);
+        std::panic::resume_unwind(payload);
+    }
+    let body_len = w.len() - start - 1;
+    w.patch_u8(start, body_len as u8);
 }
 
 /// `(uint)(1 << i)` as C# computes it (the shift count is masked to 5 bits).
@@ -299,13 +314,78 @@ fn component_bit(i: usize) -> u64 {
     (1u32 << (i & 31)) as u64
 }
 
-/// `NetworkIdentity.SerializeServer`: the payloads for the owner and for other observers.
-/// Either is empty when nothing is dirty for it.
-pub fn serialize_server(
+/// Reusable writers for [`serialize_server_with`]. A replication loop keeps one of these instead
+/// of allocating three `NetworkWriter`s per object (and one per component before the in-place
+/// form of [`serialize_component`]).
+#[derive(Default)]
+pub struct SerializationScratch {
+    owner: NetworkWriter,
+    observers: NetworkWriter,
+    component: NetworkWriter,
+}
+
+impl SerializationScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// `NetworkIdentity.SerializeServer` with caller-owned scratch buffers. Writer capacities survive
+/// between calls; only the returned payloads are owned, once per object instead of once per
+/// component or observer.
+pub fn serialize_server_with(
+    scratch: &mut SerializationScratch,
     components: &mut [&mut dyn Component],
     initial: bool,
     now: f64,
 ) -> (Vec<u8>, Vec<u8>) {
+    serialize_server_writers(scratch, components, initial, now, false);
+    (
+        scratch.owner.as_bytes().to_vec(),
+        scratch.observers.as_bytes().to_vec(),
+    )
+}
+
+/// Serialize directly into the tick plan's retained payload buffers.
+pub fn serialize_server_into(
+    scratch: &mut SerializationScratch,
+    components: &mut [&mut dyn Component],
+    now: f64,
+    owner: &mut Vec<u8>,
+    observers: &mut Vec<u8>,
+) {
+    scratch.owner = NetworkWriter::from_buffer(std::mem::take(owner));
+    scratch.observers = NetworkWriter::from_buffer(std::mem::take(observers));
+    serialize_server_writers(scratch, components, false, now, false);
+    *owner = std::mem::take(&mut scratch.owner).into_bytes();
+    *observers = std::mem::take(&mut scratch.observers).into_bytes();
+}
+
+/// [`serialize_server_into`], but reuses one serialization when both recipient variants select
+/// exactly the same components. Returns `true` when the owner and observer payloads are
+/// byte-identical: only `owner` is then filled and the caller must treat the empty `observers`
+/// buffer as equal to it. Mirror's own `SerializeServer` writes the same bodies twice; identical
+/// bytes for an identical dirty mask let one write serve both recipients.
+///
+/// When the selections differ the result is byte-for-byte the same as
+/// [`serialize_server_into`] and the function returns `false`.
+pub fn serialize_server_into_shared(
+    scratch: &mut SerializationScratch,
+    components: &mut [&mut dyn Component],
+    now: f64,
+    owner: &mut Vec<u8>,
+    observers: &mut Vec<u8>,
+) -> bool {
+    scratch.owner = NetworkWriter::from_buffer(std::mem::take(owner));
+    scratch.observers = NetworkWriter::from_buffer(std::mem::take(observers));
+    let shared = serialize_server_writers(scratch, components, false, now, true);
+    *owner = std::mem::take(&mut scratch.owner).into_bytes();
+    *observers = std::mem::take(&mut scratch.observers).into_bytes();
+    shared
+}
+
+/// The owner and observer dirty masks of one object, in component index order.
+fn component_masks(components: &mut [&mut dyn Component], initial: bool, now: f64) -> (u64, u64) {
     let (mut owner_mask, mut observers_mask) = (0u64, 0u64);
     for (i, c) in components.iter().enumerate() {
         let s = c.state();
@@ -317,12 +397,43 @@ pub fn serialize_server(
             observers_mask |= component_bit(i);
         }
     }
-    let (mut owner, mut observers) = (NetworkWriter::new(), NetworkWriter::new());
+    (owner_mask, observers_mask)
+}
+
+/// Writes both payloads. `share_equal_masks` selects the single-payload form: when both masks are
+/// equal the bodies are written once into `owner` and `observers` is left empty. Returns whether
+/// that happened.
+fn serialize_server_writers(
+    scratch: &mut SerializationScratch,
+    components: &mut [&mut dyn Component],
+    initial: bool,
+    now: f64,
+    share_equal_masks: bool,
+) -> bool {
+    let (owner_mask, observers_mask) = component_masks(components, initial, now);
+    scratch.owner.clear();
+    scratch.observers.clear();
+    scratch.component.clear();
+    if share_equal_masks && owner_mask == observers_mask {
+        if owner_mask != 0 {
+            scratch.owner.write_var_u64(owner_mask);
+            for (i, c) in components.iter_mut().enumerate() {
+                if owner_mask & component_bit(i) == 0 {
+                    continue;
+                }
+                serialize_component(&**c, &mut scratch.owner, initial);
+                if !initial {
+                    c.state_mut().clear_dirty(now);
+                }
+            }
+        }
+        return true;
+    }
     if owner_mask != 0 {
-        owner.write_var_u64(owner_mask);
+        scratch.owner.write_var_u64(owner_mask);
     }
     if observers_mask != 0 {
-        observers.write_var_u64(observers_mask);
+        scratch.observers.write_var_u64(observers_mask);
     }
     if owner_mask | observers_mask != 0 {
         for (i, c) in components.iter_mut().enumerate() {
@@ -333,20 +444,31 @@ pub fn serialize_server(
             if !to_owner && !to_observers {
                 continue;
             }
-            let mut bytes = NetworkWriter::new();
-            serialize_component(&**c, &mut bytes, initial);
+            scratch.component.clear();
+            serialize_component(&**c, &mut scratch.component, initial);
             if to_owner {
-                owner.write_bytes(bytes.as_bytes());
+                scratch.owner.write_bytes(scratch.component.as_bytes());
             }
             if to_observers {
-                observers.write_bytes(bytes.as_bytes());
+                scratch.observers.write_bytes(scratch.component.as_bytes());
             }
             if !initial {
                 c.state_mut().clear_dirty(now);
             }
         }
     }
-    (owner.into_bytes(), observers.into_bytes())
+    false
+}
+
+/// `NetworkIdentity.SerializeServer`: the payloads for the owner and for other observers.
+/// Either is empty when nothing is dirty for it.
+pub fn serialize_server(
+    components: &mut [&mut dyn Component],
+    initial: bool,
+    now: f64,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut scratch = SerializationScratch::new();
+    serialize_server_with(&mut scratch, components, initial, now)
 }
 
 #[cfg(test)]
@@ -359,6 +481,31 @@ mod tests {
             SyncVars::new(vec![5, 3], (0..8u8).map(|i| vec![i]).collect()),
             0,
         )
+    }
+
+    #[test]
+    fn delta_serialization_keeps_caller_buffers_and_wire_bytes() {
+        let mut expected = toy();
+        let mut actual = toy();
+        expected.sync_vars.set(1, vec![11]);
+        actual.sync_vars.set(1, vec![11]);
+        let bytes = serialize_server(&mut [&mut expected], false, 1.0);
+        let mut owner = Vec::with_capacity(128);
+        let mut observers = Vec::with_capacity(128);
+        let owner_ptr = owner.as_ptr();
+        let observers_ptr = observers.as_ptr();
+        serialize_server_into(
+            &mut SerializationScratch::new(),
+            &mut [&mut actual],
+            1.0,
+            &mut owner,
+            &mut observers,
+        );
+        assert_eq!(
+            (owner.as_ptr(), observers.as_ptr()),
+            (owner_ptr, observers_ptr)
+        );
+        assert_eq!((owner, observers), bytes);
     }
 
     #[test]
@@ -393,5 +540,203 @@ mod tests {
         assert_eq!(owner[0], 0b10);
         assert!(observers.is_empty());
         assert!(!b.is_dirty(1.0));
+    }
+
+    #[test]
+    fn in_place_component_serialization_preserves_the_prefix() {
+        let c = toy();
+        let mut prefixed = NetworkWriter::new();
+        prefixed.write_u8(0xAA);
+        serialize_component(&c, &mut prefixed, true);
+        let mut plain = NetworkWriter::new();
+        serialize_component(&c, &mut plain, true);
+        assert_eq!(prefixed.as_bytes()[0], 0xAA);
+        assert_eq!(&prefixed.as_bytes()[1..], plain.as_bytes());
+    }
+
+    #[test]
+    fn safety_byte_keeps_the_legacy_low_byte_semantics_for_long_bodies() {
+        let c = ComponentState::new(SyncVars::new(vec![1], vec![vec![0x5A; 300]]), 0);
+        let mut w = NetworkWriter::new();
+        serialize_component(&c, &mut w, true);
+        assert_eq!(w.as_bytes()[0], (300 & 0xFF) as u8);
+        assert_eq!(w.len(), 301);
+    }
+
+    #[test]
+    fn panicking_serialization_leaves_no_partial_component() {
+        struct PanickingComponent {
+            state: ComponentState,
+            fail: bool,
+        }
+
+        impl Component for PanickingComponent {
+            fn state(&self) -> &ComponentState {
+                &self.state
+            }
+
+            fn state_mut(&mut self) -> &mut ComponentState {
+                &mut self.state
+            }
+
+            fn on_serialize(&self, w: &mut NetworkWriter, initial: bool) {
+                w.write_u8(0x11);
+                if self.fail {
+                    panic!("serialization failed");
+                }
+                self.state.on_serialize(w, initial);
+            }
+        }
+
+        let mut w = NetworkWriter::new();
+        w.write_u8(0xAA);
+        let failing = PanickingComponent {
+            state: toy(),
+            fail: true,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            serialize_component(&failing, &mut w, true);
+        }));
+        assert!(result.is_err());
+        assert_eq!(w.as_bytes(), &[0xAA], "partial bytes must be rolled back");
+
+        let working = PanickingComponent {
+            state: toy(),
+            fail: false,
+        };
+        serialize_component(&working, &mut w, true);
+        let mut expected = NetworkWriter::new();
+        serialize_component(&working, &mut expected, true);
+        assert_eq!(&w.as_bytes()[1..], expected.as_bytes());
+    }
+
+    #[test]
+    fn scratch_serialization_is_byte_identical_and_reusable() {
+        fn dirty_components() -> (ComponentState, ComponentState) {
+            let mut a = toy();
+            let mut b = toy();
+            b.sync_mode = SyncMode::Owner;
+            a.sync_vars.set(0, vec![0xA1]);
+            b.sync_vars.set(0, vec![0xB1]);
+            (a, b)
+        }
+
+        let (mut a, mut b) = dirty_components();
+        let expected = serialize_server(&mut [&mut a, &mut b], false, 1.0);
+        let mut scratch = SerializationScratch::new();
+        for now in [1.0, 2.0, 3.0] {
+            let (mut a, mut b) = dirty_components();
+            let actual = serialize_server_with(&mut scratch, &mut [&mut a, &mut b], false, now);
+            assert_eq!(
+                actual, expected,
+                "reused writers must not leak earlier state"
+            );
+        }
+        assert!(!scratch.owner.is_empty() || !scratch.observers.is_empty());
+    }
+
+    #[test]
+    fn shared_serialization_matches_the_two_writer_form() {
+        fn check(build: impl Fn() -> Vec<Box<dyn Component>>) {
+            let mut expected_owner = Vec::new();
+            let mut expected_observers = Vec::new();
+            {
+                let mut components = build();
+                let mut refs: Vec<&mut dyn Component> = components
+                    .iter_mut()
+                    .map(|c| &mut **c as &mut dyn Component)
+                    .collect();
+                serialize_server_into(
+                    &mut SerializationScratch::new(),
+                    &mut refs,
+                    1.0,
+                    &mut expected_owner,
+                    &mut expected_observers,
+                );
+            }
+            let mut owner = Vec::with_capacity(64);
+            let mut observers = Vec::with_capacity(64);
+            let shared = {
+                let mut components = build();
+                let mut refs: Vec<&mut dyn Component> = components
+                    .iter_mut()
+                    .map(|c| &mut **c as &mut dyn Component)
+                    .collect();
+                serialize_server_into_shared(
+                    &mut SerializationScratch::new(),
+                    &mut refs,
+                    1.0,
+                    &mut owner,
+                    &mut observers,
+                )
+            };
+            assert_eq!(
+                shared,
+                expected_owner == expected_observers,
+                "sharing is only valid for byte-identical payloads"
+            );
+            assert_eq!(owner, expected_owner);
+            if shared {
+                assert!(observers.is_empty(), "the shared half stays empty");
+                assert_eq!(owner, expected_observers);
+            } else {
+                assert_eq!(observers, expected_observers);
+            }
+        }
+
+        // A default component selects the same mask for owner and observers.
+        check(|| {
+            let mut c = toy();
+            c.sync_vars.set(1, vec![11]);
+            vec![Box::new(c)]
+        });
+        // Owner-only: the observer payload is empty, so the two selections differ.
+        check(|| {
+            let mut c = toy();
+            c.sync_mode = SyncMode::Owner;
+            c.sync_vars.set(1, vec![11]);
+            vec![Box::new(c)]
+        });
+        // One owner-only and one observer component: both payloads are non-empty and differ.
+        check(|| {
+            let mut owned = toy();
+            owned.sync_mode = SyncMode::Owner;
+            owned.sync_vars.set(0, vec![0xB1]);
+            let mut shared = toy();
+            shared.sync_vars.set(3, vec![0xC3]);
+            vec![Box::new(owned), Box::new(shared)]
+        });
+        // Nothing dirty: both payloads are empty, which is trivially shared.
+        check(|| vec![Box::new(toy())]);
+    }
+
+    #[test]
+    fn shared_serialization_clears_dirty_bits_unconditionally() {
+        let mut plain = toy();
+        let mut shared = toy();
+        plain.sync_vars.set(0, vec![1]);
+        shared.sync_vars.set(0, vec![1]);
+        let mut owner = Vec::new();
+        let mut observers = Vec::new();
+        assert!(serialize_server_into_shared(
+            &mut SerializationScratch::new(),
+            &mut [&mut shared],
+            1.0,
+            &mut owner,
+            &mut observers,
+        ));
+        assert!(!shared.is_dirty(1.0));
+        let mut reference_owner = Vec::new();
+        let mut reference_observers = Vec::new();
+        serialize_server_into(
+            &mut SerializationScratch::new(),
+            &mut [&mut plain],
+            1.0,
+            &mut reference_owner,
+            &mut reference_observers,
+        );
+        assert!(!plain.is_dirty(1.0));
+        assert_eq!(owner, reference_owner);
+        assert!(observers.is_empty());
     }
 }

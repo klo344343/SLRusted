@@ -19,6 +19,7 @@ pub struct TestServer {
 pub struct ServerOptions {
     pub seed: i32,
     pub slots: u32,
+    pub tickrate: Option<u32>,
     /// Extra TOML appended to the generated config (sections like `[gameplay]`).
     pub settings: String,
     /// Path to the server binary; defaults to `target/release/slrusted` next to the workspace.
@@ -34,6 +35,7 @@ impl ServerOptions {
         Self {
             seed: 12345,
             slots: 20,
+            tickrate: None,
             settings: String::new(),
             binary: None,
             data: data.into(),
@@ -66,8 +68,13 @@ impl TestServer {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let config = dir.join("slrusted.toml");
         let settings = format!(
-            "[network]\nslots = {}\n\n[world]\nseed = {}\n\n{}",
-            options.slots, options.seed, options.settings
+            "[network]\nslots = {}\n{}\n[world]\nseed = {}\n\n{}",
+            options.slots,
+            options
+                .tickrate
+                .map_or_else(String::new, |n| format!("tickrate = {n}\n")),
+            options.seed,
+            options.settings
         );
         std::fs::write(&config, settings).map_err(|e| e.to_string())?;
         let log_path = dir.join("server.log");

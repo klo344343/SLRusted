@@ -1,7 +1,12 @@
 /target/
+/target-agent03/
+# Per-agent isolated Cargo target directories.
+/.target-*/
 # Data generated locally from the user's own copy of the game. Never commit:
 # decompiled code and extracted assets are Northwood's property (see PLAN.md §2).
 /data/
+# Local copies of the original game's translation resources are not redistributable.
+/Translations/
 # Local reference vectors generated using the game's assemblies; never distribute them.
 /crates/mirror-proto/tests/fixtures/mirror_vectors.json
 /crates/sl-auth/tests/fixtures/game_auth_vectors.json

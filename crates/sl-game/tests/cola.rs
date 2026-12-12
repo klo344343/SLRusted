@@ -95,7 +95,7 @@ fn setup() -> Option<Setup> {
         .unwrap()
         .unwrap();
     session.on_player_added(1);
-    session.force_start(&mut world);
+    session.force_start(&mut world, 0.0);
     let mut now = 1.0;
     session.set_role(
         1,

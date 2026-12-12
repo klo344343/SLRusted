@@ -1017,7 +1017,13 @@ impl Session {
                 DummyActionKind::Use(serial, start) => {
                     let mut payload = NetworkWriter::new();
                     payload.write_u8(u8::from(!start)).write_u16(serial);
-                    self.on_usable(dummy, payload.as_bytes(), server, now);
+                    self.on_usable_with_simulation(
+                        dummy,
+                        payload.as_bytes(),
+                        server,
+                        now,
+                        self.simulation_now,
+                    );
                     continue;
                 }
                 DummyActionKind::CandyEat(serial, index) => {

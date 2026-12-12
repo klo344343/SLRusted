@@ -119,6 +119,18 @@ fn fixture() -> Option<Fixture> {
 }
 
 impl Fixture {
+    fn update_gameplay(&mut self, now: f64) {
+        self.session
+            .update(&self.players, &mut self.world, &mut self.server, &[], now);
+    }
+
+    fn dummy_action(&mut self, conn: ConnectionId, group: &str, action: &str, now: f64) {
+        let player_id = self.players.get(conn).unwrap().player_id;
+        let command = format!("dummy action {player_id} {group} {action}");
+        let response = self.run(&Sender::Console, &command, now).unwrap();
+        assert_eq!(response, "Action requested on 1 dummy!", "{command}");
+    }
+
     fn set_role(&mut self, conn: ConnectionId, r: i8) {
         self.session.set_role(
             conn,
@@ -214,6 +226,66 @@ impl Fixture {
         admin::comms::receive(&mut ctx, sender, id, data);
         self.requests.logs.last().map(|(text, _)| text.clone())
     }
+}
+
+#[test]
+fn goto_uses_the_target_pivot_and_publishes_to_an_observer() {
+    use sl_game::fpc::{FPC_POSITION, SyncData, read_player_id};
+    use sl_game::waypoints::RelativePosition;
+
+    const OVERRIDE: &str =
+        "PlayerRoles.FirstPersonControl.NetworkMessages.FpcPositionOverrideMessage";
+
+    let Some(mut f) = fixture() else { return };
+    f.session.waypoints = Waypoints::from_net_ids(vec![(100, [0.0; 3])]);
+    f.set_role(2, role::SCIENTIST);
+    let ready = [(1, "one".into()), (2, "two".into())];
+    let from = [1.0, 4.0, 1.0];
+    let destination = [4.0, 2.0, 0.0];
+    assert!(f.session.teleport(1, from, &mut f.server, 1.0));
+    assert!(f.session.teleport(2, destination, &mut f.server, 1.0));
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &ready, 1.0);
+    f.server.flush(1.0);
+    while f.server.poll_transmit().is_some() {}
+
+    let target_id = f.players.get(2).unwrap().player_id;
+    let moved_id = f.players.get(1).unwrap().player_id;
+    let reply = f
+        .run(&Sender::Player(1), &format!("goto {target_id}"), 1.1)
+        .unwrap();
+    assert!(reply.contains("Done!"), "{reply}");
+    assert_eq!(f.session.role(1).unwrap().position, destination);
+    let expected = f.session.fpc_state(1).unwrap().position;
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &ready, 1.1);
+    f.server.flush(1.1);
+
+    let mut owner_position = None;
+    let mut observer_position = None;
+    while let Some(tx) = f.server.poll_transmit() {
+        for message in unbatch(&tx.data).unwrap().1 {
+            let (id, payload) = unpack(message).unwrap();
+            let mut reader = NetworkReader::new(payload);
+            if id == mirror_proto::message_id(OVERRIDE) {
+                assert_eq!(tx.conn, 1);
+                assert!(owner_position.is_none());
+                owner_position = Some(RelativePosition::read(&mut reader).unwrap());
+            }
+            if tx.conn != 2 || id != mirror_proto::message_id(FPC_POSITION) {
+                continue;
+            }
+            for _ in 0..reader.read_u16().unwrap() {
+                let player_id = read_player_id(&mut reader).unwrap();
+                let sync = SyncData::read(&mut reader).unwrap();
+                if player_id == moved_id {
+                    observer_position = sync.position;
+                }
+            }
+        }
+    }
+    assert_eq!(owner_position, Some(expected));
+    assert_eq!(observer_position, Some(expected));
 }
 
 /// Load the extracted item prefabs needed by inventory-dependent dummy tests.
@@ -812,6 +884,7 @@ fn dummy_equip_broadcasts_cur_item_to_observers() {
     // Clear the spawn/loadout state before the action so the assertion sees only the equip.
     // Mirror's `syncInterval` for Inventory is 0.1 s (identities.json), so the next flush must
     // be at least that far away to carry the new `CurItem` delta.
+    f.update_gameplay(1.05);
     assert!(
         cur_item_deltas(
             &mut f,
@@ -1249,6 +1322,419 @@ fn dummy_firearm_key_click_fires_through_the_normal_command_handler() {
     );
 }
 
+fn observer_autosync(f: &mut Fixture, serial: u16, now: f64) -> Vec<Vec<u8>> {
+    use sl_game::firearms::{AUTOSYNC_MESSAGE, read_autosync};
+
+    let id = mirror_proto::message_id(AUTOSYNC_MESSAGE);
+    f.server.flush(now);
+    let mut payloads = Vec::new();
+    while let Some(tx) = f.server.poll_transmit() {
+        if tx.conn == 2 {
+            for message in unbatch(&tx.data).unwrap().1 {
+                if let Ok((header, payload)) = unpack(message)
+                    && header == id
+                    && let Ok((owner_serial, _, data)) = read_autosync(payload)
+                    && owner_serial == serial
+                {
+                    payloads.push(data);
+                }
+            }
+        }
+    }
+    payloads
+}
+
+fn observer_received(
+    f: &mut Fixture,
+    observer: ConnectionId,
+    now: f64,
+    matches: impl Fn(&[u8]) -> bool,
+) -> bool {
+    f.server.flush(now);
+    let mut seen = false;
+    while let Some(tx) = f.server.poll_transmit() {
+        if tx.conn == observer {
+            seen |= unbatch(&tx.data).unwrap().1.into_iter().any(&matches);
+        }
+    }
+    seen
+}
+
+#[test]
+fn dummy_join_preserves_authoritative_shoot_and_reload_and_their_observer_packets() {
+    use sl_game::inventory::item;
+
+    let Some(mut f) = fixture() else { return };
+    if !install_inventory_data(&mut f) {
+        return;
+    }
+    f.run(&Sender::Console, "dummy spawn Armed", 1.0).unwrap();
+    let dummy = f.players.dummies()[0];
+    f.set_role(dummy, role::CLASS_D);
+    f.set_role(2, role::SCIENTIST);
+    assert!(f.session.teleport(dummy, [0.0; 3], &mut f.server, 1.0));
+    assert!(f.session.teleport(2, [2.0, 0.0, 0.0], &mut f.server, 1.0));
+    let inv = f.session.inventories_mut().unwrap();
+    inv.give(
+        dummy,
+        item::GUN_COM15,
+        1,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.0,
+    );
+    let serial = inv
+        .items(dummy)
+        .into_iter()
+        .find(|&(_, kind)| kind == item::GUN_COM15)
+        .unwrap()
+        .0;
+    let ammo_type = inv.firearms.reserve_ammo_type(serial).unwrap();
+    let template = inv.firearms.templates.get(item::GUN_COM15).unwrap();
+    let shooting = template.action_sync_id();
+    let reloader = template.reloader_sync_id();
+    assert!(
+        inv.collect_ammo(
+            dummy,
+            ammo_type,
+            10,
+            &f.players,
+            &f.world,
+            &mut f.server,
+            1.0
+        ) > 0
+    );
+    let group = format!("GunCOM15_(#{serial})");
+    f.update_gameplay(1.01);
+    assert!(!f.server.has_connection(dummy));
+    f.dummy_action(dummy, &group, "Equip", 1.02);
+    assert_eq!(f.session.inventory_current(dummy), serial);
+    for frame in 11..=30 {
+        f.update_gameplay(f64::from(frame) * 0.1);
+    }
+    let _ = observer_autosync(&mut f, serial, 3.0);
+
+    let ammo = |fixture: &Fixture| {
+        let gun = fixture
+            .session
+            .inventories()
+            .unwrap()
+            .firearms
+            .get(serial)
+            .unwrap();
+        gun.magazine_ammo() + gun.chambered()
+    };
+    let loaded = ammo(&f);
+    let reserve = f
+        .session
+        .inventories()
+        .unwrap()
+        .reserve_ammo(dummy, ammo_type);
+    f.dummy_action(dummy, &group, "Shoot->Click", 3.10);
+    f.update_gameplay(3.11);
+    f.update_gameplay(3.20);
+    let after_shot = ammo(&f);
+    assert_eq!(after_shot, loaded - 1);
+    assert!(
+        observer_autosync(&mut f, serial, 3.20)
+            .iter()
+            .any(|payload| payload.first() == Some(&shooting))
+    );
+
+    f.update_gameplay(3.8);
+    f.dummy_action(dummy, &group, "Reload->Click", 3.9);
+    for frame in 40..=90 {
+        f.update_gameplay(f64::from(frame) * 0.1);
+    }
+    let reloaded = ammo(&f);
+    assert!(reloaded > after_shot);
+    let remaining = f
+        .session
+        .inventories()
+        .unwrap()
+        .reserve_ammo(dummy, ammo_type);
+    assert_eq!(
+        reloaded + i32::from(remaining),
+        after_shot + i32::from(reserve)
+    );
+    assert!(
+        observer_autosync(&mut f, serial, 9.0)
+            .iter()
+            .any(|payload| payload.first() == Some(&reloader))
+    );
+}
+
+#[test]
+fn dummy_join_preserves_micro_hid_hold_release_and_observer_cycle() {
+    use sl_game::inventory::item;
+    use sl_game::microhid::{input, phase};
+
+    let Some(mut f) = fixture() else { return };
+    if !install_inventory_data(&mut f) {
+        return;
+    }
+    f.run(&Sender::Console, "dummy spawn Hid", 1.0).unwrap();
+    let dummy = f.players.dummies()[0];
+    f.set_role(dummy, role::CLASS_D);
+    let inv = f.session.inventories_mut().unwrap();
+    inv.give(
+        dummy,
+        item::MICRO_HID,
+        1,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.0,
+    );
+    let serial = inv
+        .items(dummy)
+        .into_iter()
+        .find(|&(_, kind)| kind == item::MICRO_HID)
+        .unwrap()
+        .0;
+    let cycle = inv.microhids.template.as_ref().unwrap().cycle_sync;
+    let group = format!("MicroHID_(#{serial})");
+    f.update_gameplay(1.01);
+    assert!(!f.server.has_connection(dummy));
+    f.dummy_action(dummy, &group, "Equip", 1.02);
+    f.update_gameplay(1.03);
+    f.update_gameplay(3.0);
+    let _ = observer_autosync(&mut f, serial, 3.0);
+
+    let read = |fixture: &Fixture| {
+        let hid = fixture
+            .session
+            .inventories()
+            .unwrap()
+            .microhids
+            .get(serial)
+            .unwrap();
+        (hid.input, hid.phase, hid.energy)
+    };
+    f.dummy_action(dummy, &group, "Shoot->Hold", 3.1);
+    for frame in 32..=69 {
+        f.update_gameplay(f64::from(frame) * 0.1);
+    }
+    let (keys, current_phase, energy) = read(&f);
+    assert_eq!(keys, input::PRIMARY);
+    assert_eq!(current_phase, phase::FIRING);
+    assert!(energy < 1.0);
+    assert!(
+        observer_autosync(&mut f, serial, 6.9)
+            .iter()
+            .any(|payload| payload.first() == Some(&cycle))
+    );
+    f.dummy_action(dummy, &group, "Shoot->Release", 7.0);
+    f.update_gameplay(7.1);
+    assert_eq!(read(&f).0, 0);
+    assert_eq!(read(&f).1, phase::WINDING_DOWN);
+}
+
+#[test]
+fn dummy_join_preserves_grenade_drop_search_and_consumable_effects() {
+    use mirror_proto::NetworkWriter;
+    use sl_game::damage::{DamageHandler, translation};
+    use sl_game::inventory::item;
+    use sl_game::pickups::SEARCH_REQUEST;
+
+    let Some(mut f) = fixture() else { return };
+    if !install_inventory_data(&mut f) {
+        return;
+    }
+    f.run(&Sender::Console, "dummy spawn Supply", 1.0).unwrap();
+    let dummy = f.players.dummies()[0];
+    f.set_role(dummy, role::CLASS_D);
+    f.set_role(2, role::SCIENTIST);
+    f.session.config.spawn_protect.enabled = false;
+    let identities = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/identities.json");
+    let templates = sl_proto::Templates::load(&f.schema, &identities).unwrap();
+    assert!(f.session.set_grenade_templates(&templates) > 0);
+    let inv = f.session.inventories_mut().unwrap();
+    for kind in [item::GRENADE_HE, item::MEDKIT] {
+        inv.give(dummy, kind, 1, &f.players, &mut f.world, &mut f.server, 1.0);
+    }
+    let find_serial = |kind| {
+        inv.items(dummy)
+            .into_iter()
+            .find(|&(_, item)| item == kind)
+            .unwrap()
+            .0
+    };
+    let grenade = find_serial(item::GRENADE_HE);
+    let medkit = find_serial(item::MEDKIT);
+    let grenade_type = f
+        .schema
+        .enum_name("ItemType", i64::from(item::GRENADE_HE))
+        .unwrap();
+    let label = format!("{grenade_type} (#{grenade})");
+    let group = label.replace(' ', "_");
+    f.update_gameplay(1.01);
+    assert!(!f.server.has_connection(dummy));
+    f.dummy_action(dummy, &group, "Equip", 1.02);
+    f.update_gameplay(1.03);
+    assert_eq!(f.session.inventory_current(dummy), grenade);
+    let actions = f.session.dummy_actions(dummy);
+    assert!(!actions.iter().any(|(item_group, action, _)| {
+        item_group == &label && (action.starts_with("Shoot->") || action.starts_with("Zoom->"))
+    }));
+    f.dummy_action(dummy, &group, "Drop", 1.1);
+    assert_eq!(f.session.inventory_current(dummy), 0);
+    let pickup = f
+        .session
+        .pickup_views(&f.world)
+        .into_iter()
+        .find(|item| item.serial == grenade)
+        .unwrap();
+    assert_eq!(pickup.item_type, item::GRENADE_HE);
+    assert!(!pickup.locked);
+    assert!(
+        f.session
+            .teleport(dummy, pickup.position, &mut f.server, 1.11)
+    );
+    assert!(observer_received(&mut f, 2, 1.11, |message| {
+        matches!(Message::decode(message), Ok(Some(Message::Spawn(spawn))) if spawn.net_id == pickup.net_id)
+    }));
+
+    // SearchRequest belongs to the interaction pipeline. It remains usable by a
+    // server-driven hub even though there is no pickup action in DummyKeyEmulator.
+    let mut request = NetworkWriter::new();
+    request
+        .write_u8(1)
+        .write_u32(pickup.net_id)
+        .write_f64(1.2)
+        .write_f64(2.0);
+    assert!(f.session.on_search(
+        dummy,
+        mirror_proto::message_id(SEARCH_REQUEST),
+        request.as_bytes(),
+        &mut f.world,
+        &mut f.server,
+        1.2
+    ));
+    f.update_gameplay(2.0);
+    assert!(
+        f.session
+            .inventory_items(dummy)
+            .contains(&(grenade, item::GRENADE_HE))
+    );
+    assert!(f.world.get(pickup.net_id).is_none());
+    assert!(observer_received(&mut f, 2, 2.0, |message| {
+        matches!(Message::decode(message), Ok(Some(Message::ObjectDestroy { net_id })) if net_id == pickup.net_id)
+    }));
+
+    let (_, dealt) = f.session.deal_damage(
+        dummy,
+        DamageHandler::universal(20.0, translation::UNKNOWN),
+        None,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        2.1,
+    );
+    assert_eq!(dealt, 20.0);
+    let injured = f.session.health(dummy).unwrap().health;
+    let group = format!("Medkit_(#{medkit})");
+    f.dummy_action(dummy, &group, "Equip", 2.2);
+    f.dummy_action(dummy, &group, "UsableItem->Start", 2.3);
+    let start_packet = sl_game::medicines::status_message(medkit, true);
+    assert!(observer_received(&mut f, 2, 2.3, |message| message == start_packet));
+    for frame in 24..=100 {
+        f.update_gameplay(f64::from(frame) * 0.1);
+    }
+    assert!(f.session.health(dummy).unwrap().health > injured);
+    assert!(
+        !f.session
+            .inventory_items(dummy)
+            .contains(&(medkit, item::MEDKIT))
+    );
+
+    // The same HE can still be armed and thrown through the normal player protocol after
+    // transfer out of a Dummy's inventory.
+    f.dummy_action(dummy, &label.replace(' ', "_"), "Drop", 10.1);
+    let pickup = f
+        .session
+        .pickup_views(&f.world)
+        .into_iter()
+        .find(|item| item.serial == grenade)
+        .unwrap();
+    assert!(f.session.teleport(2, pickup.position, &mut f.server, 10.1));
+    request.clear();
+    request
+        .write_u8(2)
+        .write_u32(pickup.net_id)
+        .write_f64(10.2)
+        .write_f64(11.0);
+    assert!(f.session.on_search(
+        2,
+        mirror_proto::message_id(SEARCH_REQUEST),
+        request.as_bytes(),
+        &mut f.world,
+        &mut f.server,
+        10.2
+    ));
+    f.update_gameplay(11.0);
+    assert!(
+        f.session
+            .inventory_items(2)
+            .contains(&(grenade, item::GRENADE_HE))
+    );
+    assert!(
+        f.session
+            .inventories_mut()
+            .unwrap()
+            .select(2, &grenade.to_le_bytes(), &f.players, &mut f.world)
+            .is_some()
+    );
+
+    const BEGIN: u8 = 0;
+    const FULL_THROW: u8 = 2;
+    request.clear();
+    request.write_u16(grenade).write_u8(BEGIN);
+    assert!(f.session.on_throwable(
+        2,
+        request.as_bytes(),
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        11.1
+    ));
+    f.server.flush(11.1);
+    while f.server.poll_transmit().is_some() {}
+    request.clear();
+    request
+        .write_u16(grenade)
+        .write_u8(FULL_THROW)
+        .write_i8(0)
+        .write_i8(0)
+        .write_i8(0)
+        .write_i8(i8::MAX);
+    f.session
+        .waypoints
+        .relative(pickup.position)
+        .write(&mut request);
+    request.write_vector3([0.0; 3]);
+    let before: std::collections::BTreeSet<_> = f.world.objects().map(|(id, _)| id).collect();
+    assert!(f.session.on_throwable(
+        2,
+        request.as_bytes(),
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        13.0
+    ));
+    assert_eq!(f.world.objects().count(), before.len() + 1);
+    let projectile = f
+        .world
+        .objects()
+        .find(|(id, _)| !before.contains(id))
+        .unwrap()
+        .0;
+    assert!(observer_received(&mut f, 1, 13.0, |message| {
+        matches!(Message::decode(message), Ok(Some(Message::Spawn(spawn))) if spawn.net_id == projectile)
+    }));
+}
+
 #[test]
 fn dummy_flashlight_button_requires_the_mounted_attachment() {
     use sl_game::inventory::item;
@@ -1383,6 +1869,9 @@ fn role_key_rpcs(f: &mut Fixture, now: f64) -> Vec<SubroutineMessage> {
     let id = mirror_proto::message_id(SUBROUTINE_MESSAGE);
     let mut out = Vec::new();
     while let Some(tx) = f.server.poll_transmit() {
+        if tx.conn != 2 {
+            continue;
+        }
         for message in unbatch(&tx.data).unwrap().1 {
             let Ok((header, payload)) = unpack(message) else {
                 continue;
@@ -1517,8 +2006,8 @@ fn dummy_role_key_synthesizes_a_real_subroutine_command() {
     let dummy = f.players.dummies()[0];
     let player_id = f.players.get(dummy).unwrap().player_id;
     f.set_role(dummy, role::SCP_049);
-    f.session
-        .update_dummy_role_keys(&f.players, &mut f.world, &mut f.server, 1.01);
+    f.update_gameplay(1.01);
+    assert!(!f.server.has_connection(dummy));
     let _ = role_key_rpcs(&mut f, 1.02);
 
     assert_eq!(
@@ -1530,8 +2019,7 @@ fn dummy_role_key_synthesizes_a_real_subroutine_command() {
         .unwrap(),
         "Action requested on 1 dummy!"
     );
-    f.session
-        .update_dummy_role_keys(&f.players, &mut f.world, &mut f.server, 1.04);
+    f.update_gameplay(1.04);
     let rpcs = role_key_rpcs(&mut f, 1.05);
     assert!(
         rpcs.iter().any(|msg| {
@@ -1553,8 +2041,8 @@ fn dummy_held_role_key_writes_bool_payloads_on_press_and_release() {
     let dummy = f.players.dummies()[0];
     let player_id = f.players.get(dummy).unwrap().player_id;
     f.set_role(dummy, role::SCP_939);
-    f.session
-        .update_dummy_role_keys(&f.players, &mut f.world, &mut f.server, 1.45);
+    f.update_gameplay(1.45);
+    assert!(!f.server.has_connection(dummy));
     let _ = role_key_rpcs(&mut f, 1.5);
     assert_eq!(
         f.run(
@@ -1565,8 +2053,7 @@ fn dummy_held_role_key_writes_bool_payloads_on_press_and_release() {
         .unwrap(),
         "Action requested on 1 dummy!"
     );
-    f.session
-        .update_dummy_role_keys(&f.players, &mut f.world, &mut f.server, 1.51);
+    f.update_gameplay(1.51);
     let rpcs = role_key_rpcs(&mut f, 1.51);
     assert!(
         rpcs.iter().any(|msg| {
@@ -1589,8 +2076,7 @@ fn dummy_held_role_key_writes_bool_payloads_on_press_and_release() {
         .unwrap(),
         "Action requested on 1 dummy!"
     );
-    f.session
-        .update_dummy_role_keys(&f.players, &mut f.world, &mut f.server, 1.61);
+    f.update_gameplay(1.61);
     let rpcs = role_key_rpcs(&mut f, 1.61);
     assert!(
         rpcs.iter().any(|msg| {
@@ -1608,7 +2094,7 @@ fn dummy_late_join_uses_shared_user_id_after_round_start() {
     let Some(mut f) = fixture() else { return };
     f.session.config.late_join_time = 100.0;
     f.session.config.team_queue = "1".to_owned();
-    assert!(f.session.force_start(&mut f.world));
+    assert!(f.session.force_start(&mut f.world, 0.0));
     let ready: Vec<_> = f
         .join_order
         .iter()
@@ -1639,7 +2125,7 @@ fn dummy_present_at_round_start_counts_as_previously_spawned() {
     f.run(&Sender::Console, "dummy spawn Original", 0.5)
         .unwrap();
     let original = f.players.dummies()[0];
-    assert!(f.session.force_start(&mut f.world));
+    assert!(f.session.force_start(&mut f.world, 0.0));
     let ready = vec![(original, sl_game::auth::DUMMY_USER_ID.to_owned())];
     f.session
         .update(&f.players, &mut f.world, &mut f.server, &ready, 1.0);
@@ -2033,6 +2519,7 @@ impl Fixture {
             player_id: handle.player_id,
             nickname: format!("Player{conn}"),
             role,
+            unit_name_id: 0,
         }
     }
 
@@ -2225,6 +2712,7 @@ fn explosion_after_disconnecting_reports_a_disconnected_attacker() {
         player_id: 7,
         nickname: "Gone".into(),
         role: role::CHAOS_CONSCRIPT,
+        unit_name_id: 0,
     };
     let handler = sl_game::damage::DamageHandler {
         attacker: Some(ghost),
@@ -2367,10 +2855,30 @@ fn multiple_dummies_share_the_dummy_id_with_distinct_identities() {
 
 #[test]
 fn late_joining_observer_receives_the_existing_dummy() {
+    use sl_game::firearms::ATTACHMENT_CODE_PACK;
+    use sl_game::inventory::item;
+    use sl_game::roles::ROLE_SYNC_INFO_PACK;
+
     let Some(mut f) = fixture() else { return };
+    if !install_inventory_data(&mut f) {
+        return;
+    }
     f.run(&Sender::Console, "dummy spawn LateBot", 1.0).unwrap();
     let dummy = f.players.dummies()[0];
     let net_id = f.players.get(dummy).unwrap().net_id;
+    assert!(!f.server.has_connection(dummy));
+    f.set_role(dummy, role::SCIENTIST);
+    f.session.inventories_mut().unwrap().give(
+        dummy,
+        item::GUN_COM15,
+        1,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.0,
+    );
+    let before = f.session.inventories().unwrap().items(dummy);
+    assert!(before.iter().any(|entry| entry.1 == item::GUN_COM15));
     f.server.flush(1.0);
     while f.server.poll_transmit().is_some() {}
 
@@ -2382,8 +2890,13 @@ fn late_joining_observer_receives_the_existing_dummy() {
         .unwrap();
     f.session.on_player_added(late);
     f.roles.on_player_added(late);
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &[], 2.0);
     f.server.flush(2.0);
+    assert_eq!(f.session.role(dummy).unwrap().role, role::SCIENTIST);
+    assert_eq!(f.session.inventories().unwrap().items(dummy), before);
     let mut seen = false;
+    let mut snapshots = Vec::new();
     while let Some(tx) = f.server.poll_transmit() {
         if tx.conn != late {
             continue;
@@ -2396,9 +2909,22 @@ fn late_joining_observer_receives_the_existing_dummy() {
                 assert!(!spawn.is_owner && !spawn.is_local_player);
                 seen = true;
             }
+            let (id, _) = unpack(message).unwrap();
+            if id == mirror_proto::message_id(ROLE_SYNC_INFO_PACK)
+                || id == mirror_proto::message_id(ATTACHMENT_CODE_PACK)
+            {
+                snapshots.push(id);
+            }
         }
     }
     assert!(seen, "the late joiner did not receive the dummy spawn");
+    assert_eq!(
+        snapshots,
+        [
+            mirror_proto::message_id(ROLE_SYNC_INFO_PACK),
+            mirror_proto::message_id(ATTACHMENT_CODE_PACK),
+        ]
+    );
 }
 
 #[test]

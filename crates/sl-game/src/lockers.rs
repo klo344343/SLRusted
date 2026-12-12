@@ -3,7 +3,7 @@
 //! chambers with the chamber's permissions; the items inside stay locked until the chamber is
 //! first opened, and some are only spawned then.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use mirror_proto::{NetworkWriter, RemoteCall, function_hash};
@@ -15,11 +15,14 @@ use sl_net::MirrorServer;
 use sl_net::server::RELIABLE;
 use sl_net::world::World;
 use sl_physics::PanelMotion;
-use sl_physics::math::q_rebased;
+use sl_physics::math::{Affine, q_rebased};
 use sl_proto::ObjectTemplate;
+use sl_proto::templates::DoorCompiledCurves;
 
+use crate::door_curves::Playback;
 use crate::doors::{Interactor, MAX_DISTANCE, PermissionFeedback, check_permissions};
 use crate::geometry::{add, multiply, rotate};
+use crate::locker_curves::ChamberCurves;
 
 const RPC_DENIED: &str = "System.Void MapGeneration.Distributors.Locker::RpcPlayDenied(System.Byte,Interactables.Interobjects.DoorUtils.DoorPermissionFlags)";
 /// `Locker.DeniedCooldownDuration`.
@@ -59,7 +62,9 @@ struct Chamber {
 }
 
 /// A chamber's flap animation: the clip's two durations, the panels it moves and the progress the
-/// server has interpolated so far (0 closed, 1 open).
+/// server has interpolated so far (0 closed, 1 open). When the extracted streamed curves can be
+/// evaluated, `native`/`playback` drive the exact pose instead; `progress` is still maintained for
+/// the physics-state bookkeeping.
 #[derive(Debug)]
 struct ChamberAnim {
     open_time: f32,
@@ -69,6 +74,50 @@ struct ChamberAnim {
     panels: Vec<LockerPanel>,
     progress: f32,
     target: f32,
+    /// Exact streamed-curve evaluation, when the chamber's clips support it.
+    native: Option<NativeChamber>,
+    /// Animator state timing for `native`.
+    playback: Option<Playback>,
+    pickup_waypoint: Option<PickupWaypoint>,
+}
+
+/// A chamber's validated native curves and the world placement of its identity root.
+#[derive(Clone, Debug)]
+struct NativeChamber {
+    curves: ChamberCurves,
+    root: Affine,
+    /// Prefab-relative prefix the collision world's collider paths start with.
+    prefix: String,
+}
+
+/// What changed for one collision group: the linear flap progress or the exact panel motions.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LockerPhysicsChange {
+    Linear(f32),
+    Native(Vec<(String, Affine)>),
+}
+
+impl ChamberAnim {
+    /// The full prefab paths of the animated panels and their world motions for the current state.
+    fn native_motions(&self) -> Option<Vec<(String, Affine)>> {
+        let native = self.native.as_ref()?;
+        let playback = self.playback.as_ref()?;
+        let motions = native.curves.motions(playback, native.root)?;
+        Some(
+            motions
+                .into_iter()
+                .map(|(path, motion)| (format!("{}{path}", native.prefix), motion))
+                .collect(),
+        )
+    }
+
+    /// The collision update for this chamber's current state.
+    fn change(&self) -> LockerPhysicsChange {
+        self.native_motions()
+            .map_or(LockerPhysicsChange::Linear(self.progress), |motions| {
+                LockerPhysicsChange::Native(motions)
+            })
+    }
 }
 
 /// A locker's interactable collider: the chamber it opens, its world point at the closed pose and
@@ -99,6 +148,8 @@ pub struct Lockers {
     hid_doors: HashMap<u32, u32>,
     /// The animated flaps of the map's lockers (`locker_anim.json`), by prefab and chamber.
     panels: LockerPanelSet,
+    moving_flaps: BTreeSet<(u32, usize)>,
+    changed_flaps: BTreeMap<u32, LockerPhysicsChange>,
 }
 
 impl Lockers {
@@ -143,7 +194,17 @@ impl Lockers {
                 }
             })
             .collect();
-        let chambers = data
+        if let Some(previous) = self.lockers.get(&net_id) {
+            self.moving_flaps.retain(|&(id, _)| id != net_id);
+            for anim in previous
+                .chambers
+                .iter()
+                .filter_map(|chamber| chamber.anim.as_ref())
+            {
+                self.changed_flaps.remove(&anim.group);
+            }
+        }
+        let chambers: Vec<_> = data
             .chambers
             .iter()
             .enumerate()
@@ -159,6 +220,9 @@ impl Lockers {
                 anim: self.panels.chamber(instance, index),
             })
             .collect();
+        for anim in chambers.iter().filter_map(|chamber| chamber.anim.as_ref()) {
+            self.changed_flaps.insert(anim.group, anim.change());
+        }
         self.lockers.insert(
             net_id,
             Locker {
@@ -358,6 +422,14 @@ impl Lockers {
         chamber.busy_until = now + chamber.animation_time;
         if let Some(anim) = &mut chamber.anim {
             anim.target = if chamber.open { 1.0 } else { 0.0 };
+            if let Some(playback) = &mut anim.playback {
+                playback.begin(chamber.open);
+            }
+            if anim.playback.is_some() || anim.progress != anim.target {
+                self.moving_flaps.insert((net_id, index));
+            } else {
+                self.moving_flaps.remove(&(net_id, index));
+            }
         }
         let (mut unlock, mut spawn) = (Vec::new(), Vec::new());
         if chamber.open && !chamber.ever_opened {
@@ -416,6 +488,33 @@ impl Lockers {
         else {
             return Some(collider.point);
         };
+        if let Some(motions) = anim.native_motions() {
+            // Prefer a collider that actually rides a motion (15.0 pedestals list the
+            // static keypad before the moving door); fall back to the first collider.
+            let mut best: Option<(&LockerCollider, &Affine)> = None;
+            let mut best_len = 0;
+            for candidate in l.colliders.iter().filter(|c| c.chamber == chamber) {
+                if let Some((path, motion)) = motions
+                    .iter()
+                    .filter(|(path, _)| panel_matches_path(path, &candidate.path))
+                    .max_by_key(|(path, _)| path.len())
+                    && path.len() > best_len
+                {
+                    best_len = path.len();
+                    best = Some((candidate, motion));
+                }
+            }
+            if let Some((candidate, motion)) = best {
+                return Some(motion.point(candidate.point));
+            }
+            let longest = motions
+                .iter()
+                .filter(|(path, _)| panel_matches_path(path, &collider.path))
+                .max_by_key(|(path, _)| path.len());
+            return Some(
+                longest.map_or(collider.point, |(_, motion)| motion.point(collider.point)),
+            );
+        }
         if anim.progress == 0.0 {
             return Some(collider.point);
         }
@@ -427,42 +526,113 @@ impl Lockers {
         Some(pose.point(collider.point))
     }
 
-    /// Advances every chamber's flap animation. The Animator interpolates the clip; the server
-    /// reproduces the same endpoints and timings (`LockerChamber.SetDoor`).
-    pub fn update(&mut self, dt: f32) {
-        for locker in self.lockers.values_mut() {
-            for chamber in &mut locker.chambers {
-                let Some(anim) = &mut chamber.anim else {
-                    continue;
-                };
-                let duration = if anim.target >= anim.progress {
-                    anim.open_time
-                } else {
-                    anim.close_time
-                }
-                .max(1e-3);
-                let step = dt / duration;
-                if anim.progress < anim.target {
-                    anim.progress = (anim.progress + step).min(anim.target);
-                } else if anim.progress > anim.target {
-                    anim.progress = (anim.progress - step).max(anim.target);
-                }
-            }
-        }
+    /// The `LockerWaypoint` pose follows the same Animator state as the door, but does not
+    /// depend on whether the collision groups have been installed or consumed this tick.
+    pub(crate) fn pickup_waypoint_frame(
+        &self,
+        net_id: u32,
+        chamber: usize,
+    ) -> Option<(crate::waypoints::LockerFrame, f64)> {
+        let chamber = self.lockers.get(&net_id)?.chambers.get(chamber)?;
+        let anim = chamber.anim.as_ref()?;
+        let waypoint = anim.pickup_waypoint.as_ref()?;
+        let motions = anim.native_motions()?;
+        let (_, motion) = motions
+            .iter()
+            .filter(|(path, _)| {
+                waypoint.path == *path
+                    || waypoint
+                        .path
+                        .strip_prefix(path)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+            .max_by_key(|(path, _)| path.len())?;
+        Some((
+            crate::waypoints::LockerFrame {
+                pose: motion.then(&waypoint.closed),
+                center: waypoint.center,
+                extents: waypoint.extents,
+            },
+            chamber.busy_until,
+        ))
     }
 
-    /// Every animated chamber's collision group and flap progress, for `sync_locker_physics`.
-    pub fn physics_states(&self) -> Vec<(u32, f32)> {
-        let mut out = Vec::new();
-        for locker in self.lockers.values() {
-            for chamber in &locker.chambers {
-                if let Some(anim) = &chamber.anim {
-                    out.push((anim.group, anim.progress));
-                }
+    /// Current animated transform used by the chamber's pickup waypoint.
+    pub fn pickup_waypoint_pose(&self, net_id: u32, chamber: usize) -> Option<Affine> {
+        self.pickup_waypoint_frame(net_id, chamber)
+            .map(|(frame, _)| frame.pose)
+    }
+
+    /// Advances flaps from `LockerChamber.SetDoor` until the clip reaches its target.
+    pub fn update(&mut self, dt: f32) {
+        self.moving_flaps.retain(|&(net_id, index)| {
+            let Some(anim) = self
+                .lockers
+                .get_mut(&net_id)
+                .and_then(|locker| locker.chambers.get_mut(index))
+                .and_then(|chamber| chamber.anim.as_mut())
+            else {
+                return false;
+            };
+            let before = anim.progress;
+            let native = matches!((&anim.native, &anim.playback), (Some(_), Some(_)));
+            if let (Some(native), Some(playback)) = (&anim.native, &mut anim.playback) {
+                let curves = native.curves.compiled();
+                playback.advance(curves, dt);
+                let (_, _, target_open, time, _) = playback.state(curves);
+                let time = time.clamp(0.0, 1.0);
+                anim.progress = if target_open { time } else { 1.0 - time };
+            } else if before < anim.target {
+                anim.progress = (before + dt / anim.open_time.max(1e-3)).min(anim.target);
+            } else if before > anim.target {
+                anim.progress = (before - dt / anim.close_time.max(1e-3)).max(anim.target);
             }
-        }
+            // A native transition keeps blending after its state time reaches the clip's end
+            // (the medkit and rifle-rack clips finish before their cross-fade does), so publish
+            // every tick while the Animator is moving, not only when `progress` still changes.
+            if anim.progress != before || native {
+                self.changed_flaps.insert(anim.group, anim.change());
+            }
+            if native {
+                anim.playback
+                    .as_ref()
+                    .is_some_and(|playback| !playback.settled_at_target())
+            } else {
+                anim.progress != anim.target
+            }
+        });
+    }
+
+    /// Ordered collision changes for the query world and rigid bodies.
+    pub(crate) fn take_physics_changes(&mut self) -> BTreeMap<u32, LockerPhysicsChange> {
+        std::mem::take(&mut self.changed_flaps)
+    }
+
+    pub(crate) fn refresh_physics(&mut self) {
+        self.changed_flaps = self.flap_changes().collect();
+    }
+
+    /// Every animated chamber's collision group and flap progress.
+    pub fn physics_states(&self) -> Vec<(u32, f32)> {
+        let mut out: Vec<_> = self.flap_states().collect();
         out.sort_by_key(|(group, _)| *group);
         out
+    }
+
+    fn flap_states(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        self.lockers
+            .values()
+            .flat_map(|locker| &locker.chambers)
+            .filter_map(|chamber| chamber.anim.as_ref())
+            .map(|anim| (anim.group, anim.progress))
+    }
+
+    fn flap_changes(&self) -> impl Iterator<Item = (u32, LockerPhysicsChange)> + '_ {
+        self.lockers
+            .values()
+            .flat_map(|locker| &locker.chambers)
+            .filter_map(|chamber| chamber.anim.as_ref())
+            .map(|anim| (anim.group, anim.change()))
     }
 
     /// The collision group of a chamber's flap, when its data has one.
@@ -521,6 +691,29 @@ struct ChamberAnimation {
     close_time: f32,
     #[serde(default)]
     panels: Vec<PanelCurve>,
+    /// The Animator's streamed curves, when the extractor decoded them (locker data only).
+    #[serde(default)]
+    compiled_curves: Option<DoorCompiledCurves>,
+    #[serde(default)]
+    pickup_waypoint: Option<PickupWaypointData>,
+}
+
+/// Authored `LockerWaypoint` frame, separate from the collision panels.
+#[derive(Clone, Debug, Deserialize)]
+struct PickupWaypointData {
+    path: String,
+    position: [f32; 3],
+    rotation: [f32; 4],
+    center: [f32; 3],
+    extents: [f32; 3],
+}
+
+#[derive(Clone, Debug)]
+struct PickupWaypoint {
+    path: String,
+    closed: Affine,
+    center: [f32; 3],
+    extents: [f32; 3],
 }
 
 /// One animated transform of the clip that runs closed -> open.
@@ -590,8 +783,15 @@ pub struct LockerPanelSet {
     chambers: HashMap<(String, usize), ChamberAnimData>,
 }
 
-/// `(group, open time, close time, panels)` of one animated chamber.
-type ChamberAnimData = (u32, f32, f32, Vec<LockerPanel>);
+/// One animated chamber of a locker placement, as installed into `Lockers`.
+struct ChamberAnimData {
+    group: u32,
+    open_time: f32,
+    close_time: f32,
+    panels: Vec<LockerPanel>,
+    native: Option<NativeChamber>,
+    pickup_waypoint: Option<PickupWaypoint>,
+}
 
 impl LockerPanelSet {
     /// Every panel of the map, for `Extras::locker_panels`.
@@ -601,15 +801,20 @@ impl LockerPanelSet {
 
     /// A chamber's animation, when the extractor found one for its prefab.
     fn chamber(&self, instance: &str, index: usize) -> Option<ChamberAnim> {
-        let (group, open_time, close_time, panels) =
-            self.chambers.get(&(instance.to_owned(), index))?;
+        let data = self.chambers.get(&(instance.to_owned(), index))?;
         Some(ChamberAnim {
-            open_time: *open_time,
-            close_time: *close_time,
-            group: *group,
-            panels: panels.clone(),
+            open_time: data.open_time,
+            close_time: data.close_time,
+            group: data.group,
+            panels: data.panels.clone(),
             progress: 0.0,
             target: 0.0,
+            native: data.native.clone(),
+            pickup_waypoint: data.pickup_waypoint.clone(),
+            playback: data
+                .native
+                .as_ref()
+                .map(|_| crate::door_curves::Playback::settled(false)),
         })
     }
 
@@ -738,6 +943,24 @@ impl LockerPanelSet {
             if panels.is_empty() {
                 continue;
             }
+            // The exact evaluator replaces the linear panel travel, so it cannot also apply a
+            // `BoxCollider.m_Center` offset (the linear path does that separately).
+            let native = animation
+                .compiled_curves
+                .as_ref()
+                .filter(|_| animation.panels.iter().all(|panel| panel.center.is_none()))
+                .and_then(|curves| {
+                    let linear_paths: Vec<&str> = animation
+                        .panels
+                        .iter()
+                        .map(|panel| panel.path.as_str())
+                        .collect();
+                    Some(NativeChamber {
+                        curves: ChamberCurves::new(curves, &linear_paths)?,
+                        root: Affine::from_pose(position, rotation),
+                        prefix: root.clone(),
+                    })
+                });
             let group = *next_group;
             *next_group += 1;
             for panel in &mut panels {
@@ -746,10 +969,52 @@ impl LockerPanelSet {
             }
             self.chambers.insert(
                 (instance.to_owned(), index),
-                (group, animation.open_time, animation.close_time, panels),
+                ChamberAnimData {
+                    group,
+                    open_time: animation.open_time,
+                    close_time: animation.close_time,
+                    panels,
+                    pickup_waypoint: animation.pickup_waypoint.as_ref().map(|w| PickupWaypoint {
+                        path: format!("{root}{}", w.path),
+                        closed: Affine::from_pose(position, rotation)
+                            .then(&Affine::from_pose(w.position, w.rotation)),
+                        center: w.center,
+                        extents: w.extents,
+                    }),
+                    native,
+                },
             );
         }
     }
+}
+
+/// Whether a collider at `collider_path` rides the panel at `panel_path`: the collider is the
+/// panel or below it. Panel paths carry the room/instance prefix the collision world uses,
+/// while template colliders are prefab-relative, so a multi-segment suffix of the panel path
+/// may name the same hierarchy (`HCZ_049/.../RegularMedkitStructure/Cube.001` vs
+/// `RegularMedkitStructure/Cube.001`). A bare node name (`Cube.001`) never matches: several
+/// lockers in one room share such names, and only the known instance prefix may be stripped.
+pub(crate) fn panel_matches_path(panel_path: &str, collider_path: &str) -> bool {
+    if collider_path == panel_path
+        || collider_path
+            .strip_prefix(panel_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return true;
+    }
+    for (i, _) in panel_path.match_indices('/') {
+        let suffix = &panel_path[i + 1..];
+        if !suffix.contains('/')
+            || !(suffix == collider_path
+                || collider_path
+                    .strip_prefix(suffix)
+                    .is_some_and(|rest| rest.starts_with('/')))
+        {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// The animated panels a collider at `path` rides, outermost first, plus the `m_Center` shift of
@@ -762,10 +1027,7 @@ pub(crate) fn matching_motions<'a>(
     let mut motions: Vec<(usize, PanelMotion)> = Vec::new();
     let mut center = [0.0; 3];
     for panel in panels {
-        let below = path == panel.path
-            || path
-                .strip_prefix(&panel.path)
-                .is_some_and(|rest| rest.starts_with('/'));
+        let below = panel_matches_path(&panel.path, path);
         if !below {
             continue;
         }
@@ -793,6 +1055,92 @@ mod tests {
     use super::*;
     use sl_mapgen::{DotNetRandom, MapGenerator};
 
+    #[test]
+    fn panel_path_matching_strips_only_the_instance_prefix() {
+        let panel =
+            "HCZ_049/Spawnpoints/UpperLevel/RegularMedkitStructure/firstaidlocker (1)/Cube.001";
+        // Full collision-world path and its descendants match exactly.
+        assert!(panel_matches_path(panel, panel));
+        assert!(panel_matches_path(panel, &format!("{panel}/Collider")));
+        // The prefab-relative template path (instance prefix stripped) matches.
+        assert!(panel_matches_path(
+            panel,
+            "RegularMedkitStructure/firstaidlocker (1)/Cube.001"
+        ));
+        assert!(panel_matches_path(
+            panel,
+            "RegularMedkitStructure/firstaidlocker (1)/Cube.001/Child"
+        ));
+        // A bare node name must not match another locker's panel.
+        assert!(!panel_matches_path(panel, "Cube.001"));
+        // The neighboring same-named medkit in the same room must not match.
+        assert!(!panel_matches_path(
+            panel,
+            "RegularMedkitStructure (1)/firstaidlocker (1)/Cube.001"
+        ));
+        // A different prefab with the same inner hierarchy must not match.
+        assert!(!panel_matches_path(
+            panel,
+            "OtherMedkitStructure/firstaidlocker (1)/Cube.001"
+        ));
+    }
+
+    #[test]
+    fn flap_publishes_changes_through_completion_and_world_rebuild() {
+        let mut lockers = Lockers::default();
+        lockers.lockers.insert(
+            1,
+            Locker {
+                component: 0,
+                opened_index: 0,
+                toggleable: true,
+                chambers: vec![Chamber {
+                    permissions: 0,
+                    has_door: true,
+                    animation_time: 2.0,
+                    open: true,
+                    ever_opened: true,
+                    busy_until: 0.0,
+                    content: Vec::new(),
+                    held_back: Vec::new(),
+                    anim: Some(ChamberAnim {
+                        open_time: 2.0,
+                        close_time: 1.0,
+                        group: 7,
+                        panels: Vec::new(),
+                        progress: 0.0,
+                        target: 1.0,
+                        native: None,
+                        playback: None,
+                        pickup_waypoint: None,
+                    }),
+                }],
+                colliders: Vec::new(),
+                denied_until: 0.0,
+            },
+        );
+        lockers.moving_flaps.insert((1, 0));
+        lockers.update(0.5);
+        assert_eq!(
+            lockers.take_physics_changes(),
+            BTreeMap::from([(7, LockerPhysicsChange::Linear(0.25))])
+        );
+        lockers.update(0.5);
+        lockers.update(1.0);
+        assert_eq!(
+            lockers.take_physics_changes(),
+            BTreeMap::from([(7, LockerPhysicsChange::Linear(1.0))])
+        );
+        assert!(lockers.moving_flaps.is_empty());
+        lockers.update(10.0);
+        assert!(lockers.take_physics_changes().is_empty());
+        lockers.refresh_physics();
+        assert_eq!(
+            lockers.take_physics_changes(),
+            BTreeMap::from([(7, LockerPhysicsChange::Linear(1.0))])
+        );
+    }
+
     /// The extracted world data on this machine; the tests skip when it is absent.
     fn fixture() -> Option<(
         MapGenData,
@@ -806,6 +1154,10 @@ mod tests {
             root.join("world/locker_anim.json"),
         ];
         if paths.iter().any(|p| !p.exists()) {
+            assert!(
+                std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref() != Ok("1"),
+                "required locker fixtures missing: {paths:?}"
+            );
             eprintln!("skipped: extracted data missing");
             return None;
         }
@@ -816,6 +1168,165 @@ mod tests {
                 .unwrap();
         let animations = LockerAnimations::load(&paths[1]).unwrap();
         Some((mapgen, facility, structures, animations))
+    }
+
+    /// Places one copy of a structure prefab into a fresh panel set and returns its instance key.
+    fn place_structure(
+        set: &mut LockerPanelSet,
+        mapgen: &MapGenData,
+        animations: &LockerAnimations,
+        prefab: &str,
+    ) -> String {
+        let template = mapgen
+            .structures
+            .templates
+            .iter()
+            .find(|template| template.prefab == prefab)
+            .unwrap_or_else(|| panic!("{prefab} is not a structure template"));
+        let data = template
+            .locker
+            .as_ref()
+            .unwrap_or_else(|| panic!("{prefab} has no locker data"));
+        let instance = LockerPanelSet::structure_instance(prefab, 0);
+        let mut group = LOCKER_GROUP_BASE;
+        set.add_locker(
+            &format!("structure:{prefab}"),
+            STRUCTURE_PLACEMENT_BASE,
+            &instance,
+            prefab,
+            prefab,
+            data,
+            [1000.0, 100.0, 1000.0],
+            [0.0, 0.0, 0.0, 1.0],
+            animations,
+            &mut group,
+        );
+        instance
+    }
+
+    /// Streamed curves replace the linear travel only where the evaluator can reproduce the clip:
+    /// the EWL chamber uses them, while a chamber whose collider carries a `m_Center` offset
+    /// (the `MiscLocker` leaves) keeps the model that applies that offset.
+    #[test]
+    fn streamed_locker_curves_are_used_and_center_panels_fall_back() {
+        let Some((mapgen, _facility, _structures, animations)) = fixture() else {
+            return;
+        };
+        let mut set = LockerPanelSet::default();
+        let instance =
+            place_structure(&mut set, &mapgen, &animations, "Experimental Weapon Locker");
+        let ewl = set.chamber(&instance, 0).expect("the EWL chamber");
+        assert!(ewl.native.is_some(), "the EWL clip must evaluate natively");
+        assert!(ewl.playback.is_some());
+        let motions = ewl.native_motions().expect("closed native motions");
+        assert_eq!(motions.len(), ewl.panels.len());
+        for (path, motion) in &motions {
+            assert!(
+                path.starts_with("Experimental Weapon Locker/"),
+                "{path} is not a collision-world path"
+            );
+            // A settled closed chamber leaves every collider at its authored pose. The `f32`
+            // world translation is ~1000 m in this fixture, so allow its rounding.
+            for (i, row) in motion.0.iter().enumerate() {
+                for (j, value) in row.iter().enumerate() {
+                    let identity = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (value - identity).abs() < 5e-4,
+                        "{path}: closed motion entry {i},{j} is {value}"
+                    );
+                }
+            }
+        }
+
+        let mut set = LockerPanelSet::default();
+        let instance = place_structure(&mut set, &mapgen, &animations, "MiscLocker");
+        let misc = set
+            .chamber(&instance, 0)
+            .expect("the MiscLocker DoorA chamber");
+        assert!(
+            misc.native.is_none(),
+            "a m_Center panel must keep the linear model"
+        );
+        assert!(misc.playback.is_none());
+        assert!(
+            misc.panels.iter().any(|panel| panel.center != [0.0; 3]),
+            "the fixture no longer exercises a m_Center panel"
+        );
+    }
+
+    /// A clip can finish before its cross-fade does (the medkit and rifle-rack clips do). The
+    /// pose still blends during the remaining fade, so `update` must publish it after `progress`
+    /// has clamped at its end; publishing only when `progress` changes would freeze the last
+    /// intermediate pose and snap at the end.
+    #[test]
+    fn a_native_cross_fade_keeps_publishing_after_the_clip_ends() {
+        let Some((mapgen, _facility, _structures, animations)) = fixture() else {
+            return;
+        };
+        let mut set = LockerPanelSet::default();
+        let instance = place_structure(&mut set, &mapgen, &animations, "RegularMedkitStructure");
+        let mut anim = set.chamber(&instance, 0).expect("the medkit chamber");
+        assert!(
+            anim.native.is_some(),
+            "the medkit clip must evaluate natively"
+        );
+        anim.target = 1.0;
+        anim.playback
+            .as_mut()
+            .expect("a native chamber has a playback")
+            .begin(true);
+        let group = anim.group;
+        let mut lockers = Lockers::default();
+        lockers.lockers.insert(
+            1,
+            Locker {
+                component: 0,
+                opened_index: 0,
+                toggleable: true,
+                chambers: vec![Chamber {
+                    permissions: 0,
+                    has_door: true,
+                    animation_time: 5.0,
+                    open: true,
+                    ever_opened: true,
+                    busy_until: 0.0,
+                    content: Vec::new(),
+                    held_back: Vec::new(),
+                    anim: Some(anim),
+                }],
+                colliders: Vec::new(),
+                denied_until: 0.0,
+            },
+        );
+        lockers.moving_flaps.insert((1, 0));
+
+        let mut blending_after_clip = 0;
+        let mut settled = false;
+        for _ in 0..240 {
+            lockers.update(1.0 / 120.0);
+            let change = lockers.take_physics_changes().remove(&group);
+            let anim = lockers.lockers[&1].chambers[0]
+                .anim
+                .as_ref()
+                .expect("the chamber animation");
+            let playback = anim.playback.as_ref().expect("a native playback");
+            if anim.progress == 1.0 && !playback.settled_at_target() {
+                blending_after_clip += 1;
+                assert!(
+                    matches!(change, Some(LockerPhysicsChange::Native(_))),
+                    "a blending cross-fade must still publish its pose"
+                );
+            }
+            if playback.settled_at_target() {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            blending_after_clip > 0,
+            "the fixture clip no longer ends before its cross-fade"
+        );
+        assert!(settled, "the medkit chamber never settled");
     }
 
     /// Several lockers of one prefab can stand in one room (`HCZ_MicroHID_New` has two

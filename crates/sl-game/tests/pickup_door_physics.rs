@@ -23,6 +23,7 @@ use sl_physics::dynamics::Motion;
 use sl_proto::Templates;
 
 struct Fixture {
+    schema: Arc<sl_proto::Schema>,
     world: World,
     doors: Doors,
     physics: sl_physics::PhysicsWorld,
@@ -108,6 +109,7 @@ impl Fixture {
                 .unwrap() as f32,
         );
         Some(Self {
+            schema,
             world,
             doors,
             physics,
@@ -211,6 +213,89 @@ fn pickup_is_blocked_by_a_closed_door() {
     assert!(
         along < 0.0,
         "a closed door stops the pickup before the plane (along {along})"
+    );
+}
+
+#[test]
+fn closing_leaf_is_solid_for_pickups_on_the_same_game_update() {
+    use sl_game::{
+        player::{PlayerConfig, PlayerFactory},
+        players::Players,
+        session::Session,
+        spawnpoints::RoleSpawnpoints,
+        waypoints::Waypoints,
+    };
+
+    let Some(mut f) = Fixture::new() else { return };
+    let key = f.door("LCZ BreakableDoor");
+    let (center, forward) = f.info(key);
+    f.doors.set_component_open(&mut f.world, key, true);
+    f.step(200, 0.02);
+    f.doors.set_component_open(&mut f.world, key, false);
+    // Advance the animation elsewhere in the game loop, leaving the collision world on the
+    // preceding open frame until Session publishes this update.
+    for _ in 0..200 {
+        f.doors.update(&mut f.world, 0.02);
+    }
+    let server_state = f.doors.physics_state(&f.world, key.0);
+    assert!(server_state.enabled && !server_state.trigger && server_state.progress == 0.0);
+
+    let templates_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/identities.json");
+    let templates = Templates::load(&f.schema, &templates_path).unwrap();
+    let factory =
+        PlayerFactory::new(f.schema.clone(), &templates, PlayerConfig::default(), 0).unwrap();
+    let players = Players::new(factory, "test".into());
+    let roles = RoleSpawnpoints::new(&[], &Default::default(), &mut rand::thread_rng());
+    let mut session = Session::new(
+        Default::default(),
+        f.schema,
+        roles,
+        Waypoints::default(),
+        None,
+        0,
+    );
+    let (asset, mass) = f.com15;
+    let id = u32::MAX;
+    let mut motion = Motion::at(
+        [
+            center[0] - forward[0] * 0.55,
+            center[1] + 0.45,
+            center[2] - forward[2] * 0.55,
+        ],
+        [0.0, 0.0, 0.0, 1.0],
+    );
+    motion.velocity = [forward[0] * 16.0, 0.0, forward[2] * 16.0];
+    assert!(f.physics.dynamics_mut().unwrap().spawn_item(
+        id,
+        asset,
+        motion,
+        Some(mass),
+        true,
+        Some((item::GUN_COM15, 0)),
+    ));
+    session.set_physics(f.physics, &f.world);
+    session.update_with_doors(
+        &players,
+        &mut f.world,
+        &mut MirrorServer::new(ServerConfig::default()),
+        &[],
+        Some(&f.doors),
+        0.08,
+        0.08,
+        0.08,
+    );
+    let after = session
+        .physics()
+        .unwrap()
+        .dynamics()
+        .unwrap()
+        .motion(id)
+        .unwrap();
+    let along = sl_game::geometry::dot(sl_game::geometry::sub(after.position, center), forward);
+    assert!(
+        along < 0.0,
+        "the pickup crossed a stale open panel ({along:.3} m)"
     );
 }
 
@@ -487,8 +572,8 @@ fn fpc_ray_and_pickup_agree_on_an_open_door() {
     f.doors.set_component_open(&mut f.world, key, true);
     f.step(200, 0.02);
     // The player's collision mask ray passes the open doorway.
-    let player = f.physics.layers.index("Player").unwrap();
-    let mask = f.physics.layers.colliding_with(player);
+    let player = f.physics.layers().index("Player").unwrap();
+    let mask = f.physics.layers().colliding_with(player);
     let from = [
         center[0] - forward[0] * 1.0,
         center[1] + 1.0,

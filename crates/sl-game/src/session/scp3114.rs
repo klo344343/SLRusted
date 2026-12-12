@@ -53,7 +53,10 @@ impl Session {
     /// `Scp3114Inventory.BlockedInteractions`: the skeleton cannot grab or open the
     /// inventory; the disguise cannot use the held item's primary action.
     pub(crate) fn scp3114_blocks_grab(&self, conn: ConnectionId) -> bool {
-        self.scp3114.get(&conn).is_some_and(|s| !s.disguised())
+        self.roles
+            .get(&conn)
+            .is_some_and(|r| r.role == crate::roles::role::SCP_3114)
+            && !self.scp3114_disguised(conn)
     }
 
     pub(crate) fn scp3114_blocks_primary(&self, conn: ConnectionId) -> bool {

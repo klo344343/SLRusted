@@ -234,7 +234,7 @@ fn game_client_against_rust_server() {
         server.poll().unwrap();
         while let Some(event) = server.host.poll_event() {
             match event {
-                Event::ConnectionRequest { addr, data } => {
+                Event::ConnectionRequest { addr, data, .. } => {
                     assert_eq!(data, b"accept");
                     server.host.accept(addr).unwrap();
                 }

@@ -10,6 +10,24 @@ use serde::Serialize;
 const READ_LIMIT: u64 = 256 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const GAUGES_AND_COUNTERS: &[&str] = &[
+    "slrusted_datagrams_received_total",
+    "slrusted_datagrams_sent_total",
+    "slrusted_bytes_received_total",
+    "slrusted_bytes_sent_total",
+    "slrusted_reliable_queue_bytes",
+    "slrusted_network_thread_command_queue_messages",
+    "slrusted_network_thread_command_queue_bytes",
+    "slrusted_network_thread_event_queue_messages",
+    "slrusted_network_thread_event_queue_bytes",
+    "slrusted_network_thread_commands_processed_total",
+    "slrusted_network_thread_events_processed_total",
+    "slrusted_network_thread_command_queue_latency_nanoseconds_total",
+    "slrusted_network_thread_event_queue_latency_nanoseconds_total",
+    "slrusted_network_thread_work_wall_nanoseconds_total",
+    "slrusted_network_thread_wait_wall_nanoseconds_total",
+    "slrusted_network_thread_cpu_nanoseconds_total",
+    "slrusted_network_thread_stale_commands_total",
+    "slrusted_network_thread_queue_overflows_total",
     "slrusted_players",
     "slrusted_active_connections",
     "slrusted_net_objects",
@@ -112,7 +130,7 @@ pub fn parse(text: &str, elapsed_ms: u64) -> Snapshot {
         if GAUGES_AND_COUNTERS.contains(&key) {
             values.insert(key.to_owned(), number);
         }
-        for name in ["frame", "game_tick"] {
+        for name in ["frame", "game_tick", "net_poll", "net_send"] {
             let prefix = format!("slrusted_{name}_seconds_bucket{{le=\"");
             if let Some(bound) = key
                 .strip_prefix(&prefix)

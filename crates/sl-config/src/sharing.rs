@@ -44,9 +44,8 @@ pub fn config_sharing_path(
     };
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("config_sharing.txt");
-    if !path.exists() {
-        // The values of ConfigTemplates/config_sharing.template.txt, in SLRusted's own words.
-        let default = "\
+    // Default configuration for a standalone port.
+    let default = "\
 # Sharing of administrative files between server ports on this machine (SLRusted default,
 # the same format as the official config_sharing.txt).
 # Put a share group name to share that data, or \"disable\" to keep it per-port.
@@ -68,8 +67,7 @@ groups_opt_in_list: []
 # Only for groups_sharing_mode opt-out:
 groups_opt_out_list: []
 ";
-        std::fs::write(&path, default)?;
-    }
+    sl_admin::fileio::create_file(&path, default.as_bytes())?;
     Ok(path)
 }
 
@@ -101,18 +99,14 @@ impl Sharing {
                 std::fs::create_dir_all(&dir)?;
                 if i == 4 {
                     let groups = dir.join("shared_groups.txt");
-                    if !groups.exists() {
-                        std::fs::write(
-                            &groups,
-                            "# Shared groups: SharedRoles, SharedPermissions and group keys.\n",
-                        )?;
-                    }
+                    sl_admin::fileio::create_file(
+                        &groups,
+                        b"# Shared groups: SharedRoles, SharedPermissions and group keys.\n",
+                    )?;
                 }
                 if i == 5 {
                     let members = dir.join("shared_groups_members.txt");
-                    if !members.exists() {
-                        std::fs::write(&members, "# Shared members: SharedMembers.\n")?;
-                    }
+                    sl_admin::fileio::create_file(&members, b"# Shared members: SharedMembers.\n")?;
                 }
                 paths[i] = Some(dir);
             }

@@ -170,6 +170,7 @@ fn escape_changes_teams_and_death_drops_the_same_items() {
             player_id: 0,
             nickname: "SCP".into(),
             role: sl_game::scp173::ROLE,
+            unit_name_id: 0,
         },
         translation::SCP173,
     );

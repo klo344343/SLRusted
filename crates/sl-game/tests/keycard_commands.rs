@@ -257,6 +257,100 @@ fn metal_case_card_includes_nametag_and_serial() {
     assert_eq!(r.remaining(), 0);
 }
 
+/// A narrow second grant: the label changes and the tint argument no longer
+/// parses as a colour. Vanilla `CustomTintDetail.ParseArguments` assigns the
+/// `TryParseColor` out value unconditionally, and failure yields the default
+/// colour (white) — the previous tint is not preserved. Every other field
+/// replays from the new arguments unchanged, and the first card is untouched.
+#[test]
+fn narrow_tint_update_resets_to_default_and_preserves_other_fields() {
+    let Some(mut f) = fixture() else { return };
+    assert_eq!(
+        f.run(
+            &Sender::Console,
+            &format!(
+                "customkeycard {} KeycardCustomManagement Card_Name 1 2 3 red #00FF00 First_Label blue",
+                f.pid(1)
+            ),
+            1.0,
+        )
+        .unwrap(),
+        "Done! The request affected 1 player!"
+    );
+    let inv = f.session.inventories().unwrap();
+    let first_serial = inv
+        .items(1)
+        .into_iter()
+        .find(|(_, t)| *t == item::KEYCARD_CUSTOM_MANAGEMENT)
+        .expect("first card")
+        .0;
+    let msgs = f.card_messages(1, 1.0);
+    // The last sync for a serial is its configured state: giving a card first
+    // queues a default-options sync, then the configured detail sync follows.
+    let (_, first_payload) = msgs
+        .iter()
+        .rev()
+        .find(|(s, _)| *s == first_serial)
+        .expect("first card detail sync");
+    let mut r = NetworkReader::new(first_payload);
+    assert_eq!(r.read_string().unwrap().as_deref(), Some("Card Name"));
+    assert_eq!(r.read_u16().unwrap(), level_permissions(1, 2, 3));
+    assert!(r.read_bool().unwrap());
+    let color: [u8; 4] = r.read_bytes(4).unwrap().try_into().unwrap();
+    assert_eq!(color, [255, 0, 0, 255]);
+    let tint: [u8; 4] = r.read_bytes(4).unwrap().try_into().unwrap();
+    assert_eq!(tint, [0, 255, 0, 255]);
+    assert_eq!(r.read_string().unwrap().as_deref(), Some("First Label"));
+    let label_color: [u8; 4] = r.read_bytes(4).unwrap().try_into().unwrap();
+    assert_eq!(label_color, [0, 0, 255, 255]);
+
+    assert_eq!(
+        f.run(
+            &Sender::Console,
+            &format!(
+                "customkeycard {} KeycardCustomManagement Card_Name 1 2 3 red default Second_Label blue",
+                f.pid(1)
+            ),
+            2.0,
+        )
+        .unwrap(),
+        "Done! The request affected 1 player!"
+    );
+    let inv = f.session.inventories().unwrap();
+    let serials: Vec<u16> = inv
+        .items(1)
+        .into_iter()
+        .filter(|(_, t)| *t == item::KEYCARD_CUSTOM_MANAGEMENT)
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(serials.len(), 2, "both cards held: {serials:?}");
+    let second_serial = serials
+        .iter()
+        .copied()
+        .find(|s| *s != first_serial)
+        .expect("second card serial");
+    let msgs = f.card_messages(1, 2.0);
+    let (_, payload) = msgs
+        .iter()
+        .rev()
+        .find(|(s, _)| *s == second_serial)
+        .expect("second card detail sync");
+    let mut r = NetworkReader::new(payload);
+    // Name, permissions and both colours replay unchanged; only label and the
+    // (failed-parse) tint differ: tint falls back to white, not the old green.
+    assert_eq!(r.read_string().unwrap().as_deref(), Some("Card Name"));
+    assert_eq!(r.read_u16().unwrap(), level_permissions(1, 2, 3));
+    assert!(r.read_bool().unwrap());
+    let color: [u8; 4] = r.read_bytes(4).unwrap().try_into().unwrap();
+    assert_eq!(color, [255, 0, 0, 255]);
+    let tint: [u8; 4] = r.read_bytes(4).unwrap().try_into().unwrap();
+    assert_eq!(tint, [255, 255, 255, 255]);
+    assert_eq!(r.read_string().unwrap().as_deref(), Some("Second Label"));
+    let label_color: [u8; 4] = r.read_bytes(4).unwrap().try_into().unwrap();
+    assert_eq!(label_color, [0, 0, 255, 255]);
+    assert_eq!(r.remaining(), 0);
+}
+
 #[test]
 fn bad_arguments_fail_at_the_detail() {
     let Some(mut f) = fixture() else { return };

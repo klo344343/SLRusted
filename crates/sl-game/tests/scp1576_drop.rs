@@ -30,10 +30,312 @@ use std::{path::Path, sync::Arc};
 const STATUS: &str = "InventorySystem.Items.Usables.StatusMessage";
 const COOLDOWN: &str = "InventorySystem.Items.Usables.ItemCooldownMessage";
 const INVENTORY: &str = "InventorySystem.Inventory";
-const REFRESH_ITEMS: &str = "System.Void InventorySystem.Inventory::TargetRefreshItems(InventorySystem.Items.ItemIdentifier[])";
+const REFRESH_ITEMS: &str = "System.Void InventorySystem.Inventory::TargetRefreshItems(InventorySystem.Items.Identifiers.ItemIdentifier[])";
 
 const OWNER: ConnectionId = 1;
 const LISTENER: ConnectionId = 2;
+
+#[test]
+fn ordinary_drop_and_death_spawn_at_owner_position_without_physics() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    for death in [false, true] {
+        let Some(mut f) = Fixture::new() else { return };
+        let schema = sl_proto::Schema::load(&root.join("schema/schema.json")).unwrap();
+        let templates =
+            sl_proto::Templates::load(&schema, &root.join("world/identities.json")).unwrap();
+        let items: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("world/items.json")).unwrap()).unwrap();
+        let medkit = items["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["item_type"].as_i64() == Some(i64::from(item::MEDKIT)))
+            .unwrap();
+        let asset = medkit["pickup"]["asset_id"].as_u64().unwrap() as u32;
+        f.session
+            .add_pickup_template(item::MEDKIT, templates.prefabs[&asset].clone(), Some(1.0));
+        let serial = f
+            .session
+            .inventories_mut()
+            .unwrap()
+            .give(
+                OWNER,
+                item::MEDKIT,
+                1,
+                &f.players,
+                &mut f.world,
+                &mut f.server,
+                0.0,
+            )
+            .unwrap();
+        let position = [20.0, 100.0, 30.0];
+        assert!(f.session.teleport(OWNER, position, &mut f.server, 0.1));
+        if death {
+            let handler = DamageHandler::universal(sl_game::damage::KILL, translation::UNKNOWN);
+            assert!(f.session.kill(
+                OWNER,
+                &handler,
+                &f.players,
+                &mut f.world,
+                &mut f.server,
+                1.0
+            ));
+        } else {
+            assert!(f.drop(serial, false, 1.0));
+        }
+        let pickup = f
+            .session
+            .pickup_views(&f.world)
+            .into_iter()
+            .find(|p| p.serial == serial)
+            .unwrap();
+        assert_eq!(
+            pickup.position, position,
+            "InventoryExtensions.ServerCreatePickup uses the owner's position (death={death})"
+        );
+    }
+}
+
+#[test]
+fn death_drop_uses_camera_and_pickup_prefab_rotation() {
+    use sl_physics::data::{ColliderFile, WorldBuilder};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let colliders = root.join("world/colliders.json");
+    if !colliders.exists() {
+        return;
+    }
+    let Some(mut f) = Fixture::new() else { return };
+    let schema = sl_proto::Schema::load(&root.join("schema/schema.json")).unwrap();
+    let templates =
+        sl_proto::Templates::load(&schema, &root.join("world/identities.json")).unwrap();
+    let items: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("world/items.json")).unwrap()).unwrap();
+    let medkit = items["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["item_type"].as_i64() == Some(i64::from(item::MEDKIT)))
+        .unwrap();
+    let asset = medkit["pickup"]["asset_id"].as_u64().unwrap() as u32;
+    f.session
+        .add_pickup_template(item::MEDKIT, templates.prefabs[&asset].clone(), Some(1.0));
+    let data = ColliderFile::load(&colliders).unwrap();
+    let physics = WorldBuilder::new(&data).build_with_dynamics().unwrap();
+    let prefab_rotation = physics
+        .dynamics()
+        .unwrap()
+        .default_rotation(asset, item::MEDKIT)
+        .expect("regenerate colliders.json");
+    f.session.set_physics(physics, &f.world);
+    let serial = f
+        .session
+        .inventories_mut()
+        .unwrap()
+        .give(
+            OWNER,
+            item::MEDKIT,
+            1,
+            &f.players,
+            &mut f.world,
+            &mut f.server,
+            0.0,
+        )
+        .unwrap();
+    let mut look = NetworkWriter::new();
+    sl_game::fpc::SyncData {
+        movement_state: 0,
+        position: None,
+        rotation: Some((16384, 32768)),
+        custom: false,
+    }
+    .write(&mut look);
+    assert!(f.session.on_fpc_from_client(OWNER, look.as_bytes()));
+    let camera = f.session.camera_of(OWNER).unwrap();
+    let expected = sl_game::geometry::multiply(
+        sl_game::geometry::euler(-camera.pitch, camera.yaw, 0.0),
+        prefab_rotation,
+    );
+    let handler = DamageHandler::universal(sl_game::damage::KILL, translation::UNKNOWN);
+    assert!(f.session.kill(
+        OWNER,
+        &handler,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.0
+    ));
+    let pickup = f
+        .session
+        .pickup_views(&f.world)
+        .into_iter()
+        .find(|p| p.serial == serial)
+        .unwrap();
+    let dot = pickup
+        .rotation
+        .iter()
+        .zip(expected)
+        .map(|(a, b)| a * b)
+        .sum::<f32>()
+        .abs();
+    assert!(
+        dot > 0.99999,
+        "ServerDropEverything must use camera × prefab rotation: actual {:?}, expected {expected:?}",
+        pickup.rotation
+    );
+}
+
+#[test]
+fn ordinary_throw_uses_prefab_mass_camera_velocity_and_torque() {
+    use sl_physics::data::{ColliderFile, WorldBuilder};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let colliders = root.join("world/colliders.json");
+    if !colliders.exists() {
+        assert_ne!(
+            std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+            Ok("1"),
+            "ordinary throw regression requires extracted colliders"
+        );
+        return;
+    }
+    let position = [20.0, 100.0, 30.0];
+    let waypoints = Waypoints::from_net_ids(vec![(1, position)]);
+    let Some(mut f) = Fixture::with_waypoints(waypoints) else {
+        return;
+    };
+    let schema = sl_proto::Schema::load(&root.join("schema/schema.json")).unwrap();
+    let templates =
+        sl_proto::Templates::load(&schema, &root.join("world/identities.json")).unwrap();
+    let database = sl_world::ItemDatabase::load(
+        root.join("world/items.json"),
+        root.join("schema/schema.json"),
+    )
+    .unwrap();
+    let items = database.available(0);
+    let data = ColliderFile::load(&colliders).unwrap();
+    assert!(f.session.teleport(OWNER, position, &mut f.server, 0.1));
+    let start = f.session.fpc_state(OWNER).unwrap().position;
+    assert_ne!(start.waypoint, 0);
+    // Give the pose history two distinct sideways samples, then stop at the latter pose.
+    // With no collision world during these frames there is no gravity or floor motion.
+    let dt = 1.0 / 120.0;
+    let mut now = 1.0;
+    for x in [start.x + 8, start.x + 16, start.x + 16] {
+        let mut w = NetworkWriter::new();
+        sl_game::fpc::SyncData {
+            movement_state: 0,
+            position: Some(sl_game::waypoints::RelativePosition { x, ..start }),
+            rotation: None,
+            custom: false,
+        }
+        .write(&mut w);
+        assert!(f.session.on_fpc_from_client(OWNER, w.as_bytes()));
+        f.session.update_with_simulation(
+            &f.players,
+            &mut f.world,
+            &mut f.server,
+            &[],
+            now,
+            now,
+            dt,
+        );
+        assert_eq!(f.session.fpc_state(OWNER).unwrap().position.x, x);
+        now += dt;
+    }
+    f.session.set_physics(
+        WorldBuilder::new(&data).build_with_dynamics().unwrap(),
+        &f.world,
+    );
+    for kind in [
+        item::KEYCARD_JANITOR,
+        item::GUN_COM15,
+        item::MEDKIT,
+        item::GRENADE_HE,
+    ] {
+        let entry = &items[&kind];
+        let asset = entry.pickup.as_ref().unwrap().asset_id.unwrap();
+        let template_mass = entry.weight.kg();
+        f.session
+            .add_pickup_template(kind, templates.prefabs[&asset].clone(), Some(template_mass));
+        for yaw in [0.0_f32, 90.0, 223.0] {
+            for requested_pitch in [-90.0_f32, -80.0, -45.0, -15.0, 0.0, 15.0, 45.0, 80.0, 90.0] {
+                // FpcMouseLook.ClampVertical clamps the native client before encoding SyncData.
+                let pitch = requested_pitch.clamp(-88.0, 88.0);
+                let h = (yaw / 360.0 * 65535.0).round() as u16;
+                let v = ((pitch + 88.0) / 176.0 * 65535.0).round() as u16;
+                let mut w = NetworkWriter::new();
+                sl_game::fpc::SyncData {
+                    movement_state: 0,
+                    position: None,
+                    rotation: Some((h, v)),
+                    custom: false,
+                }
+                .write(&mut w);
+                assert!(f.session.on_fpc_from_client(OWNER, w.as_bytes()));
+                let serial = f
+                    .session
+                    .inventories_mut()
+                    .unwrap()
+                    .give(OWNER, kind, 1, &f.players, &mut f.world, &mut f.server, now)
+                    .unwrap();
+                let mass = f
+                    .session
+                    .inventories()
+                    .unwrap()
+                    .pickup_weight(serial, Some(template_mass))
+                    .unwrap()
+                    .max(0.001);
+                let camera_pos = f.session.camera_of(OWNER).unwrap().position;
+                assert!(f.drop(serial, true, now));
+                let id = f
+                    .session
+                    .pickup_views(&f.world)
+                    .into_iter()
+                    .find(|p| p.serial == serial)
+                    .unwrap()
+                    .net_id;
+                // Flush the spawn without advancing the solver: measure launch, not contact.
+                f.session.update_with_simulation(
+                    &f.players,
+                    &mut f.world,
+                    &mut f.server,
+                    &[],
+                    now,
+                    now,
+                    0.0,
+                );
+                let motion = f
+                    .session
+                    .physics()
+                    .unwrap()
+                    .dynamics()
+                    .unwrap()
+                    .motion(id)
+                    .unwrap();
+                let (sin_pitch, cos_pitch) = pitch.to_radians().sin_cos();
+                let (sin_yaw, cos_yaw) = yaw.to_radians().sin_cos();
+                let speed = 6.0 * (((7.0 - mass) / (7.0 - 0.1)).clamp(0.0, 1.0) + 0.3);
+                let expected = sl_game::geometry::scale(
+                    [sin_yaw * cos_pitch, sin_pitch, cos_yaw * cos_pitch],
+                    speed,
+                );
+                assert!(
+                    sl_game::geometry::length(sl_game::geometry::sub(motion.position, camera_pos))
+                        < 1e-4
+                );
+                // Includes the unavoidable wire quantization of pitch and yaw.
+                assert!(
+                    sl_game::geometry::length(sl_game::geometry::sub(motion.velocity, expected))
+                        < 0.001,
+                    "item {kind}, yaw {yaw}, pitch {requested_pitch}: {motion:?}, expected {expected:?}"
+                );
+                if kind == item::MEDKIT {
+                    assert_eq!(motion.angular_velocity, [0.0; 3]);
+                }
+                now += 0.01;
+            }
+        }
+    }
+}
 
 struct Fixture {
     session: Session,
@@ -49,6 +351,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Option<Self> {
+        Self::with_waypoints(Waypoints::default())
+    }
+
+    fn with_waypoints(waypoints: Waypoints) -> Option<Self> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let schema_path = root.join("schema/schema.json");
         let identities = root.join("world/identities.json");
@@ -56,6 +362,11 @@ impl Fixture {
         let roles = root.join("world/roles.json");
         let mapgen = root.join("world/mapgen.json");
         if !schema_path.exists() || !identities.exists() || !items.exists() || !roles.exists() {
+            assert_ne!(
+                std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+                Ok("1"),
+                "SCP-1576 wire regression requires extracted schema, identities, items and roles"
+            );
             return None;
         }
         let schema = Arc::new(sl_proto::Schema::load(&schema_path).unwrap());
@@ -73,7 +384,7 @@ impl Fixture {
             SessionConfig::default(),
             schema.clone(),
             RoleSpawnpoints::new(&roles, &facility, &mut rng),
-            Waypoints::from_net_ids(vec![]),
+            waypoints,
             None,
             20,
         );
@@ -636,21 +947,83 @@ fn admin_remove_of_a_transmitting_headset_cancels_before_the_refresh() {
         "CurItem must be cleared: {events:?}"
     );
     assert_eq!(f.intensity(), 0);
-    // The deferred refresh arrives on a later tick and still lists no headset.
+    // The refresh must actually arrive; treating its absence as success leaves a phantom item.
     f.session
         .update(&f.players, &mut f.world, &mut f.server, &[], 11.0);
     let later = wire_events(&mut f, 11.0);
-    if let Some(refresh) = position_of(&later, OWNER, |w| matches!(w, Wire::Refresh(_))) {
-        assert!(
-            cancel < refresh + events.len(),
-            "cancel precedes the deferred refresh"
-        );
-        let listed = later.iter().find_map(|(c, w)| match w {
-            Wire::Refresh(ids) if *c == OWNER => Some(ids.clone()),
+    let combined: Vec<_> = events.iter().chain(&later).collect();
+    let refresh = combined
+        .iter()
+        .position(|(c, w)| *c == OWNER && matches!(w, Wire::Refresh(_)))
+        .expect("owner inventory refresh");
+    assert!(cancel < refresh, "cancel precedes the refresh");
+    let Wire::Refresh(ids) = &combined[refresh].1 else {
+        unreachable!()
+    };
+    assert!(ids.iter().all(|(_, s)| *s != serial));
+}
+
+#[test]
+fn admin_remove_one_of_two_items_refreshes_the_owner_with_the_remaining_serial() {
+    let Some(mut f) = Fixture::new() else {
+        return;
+    };
+    f.session.inventories_mut().unwrap().give(
+        OWNER,
+        item::COIN,
+        1,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        0.0,
+    );
+    f.session.inventories_mut().unwrap().give(
+        OWNER,
+        item::COIN,
+        1,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        0.0,
+    );
+    let coins: Vec<_> = f
+        .session
+        .inventories()
+        .unwrap()
+        .items(OWNER)
+        .into_iter()
+        .filter(|(_, ty)| *ty == item::COIN)
+        .map(|(serial, _)| serial)
+        .collect();
+    assert_eq!(coins.len(), 2);
+    assert_ne!(coins[0], coins[1]);
+    f.select(OWNER, coins[1]);
+    let _ = f.drain(9.0);
+    assert!(f.session.remove_inventory_item(
+        OWNER,
+        item::COIN,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        10.0,
+    ));
+    let events = f.drain(10.0);
+    let ids = events
+        .iter()
+        .find_map(|(conn, wire)| match wire {
+            Wire::Refresh(ids) if *conn == OWNER => Some(ids),
             _ => None,
-        });
-        assert!(listed.unwrap().iter().all(|(_, s)| *s != serial));
-    }
+        })
+        .expect("owner inventory refresh");
+    assert!(!ids.iter().any(|(_, serial)| *serial == coins[0]));
+    assert_eq!(
+        ids.iter().filter(|(_, serial)| *serial == coins[1]).count(),
+        1
+    );
+    assert_eq!(
+        f.session.inventories().unwrap().current(OWNER),
+        Some((coins[1], item::COIN))
+    );
 }
 
 /// Admin `strip` of a transmitting headset stops the transmission before clearing the inventory.
@@ -821,5 +1194,32 @@ fn dropping_an_ordinary_item_is_unchanged() {
             .items(OWNER)
             .iter()
             .all(|(_, t)| *t != item::GUN_FSP9)
+    );
+    assert!(
+        f.session
+            .inventories()
+            .unwrap()
+            .firearms
+            .get(serial)
+            .is_some()
+    );
+    assert!(
+        f.session
+            .pickup_views(&f.world)
+            .iter()
+            .any(|pickup| pickup.serial == serial)
+    );
+    assert_eq!(
+        f.session
+            .cleanup_items(usize::MAX, &mut f.world, &mut f.server, 2.0),
+        1
+    );
+    assert!(
+        f.session
+            .inventories()
+            .unwrap()
+            .firearms
+            .get(serial)
+            .is_none()
     );
 }

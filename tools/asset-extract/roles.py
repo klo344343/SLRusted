@@ -25,6 +25,10 @@ SCP_ROLE_SCRIPTS = {
     "PlayerRoles.PlayableScps.Scp173.Scp173Role",
     "PlayerRoles.PlayableScps.Scp3114.Scp3114Role",
     "PlayerRoles.PlayableScps.Scp939.Scp939Role",
+    # 15.0: SCP-953 (FpcStandardScp subclass like the others above).
+    "PlayerRoles.PlayableScps.Scp953.Scp953Role",
+    # 15.0: the drivable Chaos car role (PlayerRoleBase, frame-relay subroutines).
+    "PlayerRoles.ChaosCar.ChaosCarRole",
 }
 
 
@@ -154,8 +158,149 @@ def _movement(ex, obj, ref) -> dict | None:
         out["step_offset"] = cc_tree.get("StepOffset", 0.3)
         out["slope_limit"] = cc_tree.get("SlopeLimit", 45.0)
         out["skin_width"] = cc_tree.get("SkinWidth", 0.08)
-    out["hitboxes"] = _hitboxes(ex, reader, tree.get("CharacterModelTemplate"))
-    out["model"] = _hitbox_colliders(ex, reader, tree.get("CharacterModelTemplate"))
+        center = cc_tree.get("Center")
+        if center is not None:
+            out["controller_center"] = _vec(center)
+    model_owner, model_ref = reader, tree.get("CharacterModelTemplate")
+    if script.endswith("Scp953MovementModule"):
+        # SCP-953's module references an empty placeholder model; the real
+        # reveal model is the RevealForm disguise asset's `_modelTemplate`.
+        reveal = _scp953_reveal_model(ex)
+        if reveal is not None:
+            model_owner, model_ref = reveal
+    out["hitboxes"] = _hitboxes(ex, model_owner, model_ref)
+    out["model"] = _hitbox_colliders(ex, model_owner, model_ref)
+    footsteps = _footsteps(ex, model_owner, model_ref)
+    if footsteps is not None:
+        out["footsteps"] = footsteps
+    relocation = _flamingo_relocation(ex, reader, tree.get("CharacterModelTemplate"))
+    if relocation is not None:
+        out["flamingo_relocation"] = relocation
+    return out
+
+
+def _scp953_reveal_model(ex):
+    """(owner reader, `_modelTemplate` ref) of the SCP-953 RevealForm asset."""
+    cached = getattr(ex, "_scp953_reveal_model_cache", None)
+    if cached is not None:
+        return cached or None
+    result = None
+    try:
+        from disguises import DISGUISE_BASE_TYPE, SCRIPT_FAST_RESOURCES
+
+        env = ex.load("resources.assets")
+        found = [
+            (obj, ex.typetree(obj, script))
+            for _, obj, script in ex.monobehaviours(env, {SCRIPT_FAST_RESOURCES})
+        ]
+        if len(found) == 1:
+            db_obj, db = found[0]
+            pair = next(
+                p
+                for p in db["_resources"]
+                if p["TypeName"].split(",")[0].strip() == DISGUISE_BASE_TYPE
+            )
+            for ref in pair["Resources"]:
+                asset = ex.pptr(db_obj, ref).deref()
+                if not ex.script_name(asset).endswith("Scp953RevealForm"):
+                    continue
+                tree = ex.typetree(asset, ex.script_name(asset)) or {}
+                model_ref = tree.get("_modelTemplate")
+                if model_ref and model_ref.get("m_PathID"):
+                    result = (asset, model_ref)
+                break
+    except Exception:  # noqa: BLE001 - reveal model is optional data
+        result = None
+    ex._scp953_reveal_model_cache = result or False
+    return result
+
+
+def _flamingo_relocation(ex, owner, ref):
+    """Scp1507Model thresholds and relocation progress rate."""
+    if not ref or not ref.get("m_PathID"):
+        return None
+    go = ex.pptr(owner, ref).deref().read()
+    for comp in go.m_Component:
+        reader = comp.component.deref()
+        if reader.type.name != "MonoBehaviour":
+            continue
+        if ex.script_name(reader) != "PlayerRoles.PlayableScps.Scp1507.Scp1507Model":
+            continue
+        tree = ex.typetree(reader, ex.script_name(reader)) or {}
+        return {"min_position": tree["_minPosDiff"],
+                "min_angle": tree["_minAngularDiff"],
+                "speed": tree["_relocationSpeed"]}
+    return None
+
+
+def _first_animator(go):
+    for comp in go.m_Component:
+        reader = comp.component.deref()
+        if reader.type.name == "Animator":
+            return reader
+    transform = _transform(go)
+    if transform is not None:
+        for child in transform.m_Children:
+            animator = _first_animator(child.read().m_GameObject.read())
+            if animator is not None:
+                return animator
+    return None
+
+
+def _footsteps(ex, owner, ref):
+    """AnimatedCharacterModel: phase markers, range, and forward walk-layer cadence."""
+    if not ref or not ref.get("m_PathID"):
+        return None
+    go = ex.pptr(owner, ref).deref().read()
+    for comp in go.m_Component:
+        reader = comp.component.deref()
+        if reader.type.name != "MonoBehaviour":
+            continue
+        tree = ex.typetree(reader, ex.script_name(reader)) or {}
+        if "_footstepTimes" in tree:
+            break
+    else:
+        return None
+
+    out = {"phases": tree["_footstepTimes"], "range": tree["_footstepLoudness"], "cycles": []}
+    animator = _first_animator(go)
+    if animator is None or not animator.read().m_Controller.m_PathID:
+        return out
+    controller = animator.read().m_Controller.deref()
+    ctrl = controller.read_typetree()
+    if "m_Controller" not in ctrl:
+        return out
+    names = dict(ctrl["m_TOS"])
+    data = ctrl["m_Controller"]
+    walk_layer = f"(RefId={tree['_walkLayer']['Value']})"
+    for wrapped_layer in data["m_LayerArray"]:
+        layer = wrapped_layer["data"]
+        if not names.get(layer["m_Binding"], "").endswith(walk_layer):
+            continue
+        machine = data["m_StateMachineArray"][layer["m_StateMachineIndex"]]["data"]
+        state = machine["m_StateConstantArray"][machine["m_DefaultState"]]["data"]
+        if not state["m_Loop"] or names.get(state.get("m_SpeedParamID")) != "Speed":
+            break
+        # The first motion is the standing walk layer; synced layers supply alternate motions.
+        for wrapped_blend in state["m_BlendTreeConstantArray"][:1]:
+            nodes = wrapped_blend["data"]["m_NodeArray"]
+            root = nodes[0]["data"]
+            positions = root["m_Blend2dData"]["data"]["m_ChildPositionArray"]
+            for child, pos in zip(root["m_ChildIndices"], positions):
+                if pos["x"] != 0.0 or pos["y"] < 0.0:
+                    continue
+                clip_index = nodes[child]["data"]["m_ClipID"]
+                if clip_index >= len(ctrl["m_AnimationClips"]):
+                    continue
+                clip = ex.pptr(controller, ctrl["m_AnimationClips"][clip_index]).deref().read()
+                cycle = clip.m_MuscleClip
+                seconds = (cycle.m_StopTime - cycle.m_StartTime) / state["m_Speed"]
+                if seconds > 0.0:
+                    out["cycles"].append({"speed": pos["y"], "seconds": seconds})
+        out["cycles"].sort(key=lambda cycle: cycle["speed"])
+        if out["cycles"]:
+            out["speed_scale"] = _curve(tree.get("_walkVelocityScale"))
+        break
     return out
 
 
@@ -338,6 +483,10 @@ def _subroutines(ex, obj, ref) -> list[dict]:
                         "<SourceOffset>k__BackingField",
                     )
                 })
+        # _plain removes object references; the mimicry menu still needs their array length.
+        if script.endswith(".EnvironmentalMimicry"):
+            raw = ex.typetree(sub, script) or {}
+            fields["sequence_count"] = len(raw.get("<Sequences>k__BackingField") or [])
         out.append({"script": script, "fields": fields})
     return out
 
@@ -384,6 +533,8 @@ def _role_type_id(ex, script: str, tree: dict) -> int:
     if "_roleTypeId" in tree:
         return tree["_roleTypeId"]
     member = script.rsplit(".", 1)[-1].removesuffix("Role")
+    # ChaosCarRole's RoleTypeId member is DrivableChaosCar, not ChaosCar.
+    member = {"ChaosCar": "DrivableChaosCar"}.get(member, member)
     import json
     import os
     candidates = []
@@ -417,7 +568,8 @@ def extract_roles(ex, files: list[str]) -> list[dict]:
         entry = {
             "role": tree["_roleId"] if human else _role_type_id(ex, script, tree),
             # Team.SCPs for FpcStandardScp; the flamingo variants carry their own team.
-            "team": tree["_team"] if (human or flamingo) else 0,
+            # ChaosCarRole.Team is OtherAlive (6).
+            "team": tree["_team"] if (human or flamingo) else (6 if script.endswith("ChaosCarRole") else 0),
             "script": script,
             "object": go.m_Name,
             "active": bool(go.m_IsActive),
@@ -436,6 +588,12 @@ def extract_roles(ex, files: list[str]) -> list[dict]:
             if "_armorEfficacy" in tree:
                 entry["armor_efficacy"] = tree.get("_armorEfficacy")
             entry["hume_shield"] = _hume_shield(ex, obj, tree.get("<HumeShieldModule>k__BackingField"))
+            # Scp953Role: damage taken while disguised (`ProcessDamageHandler`).
+            if script.endswith("Scp953Role"):
+                entry["disguised_damage_scale"] = tree.get("<RegularDisguisedDamageScale>k__BackingField")
+                entry["round_start_disguised_damage_scale"] = tree.get(
+                    "<RoundStartDisguiseDamageScale>k__BackingField"
+                )
             entry["subroutines"] = _subroutines(ex, obj, tree.get("<SubroutineModule>k__BackingField"))
             fpc_ref = tree.get("<FpcModule>k__BackingField")
             if fpc_ref and fpc_ref.get("m_PathID"):

@@ -13,6 +13,7 @@ regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sl-mapgen = { path = "../sl-mapgen" }
+sl-multirate = { path = "../sl-multirate" }
 sl-net = { path = "../sl-net" }
 sl-plugin-api = { path = "../sl-plugin-api" }
 sl-physics = { path = "../sl-physics" }
@@ -26,6 +27,7 @@ sl-console = { path = "../sl-console" }
 sl-crypto = { path = "../sl-crypto" }
 sl-metrics = { path = "../sl-metrics" }
 unicode-general-category = { workspace = true }
+sl-profiling = { workspace = true, optional = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
@@ -34,3 +36,8 @@ slforge-inprocess = { path = "../slforge-inprocess" }
 
 [features]
 physics-profiler = ["sl-physics/physics-profiler"]
+profiling = ["dep:sl-profiling", "sl-profiling/profiling"]
+
+[[example]]
+name = "round15_profile_session"
+required-features = ["profiling"]

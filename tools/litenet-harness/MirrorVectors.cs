@@ -81,7 +81,16 @@ static class MirrorVectors
         toy.Scale = new UnityEngine.Vector3(1, 1, 1);
         toy.MovementSmoothing = 60;
         toy.IsStatic = true;
-        toy.PrimitiveType = UnityEngine.PrimitiveType.Cylinder;
+        // 15.0 retyped PrimitiveType to AdminToys.PrimitiveToyType (same values);
+        // assign by value through reflection so both layouts compile.
+        var primitiveMember = (MemberInfo?)toyType.GetProperty("PrimitiveType")
+            ?? toyType.GetField("PrimitiveType", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        var primitiveClr = primitiveMember is PropertyInfo primitiveProp
+            ? primitiveProp.PropertyType
+            : ((FieldInfo)primitiveMember!).FieldType;
+        var primitiveValue = Enum.ToObject(primitiveClr, (int)UnityEngine.PrimitiveType.Cylinder);
+        if (primitiveMember is PropertyInfo setterProp) setterProp.SetValue(toy, primitiveValue);
+        else ((FieldInfo)primitiveMember!).SetValue(toy, primitiveValue);
         toy.MaterialColor = new UnityEngine.Color(0.5f, 0.25f, 1f, 1f);
         toy.PrimitiveFlags = (AdminToys.PrimitiveFlags)3;
         var serialize = typeof(Mirror.NetworkBehaviour).GetMethod("Serialize", BindingFlags.NonPublic | BindingFlags.Instance)!;

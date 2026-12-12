@@ -211,11 +211,35 @@ impl Probe {
     }
 }
 
+/// Network-thread snapshot. Durations are cumulative nanoseconds; CPU is unavailable
+/// until the platform clock supplies a sample. Queue sizes are point-in-time values.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetworkThreadSnapshot {
+    pub state: u64,
+    pub commands: u64,
+    pub command_bytes: u64,
+    pub events: u64,
+    pub event_bytes: u64,
+    pub commands_processed: u64,
+    pub events_processed: u64,
+    pub command_latency_ns: u64,
+    pub event_latency_ns: u64,
+    pub work_ns: u64,
+    pub wait_ns: u64,
+    pub cpu_ns: Option<u64>,
+    pub cpu_sample_wall_ns: Option<u64>,
+    pub stale_commands: u64,
+    pub overflows: u64,
+}
 /// The server's metric registry. Construct once, share by reference; every method is safe
 /// to call while disabled and costs one relaxed atomic load in that case.
 #[derive(Debug)]
 pub struct Metrics {
     enabled: AtomicBool,
+    pub network_transport_thread: Gauge,
+    pub network_thread_in_flight_commands: Gauge,
+    pub network_thread_in_flight_bytes: Gauge,
+    network_thread: std::sync::Mutex<Option<NetworkThreadSnapshot>>,
     histograms: [Histogram; 7],
     // Network counters.
     pub datagrams_in: Counter,
@@ -232,6 +256,9 @@ pub struct Metrics {
     pub fragments_dropped: Counter,
     pub fragment_timeouts: Counter,
     pub send_queue_drops: Counter,
+    pub reliable_queue_overflows: Counter,
+    pub reliable_effective_acks: Counter,
+    pub reliable_retransmits: Counter,
     pub preauth_rejected: Counter,
     pub preauth_challenges: Counter,
     pub auth_failed: Counter,
@@ -240,6 +267,18 @@ pub struct Metrics {
     pub disconnections: Counter,
     pub round_restarts: Counter,
     pub rate_limited: Counter,
+    // Replication, accumulated once per Mirror send tick from `last_send_stats` and the prepared
+    // tick plan. A cumulative counter and a per-tick gauge are both reported: the counter is
+    // rate-calculable, the gauge is the most recent tick.
+    pub replication_ticks: Counter,
+    pub replication_states: Counter,
+    pub replication_entity_states: Counter,
+    pub replication_payload_bytes: Counter,
+    pub replication_packed_bytes: Counter,
+    pub replication_shared_states: Counter,
+    pub replication_uncached_states: Counter,
+    pub replication_batches: Counter,
+    pub replication_batch_bytes: Counter,
     // Gauges, refreshed by the owner.
     pub players: Gauge,
     /// Current Mirror connections, excluding the local server host.
@@ -248,15 +287,37 @@ pub struct Metrics {
     pub physics_bodies: Gauge,
     pub send_queue_datagrams: Gauge,
     pub send_queue_bytes: Gauge,
+    pub reliable_queue_bytes: Gauge,
     pub pending_requests: Gauge,
     pub fragment_assemblies: Gauge,
     pub resident_bytes: Gauge,
+    /// Objects with a delta in the last prepared send tick.
+    pub replication_last_states: Gauge,
+    /// Entity states the last send tick put into reliable batchers.
+    pub replication_last_entity_states: Gauge,
+    /// Serialized owner+observer payload bytes of the last prepared tick.
+    pub replication_last_payload_bytes: Gauge,
+    /// Cached packed bytes of the last prepared tick (bounded by the packed-cache budget).
+    pub replication_last_packed_bytes: Gauge,
+    /// Entries whose owner and observer variants are the same bytes.
+    pub replication_last_shared_states: Gauge,
+    /// Entries over the packed-cache bound, encoded on emit.
+    pub replication_last_uncached_states: Gauge,
+    /// Batches the last send tick handed to the transport.
+    pub replication_last_batches: Gauge,
+    pub replication_last_batch_bytes: Gauge,
+    /// Highest single-peer reliable backlog seen since start (bytes queued plus in flight).
+    pub reliable_peer_peak_bytes: Gauge,
 }
 
 impl Default for Metrics {
     fn default() -> Self {
         Self {
             enabled: AtomicBool::new(false),
+            network_thread: std::sync::Mutex::new(None),
+            network_transport_thread: Gauge::default(),
+            network_thread_in_flight_commands: Gauge::default(),
+            network_thread_in_flight_bytes: Gauge::default(),
             histograms: std::array::from_fn(|_| Histogram::default()),
             datagrams_in: Counter::default(),
             datagrams_out: Counter::default(),
@@ -271,6 +332,9 @@ impl Default for Metrics {
             fragments_dropped: Counter::default(),
             fragment_timeouts: Counter::default(),
             send_queue_drops: Counter::default(),
+            reliable_queue_overflows: Counter::default(),
+            reliable_effective_acks: Counter::default(),
+            reliable_retransmits: Counter::default(),
             preauth_rejected: Counter::default(),
             preauth_challenges: Counter::default(),
             auth_failed: Counter::default(),
@@ -279,20 +343,55 @@ impl Default for Metrics {
             disconnections: Counter::default(),
             round_restarts: Counter::default(),
             rate_limited: Counter::default(),
+            replication_ticks: Counter::default(),
+            replication_states: Counter::default(),
+            replication_entity_states: Counter::default(),
+            replication_payload_bytes: Counter::default(),
+            replication_packed_bytes: Counter::default(),
+            replication_shared_states: Counter::default(),
+            replication_uncached_states: Counter::default(),
+            replication_batches: Counter::default(),
+            replication_batch_bytes: Counter::default(),
             players: Gauge::default(),
             active_connections: Gauge::default(),
             net_objects: Gauge::default(),
             physics_bodies: Gauge::default(),
             send_queue_datagrams: Gauge::default(),
             send_queue_bytes: Gauge::default(),
+            reliable_queue_bytes: Gauge::default(),
             pending_requests: Gauge::default(),
             fragment_assemblies: Gauge::default(),
             resident_bytes: Gauge::default(),
+            replication_last_states: Gauge::default(),
+            replication_last_entity_states: Gauge::default(),
+            replication_last_payload_bytes: Gauge::default(),
+            replication_last_packed_bytes: Gauge::default(),
+            replication_last_shared_states: Gauge::default(),
+            replication_last_uncached_states: Gauge::default(),
+            replication_last_batches: Gauge::default(),
+            replication_last_batch_bytes: Gauge::default(),
+            reliable_peer_peak_bytes: Gauge::default(),
         }
     }
 }
 
 impl Metrics {
+    /// Replace the latest experimental network-thread sample.
+    pub fn set_network_thread(&self, snapshot: NetworkThreadSnapshot) {
+        if self.enabled() {
+            *self
+                .network_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+        }
+    }
+
+    pub fn network_thread(&self) -> Option<NetworkThreadSnapshot> {
+        *self
+            .network_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
     pub fn set_enabled(&self, on: bool) {
         self.enabled.store(on, Relaxed);
     }

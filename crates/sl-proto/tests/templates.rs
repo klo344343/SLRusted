@@ -22,15 +22,47 @@ fn load() -> Option<(Schema, Templates)> {
 
 #[test]
 fn every_template_builds_and_serializes() {
-    let Some((_, templates)) = load() else { return };
+    let Some((schema, templates)) = load() else {
+        return;
+    };
     assert_eq!(templates.scene.len(), 8);
     let player = templates
         .prefabs
         .values()
         .find(|p| p.object == "Player")
         .expect("player prefab");
-    assert_eq!(player.behaviours.len(), 25);
-    assert!(player.behaviours.iter().any(|b| b.script == "ReferenceHub"));
+    // Same native Player asset 3816198336. 15.0.0 removed FastRoundRestartController
+    // between InteractionCoordinator and Inventory; all other component slots stay ordered.
+    let scripts: Vec<_> = player
+        .behaviours
+        .iter()
+        .map(|b| b.script.as_str())
+        .collect();
+    let coordinator = scripts
+        .iter()
+        .position(|&s| s == "Interactables.InteractionCoordinator")
+        .unwrap();
+    let inventory = scripts
+        .iter()
+        .position(|&s| s == "InventorySystem.Inventory")
+        .unwrap();
+    let restart = scripts
+        .iter()
+        .position(|&s| s == "FastRoundRestartController");
+    match schema.game_version.as_deref() {
+        Some("15.0.0") => {
+            assert_eq!(scripts.len(), 24);
+            assert_eq!(restart, None);
+            assert_eq!(inventory, coordinator + 1);
+        }
+        Some("14.2.9") => {
+            assert_eq!(scripts.len(), 25);
+            assert_eq!(restart, Some(coordinator + 1));
+            assert_eq!(inventory, coordinator + 2);
+        }
+        other => panic!("unvalidated native Player prefab layout: {other:?}"),
+    }
+    assert!(scripts.contains(&"ReferenceHub"));
 
     let mut custom = std::collections::BTreeSet::new();
     let mut unset = std::collections::BTreeSet::new();

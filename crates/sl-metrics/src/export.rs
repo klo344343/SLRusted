@@ -37,7 +37,7 @@ pub fn prometheus(m: &Metrics) -> String {
             v = snap.max_ns as f64 / 1e9
         );
     }
-    let counters: [(&str, u64); 23] = [
+    let counters = [
         ("slrusted_datagrams_received_total", m.datagrams_in.get()),
         ("slrusted_datagrams_sent_total", m.datagrams_out.get()),
         ("slrusted_bytes_received_total", m.bytes_in.get()),
@@ -63,6 +63,18 @@ pub fn prometheus(m: &Metrics) -> String {
             m.fragment_timeouts.get(),
         ),
         ("slrusted_send_queue_drops_total", m.send_queue_drops.get()),
+        (
+            "slrusted_reliable_queue_overflows_total",
+            m.reliable_queue_overflows.get(),
+        ),
+        (
+            "slrusted_reliable_effective_acks_total",
+            m.reliable_effective_acks.get(),
+        ),
+        (
+            "slrusted_reliable_retransmits_total",
+            m.reliable_retransmits.get(),
+        ),
         ("slrusted_preauth_rejected_total", m.preauth_rejected.get()),
         (
             "slrusted_preauth_challenges_total",
@@ -74,6 +86,42 @@ pub fn prometheus(m: &Metrics) -> String {
         ("slrusted_disconnections_total", m.disconnections.get()),
         ("slrusted_round_restarts_total", m.round_restarts.get()),
         ("slrusted_rate_limited_total", m.rate_limited.get()),
+        (
+            "slrusted_replication_ticks_total",
+            m.replication_ticks.get(),
+        ),
+        (
+            "slrusted_replication_states_total",
+            m.replication_states.get(),
+        ),
+        (
+            "slrusted_replication_entity_states_total",
+            m.replication_entity_states.get(),
+        ),
+        (
+            "slrusted_replication_payload_bytes_total",
+            m.replication_payload_bytes.get(),
+        ),
+        (
+            "slrusted_replication_packed_bytes_total",
+            m.replication_packed_bytes.get(),
+        ),
+        (
+            "slrusted_replication_shared_states_total",
+            m.replication_shared_states.get(),
+        ),
+        (
+            "slrusted_replication_uncached_states_total",
+            m.replication_uncached_states.get(),
+        ),
+        (
+            "slrusted_replication_batches_total",
+            m.replication_batches.get(),
+        ),
+        (
+            "slrusted_replication_batch_bytes_total",
+            m.replication_batch_bytes.get(),
+        ),
         ("slrusted_players", m.players.get()),
         ("slrusted_net_objects", m.net_objects.get()),
     ];
@@ -85,7 +133,7 @@ pub fn prometheus(m: &Metrics) -> String {
         };
         let _ = writeln!(out, "# TYPE {name} {kind}\n{name} {value}");
     }
-    let gauges: [(&str, u64); 7] = [
+    let gauges = [
         ("slrusted_active_connections", m.active_connections.get()),
         ("slrusted_physics_bodies", m.physics_bodies.get()),
         (
@@ -93,12 +141,111 @@ pub fn prometheus(m: &Metrics) -> String {
             m.send_queue_datagrams.get(),
         ),
         ("slrusted_send_queue_bytes", m.send_queue_bytes.get()),
+        (
+            "slrusted_reliable_queue_bytes",
+            m.reliable_queue_bytes.get(),
+        ),
         ("slrusted_pending_requests", m.pending_requests.get()),
         ("slrusted_fragment_assemblies", m.fragment_assemblies.get()),
         ("slrusted_resident_bytes", m.resident_bytes.get()),
+        (
+            "slrusted_replication_last_states",
+            m.replication_last_states.get(),
+        ),
+        (
+            "slrusted_replication_last_entity_states",
+            m.replication_last_entity_states.get(),
+        ),
+        (
+            "slrusted_replication_last_payload_bytes",
+            m.replication_last_payload_bytes.get(),
+        ),
+        (
+            "slrusted_replication_last_packed_bytes",
+            m.replication_last_packed_bytes.get(),
+        ),
+        (
+            "slrusted_replication_last_shared_states",
+            m.replication_last_shared_states.get(),
+        ),
+        (
+            "slrusted_replication_last_uncached_states",
+            m.replication_last_uncached_states.get(),
+        ),
+        (
+            "slrusted_replication_last_batches",
+            m.replication_last_batches.get(),
+        ),
+        (
+            "slrusted_replication_last_batch_bytes",
+            m.replication_last_batch_bytes.get(),
+        ),
+        (
+            "slrusted_reliable_peer_peak_bytes",
+            m.reliable_peer_peak_bytes.get(),
+        ),
     ];
     for (name, value) in gauges {
         let _ = writeln!(out, "# TYPE {name} gauge\n{name} {value}");
+    }
+    let _ = writeln!(
+        out,
+        "# TYPE slrusted_network_transport_thread gauge\nslrusted_network_transport_thread {}",
+        m.network_transport_thread.get()
+    );
+    if let Some(snapshot) = m.network_thread() {
+        let values = [
+            ("state", snapshot.state),
+            ("command_queue_messages", snapshot.commands),
+            ("command_queue_bytes", snapshot.command_bytes),
+            (
+                "in_flight_commands",
+                m.network_thread_in_flight_commands.get(),
+            ),
+            (
+                "in_flight_command_bytes",
+                m.network_thread_in_flight_bytes.get(),
+            ),
+            ("event_queue_messages", snapshot.events),
+            ("event_queue_bytes", snapshot.event_bytes),
+            ("commands_processed_total", snapshot.commands_processed),
+            ("events_processed_total", snapshot.events_processed),
+            (
+                "command_queue_latency_nanoseconds_total",
+                snapshot.command_latency_ns,
+            ),
+            (
+                "event_queue_latency_nanoseconds_total",
+                snapshot.event_latency_ns,
+            ),
+            ("work_wall_nanoseconds_total", snapshot.work_ns),
+            ("wait_wall_nanoseconds_total", snapshot.wait_ns),
+            ("stale_commands_total", snapshot.stale_commands),
+            ("queue_overflows_total", snapshot.overflows),
+        ];
+        for (name, value) in values {
+            let kind = if name.ends_with("_total") {
+                "counter"
+            } else {
+                "gauge"
+            };
+            let _ = writeln!(
+                out,
+                "# TYPE slrusted_network_thread_{name} {kind}\nslrusted_network_thread_{name} {value}"
+            );
+        }
+        if let Some(cpu_ns) = snapshot.cpu_ns {
+            let _ = writeln!(
+                out,
+                "# TYPE slrusted_network_thread_cpu_nanoseconds_total counter\nslrusted_network_thread_cpu_nanoseconds_total {cpu_ns}"
+            );
+        }
+        if let Some(wall_ns) = snapshot.cpu_sample_wall_ns {
+            let _ = writeln!(
+                out,
+                "# TYPE slrusted_network_thread_cpu_sample_wall_nanoseconds gauge\nslrusted_network_thread_cpu_sample_wall_nanoseconds {wall_ns}"
+            );
+        }
     }
     out
 }
@@ -109,6 +256,28 @@ mod tests {
     use crate::Probe;
     use std::time::Duration;
 
+    #[test]
+    fn network_thread_metrics_are_absent_until_sampled() {
+        let metrics = Metrics::default();
+        metrics.set_enabled(true);
+        assert!(!prometheus(&metrics).contains("slrusted_network_thread_"));
+        metrics.set_network_thread(crate::NetworkThreadSnapshot {
+            commands: 3,
+            command_latency_ns: 420,
+            cpu_ns: None,
+            ..Default::default()
+        });
+        metrics.network_thread_in_flight_commands.set(7);
+        metrics.network_thread_in_flight_bytes.set(99);
+        let text = prometheus(&metrics);
+        assert!(text.contains("slrusted_network_thread_command_queue_messages 3"));
+        assert!(
+            text.contains("slrusted_network_thread_command_queue_latency_nanoseconds_total 420")
+        );
+        assert!(!text.contains("slrusted_network_thread_cpu_nanoseconds_total"));
+        assert!(text.contains("slrusted_network_thread_in_flight_commands 7"));
+        assert!(text.contains("slrusted_network_thread_in_flight_command_bytes 99"));
+    }
     #[test]
     fn exposition_shape() {
         let m = Metrics::default();

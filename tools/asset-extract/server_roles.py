@@ -17,13 +17,20 @@ SCRIPT_IDENTITY = "Mirror.NetworkIdentity"
 BOOL_FIELDS = {"HideFromPlayerList"}
 
 
+def _field(d: dict, name: str):
+    # 6000.4 typetrees may name auto-property backing fields directly.
+    if name in d:
+        return d[name]
+    return d[f"<{name}>k__BackingField"]
+
+
 def _named_color(c: dict) -> dict:
     """`ServerRoles.NamedColor`."""
     return {
-        "name": c["Name"],
-        "color_hex": c["ColorHex"],
-        "restricted": bool(c["Restricted"]),
-        "speaking_override": c["_speakingOverride"],
+        "name": _field(c, "Name"),
+        "color_hex": _field(c, "ColorHex"),
+        "restricted": bool(_field(c, "Restricted")),
+        "speaking_override": _field(c, "_speakingOverride"),
     }
 
 
@@ -50,11 +57,28 @@ def extract_server_roles(ex, prefab_files: list[str]) -> dict:
         for k, v in tree.items()
         if not k.startswith("m_") and k not in ("NamedColors", "CurrentColor") and _plain(v)
     }
+    # 15.0 moved the colour list from ServerRoles into the ServerRoleColors
+    # ScriptableObject (FastResourcesDatabase.GetFirst<ServerRoleColors>()).
+    named_colors = None
+    for key in ("NamedColors", "<NamedColors>k__BackingField"):
+        if key in tree:
+            named_colors = tree[key]
+            break
+    if named_colors is None:
+        for _, colors_obj, colors_script in ex.monobehaviours(
+            ex.load(*prefab_files), {"ServerRoleColors"}
+        ):
+            colors_tree = ex.typetree(colors_obj, colors_script)
+            if colors_tree is not None:
+                named_colors = _field(colors_tree, "Entries")
+                break
+    if named_colors is None:
+        raise RuntimeError("ServerRoles named colours not found (ServerRoles or ServerRoleColors)")
     return {
         "prefab": go.m_Name if go is not None else None,
         "file": sf.name,
         "asset_id": asset_id,
-        "named_colors": [_named_color(c) for c in tree["NamedColors"]],
-        "current_color": _named_color(tree["CurrentColor"]),
+        "named_colors": [_named_color(c) for c in named_colors],
+        "current_color": _named_color(_field(tree, "CurrentColor")),
         "fields": fields,
     }

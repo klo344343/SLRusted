@@ -1,0 +1,9 @@
+# Opt-in profile for the i5-11400F with the experimental Network Thread.
+# Keep the AppData gameplay settings. Run at 120 TPS for the first comparison.
+[runtime]
+mode = "auto"
+workers = 3
+rapier_workers = 4
+phase_aware_cpu = true
+physics_min_queries = 16
+motor_min_players = 16

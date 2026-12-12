@@ -24,7 +24,7 @@ impl<'a> Vision<'a> {
     pub fn new(world: &'a PhysicsWorld) -> Self {
         Self {
             world,
-            mask: world.layers.mask(&["Door", "Default"]),
+            mask: world.layers().mask(&["Door", "Default"]),
         }
     }
 

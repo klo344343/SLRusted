@@ -91,7 +91,7 @@ impl Net {
                 self.client_events.push_back(e);
             }
             while let Some(e) = self.server.poll_event() {
-                if let Event::ConnectionRequest { addr, data } = &e {
+                if let Event::ConnectionRequest { addr, data, .. } = &e {
                     match data.as_slice() {
                         b"accept" => {
                             self.server.accept(*addr);

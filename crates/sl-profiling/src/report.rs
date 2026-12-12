@@ -12,26 +12,34 @@ use std::path::{Path, PathBuf};
 
 /// Writes one final report when the guard leaves scope.
 ///
-/// The server creates this before its main loop so that every exit path —
-/// normal shutdown, console exit or a startup error after the loop began —
-/// still produces a report. Without the `profiling` feature this is a no-op.
+/// Creating a guard with an output directory starts a bounded collection
+/// session; without a directory (the production default) no spans are recorded
+/// at all. Dropping the guard ends its session and then collects retained spans,
+/// so every exit path from the server loop still produces a report.
 pub struct ReportGuard {
     #[cfg(feature = "profiling")]
     dir: Option<PathBuf>,
     #[cfg(feature = "profiling")]
     prefix: String,
+    #[cfg(feature = "profiling")]
+    collection: Option<collector::CollectionGuard>,
     #[cfg(not(feature = "profiling"))]
     _private: (),
 }
 
 impl ReportGuard {
-    /// `None` disables file output, which is the default for production builds.
+    /// `None` disables both file output and collection.
     pub fn new(dir: Option<PathBuf>, prefix: &str) -> Self {
         #[cfg(feature = "profiling")]
         {
+            let collection = dir
+                .as_ref()
+                .map(|_| collector::start_collection(collector::configured_sample_limit()))
+                .filter(collector::CollectionGuard::is_active);
             Self {
                 dir,
                 prefix: prefix.to_owned(),
+                collection,
             }
         }
         #[cfg(not(feature = "profiling"))]
@@ -40,13 +48,35 @@ impl ReportGuard {
             Self { _private: () }
         }
     }
+
+    /// Whether this guard opened a collection session. This is a property of the
+    /// guard, not a live query: use [`crate::collection_enabled`] for the latter.
+    pub const fn collecting(&self) -> bool {
+        #[cfg(feature = "profiling")]
+        {
+            self.collection.is_some()
+        }
+        #[cfg(not(feature = "profiling"))]
+        {
+            false
+        }
+    }
 }
 
 impl Drop for ReportGuard {
     fn drop(&mut self) {
         #[cfg(feature = "profiling")]
-        if let Some(dir) = &self.dir {
-            let data = ProfileData::collect();
+        if let Some(dir) = &self.dir
+            && let Some(collection) = self.collection.take()
+        {
+            let (batch, collection_active) = collection.finish_and_collect();
+            let data = ProfileData {
+                records: batch.records,
+                dropped_samples: batch.dropped_samples,
+                sample_limit: batch.sample_limit,
+                collection_active,
+                allocator: alloc::allocation_snapshot(),
+            };
             match data.write_files(dir, &self.prefix, true) {
                 Ok((json, csv)) => eprintln!(
                     "profiling report: {} (JSON), {} (CSV)",
@@ -61,20 +91,33 @@ impl Drop for ReportGuard {
     }
 }
 
-/// Everything collected by a profiling session.
+/// Everything retained by a profiling session.
 #[derive(Clone, Debug, Default)]
 pub struct ProfileData {
     pub records: Vec<SpanRecord>,
     pub allocator: AllocSnapshot,
+    /// Samples lost or still open when this snapshot was collected.
+    pub dropped_samples: u64,
+    pub sample_limit: usize,
+    pub collection_active: bool,
 }
 
 impl ProfileData {
-    /// Drains all thread-local span buffers and takes an allocation snapshot.
+    /// Drains retained thread-local spans and takes an allocation snapshot.
     pub fn collect() -> Self {
+        let batch = collector::collect_records();
         Self {
-            records: collector::collect_records(),
+            records: batch.records,
+            dropped_samples: batch.dropped_samples,
+            sample_limit: batch.sample_limit,
+            collection_active: collector::collection_enabled(),
             allocator: alloc::allocation_snapshot(),
         }
+    }
+
+    /// True only when no sample was lost or still open at collection time.
+    pub const fn complete(&self) -> bool {
+        self.dropped_samples == 0
     }
 
     pub fn summary(&self) -> Vec<ScopeSummary> {
@@ -82,10 +125,12 @@ impl ProfileData {
     }
 
     /// CSV with one row per scope and metric. Percentiles are exact nearest-rank
-    /// values computed from raw samples, never histogram bucket upper bounds.
+    /// values computed from retained samples, never histogram bucket upper
+    /// bounds. `dropped_samples` and `complete` make incomplete sampling
+    /// explicit on every row.
     pub fn to_csv(&self) -> String {
         let mut out = String::from(
-            "scope,category,metric,samples,min_ns,p50_ns,p95_ns,p99_ns,max_ns,mean_ns,sum_ns,deadline_misses,deadlines_checked,method\n",
+            "scope,category,metric,samples,min_ns,p50_ns,p95_ns,p99_ns,max_ns,mean_ns,sum_ns,deadline_misses,deadlines_checked,out_of_order_spans,dropped_samples,complete,method\n",
         );
         for scope in self.summary() {
             let metrics: [(&str, Option<&MetricSummary>); 4] = [
@@ -98,7 +143,7 @@ impl ProfileData {
                 if let Some(metric) = metric {
                     let _ = writeln!(
                         out,
-                        "{},{},{},{},{},{},{},{},{},{},{},{},{},exact_nearest_rank",
+                        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},exact_nearest_rank",
                         csv(&scope.name),
                         csv(&scope.category),
                         name,
@@ -112,6 +157,9 @@ impl ProfileData {
                         metric.sum_ns,
                         scope.deadline_misses,
                         scope.deadlines_checked,
+                        scope.out_of_order_spans,
+                        self.dropped_samples,
+                        self.complete(),
                     );
                 }
             }
@@ -119,26 +167,50 @@ impl ProfileData {
         out
     }
 
-    /// JSON report. With `include_raw`, every raw span is kept so that percentiles
-    /// can be recomputed independently.
+    /// JSON report. With `include_raw`, every retained raw span is kept so that
+    /// percentiles can be recomputed independently.
     pub fn to_json(&self, include_raw: bool) -> String {
         let mut out = String::with_capacity(1024 + self.records.len() * 128);
         out.push('{');
         json_string(&mut out, "schema");
-        out.push_str(":\"sl-profiling/1\",");
+        out.push_str(":\"sl-profiling/2\",");
         json_string(&mut out, "mode");
         out.push_str(":{");
         json_string(&mut out, "feature");
         out.push(':');
         json_string(&mut out, if crate::is_enabled() { "on" } else { "off" });
         out.push(',');
+        json_string(&mut out, "collection_active_at_collect");
+        out.push_str(":{");
+        json_bool(&mut out, "value", self.collection_active);
+        out.push_str("},");
+        let _ = write!(out, "\"sample_limit\":{},", self.sample_limit);
         json_string(&mut out, "percentile");
         out.push_str(":\"exact_nearest_rank\",");
+        json_string(&mut out, "percentile_scope");
+        out.push_str(":\"retained_samples_only\",");
         json_string(&mut out, "exclusive_cpu");
         out.push_str(":\"inclusive_cpu_minus_children\",");
         json_string(&mut out, "wait");
-        out.push_str(":\"wall_minus_thread_cpu\"");
-        out.push_str("},");
+        out.push_str(":\"wall_minus_thread_cpu_per_thread_not_process_wait\"},");
+        json_string(&mut out, "completeness");
+        out.push_str(":{");
+        let _ = write!(
+            out,
+            "\"dropped_samples\":{},\"complete\":{},",
+            self.dropped_samples,
+            self.complete()
+        );
+        let _ = write!(
+            out,
+            "\"out_of_order_spans\":{},",
+            self.records
+                .iter()
+                .filter(|record| record.out_of_order)
+                .count()
+        );
+        json_string(&mut out, "note");
+        out.push_str(":\"percentiles are exact only for retained samples\"},");
         json_string(&mut out, "clocks");
         out.push_str(":{");
         json_string(&mut out, "wall");
@@ -157,7 +229,23 @@ impl ProfileData {
         out.push(',');
         json_string(&mut out, "allocator");
         out.push_str(":{");
-        json_bool(&mut out, "enabled", self.allocator.enabled);
+        json_bool(
+            &mut out,
+            "feature_available",
+            self.allocator.feature_available,
+        );
+        out.push(',');
+        json_bool(&mut out, "installed", self.allocator.installed);
+        out.push(',');
+        json_bool(&mut out, "active", self.allocator.active());
+        out.push(',');
+        json_string(&mut out, "census");
+        out.push(':');
+        json_string(&mut out, self.allocator.census);
+        out.push(',');
+        json_string(&mut out, "copy_scope");
+        out.push(':');
+        json_string(&mut out, self.allocator.copy_scope);
         out.push(',');
         let _ = write!(
             out,
@@ -188,8 +276,11 @@ impl ProfileData {
             json_string(&mut out, &scope.category);
             let _ = write!(
                 out,
-                ",\"count\":{},\"deadline_misses\":{},\"deadlines_checked\":{},",
-                scope.count, scope.deadline_misses, scope.deadlines_checked
+                ",\"count\":{},\"deadline_misses\":{},\"deadlines_checked\":{},\"out_of_order_spans\":{},",
+                scope.count,
+                scope.deadline_misses,
+                scope.deadlines_checked,
+                scope.out_of_order_spans
             );
             json_string(&mut out, "wall_ns");
             out.push(':');
@@ -237,7 +328,11 @@ impl ProfileData {
                 optional_number(&mut out, record.wait_ns);
                 out.push_str(",\"deadline_ns\":");
                 optional_number(&mut out, record.deadline_ns);
-                let _ = write!(out, ",\"deadline_missed\":{}}}", record.deadline_missed);
+                let _ = write!(
+                    out,
+                    ",\"deadline_missed\":{},\"out_of_order\":{}}}",
+                    record.deadline_missed, record.out_of_order
+                );
             }
             out.push(']');
         } else {
@@ -324,7 +419,7 @@ fn csv(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SpanRecord, allocation_snapshot};
+    use crate::allocation_snapshot;
 
     fn record(name: &str, wall_ns: u64) -> SpanRecord {
         SpanRecord {
@@ -337,40 +432,67 @@ mod tests {
             wait_ns: Some(wall_ns / 2),
             deadline_ns: None,
             deadline_missed: false,
+            out_of_order: false,
+        }
+    }
+
+    fn data(records: Vec<SpanRecord>) -> ProfileData {
+        ProfileData {
+            records,
+            allocator: allocation_snapshot(),
+            dropped_samples: 0,
+            sample_limit: 100,
+            collection_active: true,
         }
     }
 
     #[test]
-    fn csv_rows_mark_exact_percentiles() {
-        let data = ProfileData {
-            records: vec![record("a", 10), record("a", 20)],
-            allocator: allocation_snapshot(),
-        };
+    fn csv_rows_mark_exact_percentiles_and_completeness() {
+        let data = data(vec![record("a", 10), record("a", 20)]);
         let csv = data.to_csv();
-        assert!(csv.starts_with("scope,category,metric,samples,min_ns,p50_ns"));
-        assert!(csv.contains("a,test,wall_ns,2,10,10,20,20,20,15,30,0,0,exact_nearest_rank"));
+        assert!(csv.starts_with("scope,category,metric,samples,min_ns,p50_ns,p95_ns,p99_ns"));
+        assert!(
+            csv.contains("a,test,wall_ns,2,10,10,20,20,20,15,30,0,0,0,0,true,exact_nearest_rank")
+        );
+    }
+
+    #[test]
+    fn csv_and_json_expose_dropped_samples() {
+        let mut data = data(vec![record("a", 10)]);
+        data.dropped_samples = 7;
+        assert!(!data.complete());
+        assert!(data.to_csv().contains(",7,false,exact_nearest_rank"));
+        let json = data.to_json(false);
+        assert!(json.contains("\"dropped_samples\":7"));
+        assert!(json.contains("\"complete\":false"));
+        assert!(json.contains("\"percentile_scope\":\"retained_samples_only\""));
+    }
+
+    #[test]
+    fn json_is_parseable_and_declares_collection_state() {
+        let data = data(vec![record("a", 10)]);
+        let value: serde_json::Value = serde_json::from_str(&data.to_json(true)).unwrap();
+        assert_eq!(value["schema"], "sl-profiling/2");
+        assert_eq!(value["mode"]["collection_active_at_collect"]["value"], true);
+        assert_eq!(value["completeness"]["dropped_samples"], 0);
+        assert_eq!(value["completeness"]["complete"], true);
     }
 
     #[test]
     fn json_escapes_names_and_can_omit_raw_spans() {
-        let data = ProfileData {
-            records: vec![record("quote\"name", 42)],
-            allocator: allocation_snapshot(),
-        };
+        let data = data(vec![record("quote\"name", 42)]);
         let compact = data.to_json(false);
         assert!(compact.contains("quote\\\"name"));
         assert!(compact.contains("\"raw_spans\":null"));
         let full = data.to_json(true);
         assert!(full.contains("\"raw_spans\":[{"));
+        assert!(full.contains("\"out_of_order\":false"));
     }
 
     #[test]
     fn writes_both_files() {
         let root = std::env::temp_dir().join(format!("sl-profiling-report-{}", std::process::id()));
-        let data = ProfileData {
-            records: vec![record("write_test", 7)],
-            allocator: allocation_snapshot(),
-        };
+        let data = data(vec![record("write_test", 7)]);
         let (json, csv) = data.write_files(&root, "sample", true).unwrap();
         assert!(
             std::fs::read_to_string(json)
@@ -383,14 +505,21 @@ mod tests {
 
     #[cfg(feature = "profiling")]
     #[test]
-    fn report_guard_writes_on_drop() {
+    fn report_guard_writes_on_drop_and_records_are_not_collected_without_output() {
         let _test_guard = crate::collector::TEST_COLLECTION_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!("sl-profiling-guard-{}", std::process::id()));
         {
-            let _guard = ReportGuard::new(Some(root.clone()), "guard_test");
+            let _disabled = ReportGuard::new(None, "no_output");
+            assert!(!crate::collector::collection_enabled());
         }
+        {
+            let _guard = ReportGuard::new(Some(root.clone()), "guard_test");
+            assert!(crate::collector::collection_enabled());
+        }
+        assert!(!crate::collector::collection_enabled());
         assert!(root.join("guard_test.json").is_file());
         assert!(root.join("guard_test.csv").is_file());
+        assert!(!root.join("no_output.json").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -403,5 +532,26 @@ mod tests {
         }
         assert!(!root.join("guard_test.json").exists());
         assert!(!root.join("guard_test.csv").exists());
+        assert!(!crate::collection_enabled());
+    }
+
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn report_marks_still_open_spans_as_incomplete() {
+        let _test_guard = crate::collector::TEST_COLLECTION_LOCK.lock().unwrap();
+        let _ = crate::collector::collect_records();
+        let root = std::env::temp_dir().join(format!("sl-profiling-open-{}", std::process::id()));
+        let guard = ReportGuard::new(Some(root.clone()), "open");
+        let span = crate::begin(crate::Scope::new("open", "test"));
+        drop(guard);
+        let report = std::fs::read_to_string(root.join("open.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(value["completeness"]["dropped_samples"], 1);
+        assert_eq!(value["completeness"]["complete"], false);
+        assert!(!crate::start_collection(10).is_active());
+        drop(span);
+        assert_eq!(crate::collect_records().dropped_samples, 1);
+        assert!(crate::start_collection(10).is_active());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

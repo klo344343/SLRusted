@@ -535,7 +535,7 @@ fn force_start(_: &[&str], sender: &Sender, ctx: &mut Ctx) -> Outcome {
             "This command can only be ran while in the lobby.".to_owned(),
         );
     }
-    let forced = ctx.session.force_start(ctx.world);
+    let forced = ctx.session.force_start(ctx.world, ctx.now);
     if forced {
         let text = format!("{} forced round start.", ctx.log_name(sender));
         ctx.server_log(

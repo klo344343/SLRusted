@@ -484,7 +484,7 @@ fn ensure_file(path: &Path, default: &str) -> Result<(), PermissionsError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(io_error(path))?;
         }
-        fileio::write_string(path, default).map_err(io_error(path))?;
+        fileio::create_file(path, default.as_bytes()).map_err(io_error(path))?;
     }
     Ok(())
 }

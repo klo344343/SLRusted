@@ -8,6 +8,10 @@ publish.workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
+sl-profiling = { workspace = true, optional = true }
+
+[features]
+profiling = ["dep:sl-profiling", "sl-profiling/profiling"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -2,6 +2,12 @@
 
 use std::time::{Duration, Instant};
 
+use sl_multirate::{
+    ClockDomain, Due, Rate, Scale, Schedule, SimulationTime, SystemId, Timeline, Timestamp,
+};
+
+const ACTIVE_GAMEPLAY: SystemId = SystemId::new(1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transition {
     Entered,
@@ -11,29 +17,36 @@ pub enum Transition {
 /// Unity's `Time.time` clock: idle mode slows simulation but leaves wall/network time untouched.
 #[derive(Debug)]
 pub struct SimulationClock {
-    last: Instant,
-    elapsed: f64,
+    origin: Instant,
+    time: SimulationTime,
 }
 
 impl SimulationClock {
     pub fn new(now: Instant) -> Self {
         Self {
-            last: now,
-            elapsed: 0.0,
+            origin: now,
+            time: SimulationTime::new(Timestamp::ZERO, Scale::ONE),
         }
     }
 
     /// Advance by scaled Unity time and return the scaled delta for this interval.
     pub fn advance(&mut self, now: Instant, idle: bool) -> f64 {
-        let scale = if idle { 0.01 } else { 1.0 };
-        let dt = now.saturating_duration_since(self.last).as_secs_f64() * scale;
-        self.last = now;
-        self.elapsed += dt;
-        dt
+        let scale = if idle { Scale::IDLE } else { Scale::ONE };
+        self.time.set_scale(scale);
+        let previous = self.time.now();
+        self.time
+            .advance(Timestamp::from_duration(
+                now.saturating_duration_since(self.origin),
+            ))
+            .saturating_duration_since(previous)
+            .as_secs_f64()
     }
 
     pub fn now(&self) -> f64 {
-        self.elapsed
+        self.time
+            .now()
+            .saturating_duration_since(Timestamp::ZERO)
+            .as_secs_f64()
     }
 }
 
@@ -46,8 +59,12 @@ pub struct IdleMode {
     active: bool,
     idle_since: Instant,
     preauth_since: Option<Instant>,
-    next_gameplay_tick: Instant,
+    origin: Instant,
+    next_idle_tick: Instant,
+    normal_rate: Option<Rate>,
     normal_interval: Duration,
+    normal_cadence: Timeline,
+    due: Vec<Due>,
     simulation_clock: SimulationClock,
 }
 
@@ -66,6 +83,17 @@ impl IdleMode {
             1.. => config.tickrate,
             _ => 1,
         };
+        let normal_rate = Rate::new(60).expect("default server rate is supported");
+        let mut normal_cadence = Timeline::new(Timestamp::ZERO);
+        normal_cadence
+            .register(
+                ACTIVE_GAMEPLAY,
+                Schedule::PhaseLocked {
+                    domain: ClockDomain::Wall,
+                    rate: normal_rate,
+                },
+            )
+            .expect("the gameplay clock has a unique system ID");
         Self {
             enabled: config.enabled,
             idle_time: Duration::from_millis(u64::from(config.idle_time_ms)),
@@ -75,8 +103,12 @@ impl IdleMode {
             idle_since: now,
             // `CharacterClassManager.Start` unpauses IdleMode and starts PreauthStopwatch.
             preauth_since: Some(now),
-            next_gameplay_tick: now,
-            normal_interval: Duration::from_secs_f64(1.0 / 60.0),
+            origin: now,
+            next_idle_tick: now,
+            normal_rate: Some(normal_rate),
+            normal_interval: normal_rate.legacy_period(),
+            normal_cadence,
+            due: Vec::with_capacity(1),
             simulation_clock: SimulationClock::new(now),
         }
     }
@@ -93,7 +125,15 @@ impl IdleMode {
 
     /// `Application.targetFrameRate = ServerStatic.ServerTickrate` outside idle mode.
     pub fn set_normal_tickrate(&mut self, tickrate: u32) {
-        self.normal_interval = Duration::from_secs_f64(1.0 / f64::from(tickrate.max(1)));
+        self.normal_rate = Rate::new(tickrate.max(1));
+        if let Some(rate) = self.normal_rate {
+            self.normal_cadence
+                .set_rate(ACTIVE_GAMEPLAY, rate)
+                .expect("the active gameplay clock has a rate");
+        } else {
+            self.normal_interval =
+                Duration::from_secs_f64(1.0 / f64::from(tickrate)).max(Duration::from_nanos(1));
+        }
     }
 
     /// `ConfigFile.ReloadGameConfigs`: the idle settings are re-read live. An active idle
@@ -165,19 +205,38 @@ impl IdleMode {
 
     /// Idle mode rate limits gameplay work while the network/authentication loop remains live.
     pub fn gameplay_due(&mut self, now: Instant) -> bool {
-        if self.active && self.tickrate == -1 {
+        if self.active {
+            if self.tickrate == -1 {
+                return true;
+            }
+            if now < self.next_idle_tick {
+                return false;
+            }
+            self.next_idle_tick = now + Duration::from_secs_f64(1.0 / f64::from(self.tickrate));
             return true;
         }
-        if now < self.next_gameplay_tick {
-            return false;
+        if self.normal_rate.is_none() {
+            // Retain the legacy gate for configurations outside the scheduler's rate range.
+            if now < self.next_idle_tick {
+                return false;
+            }
+            let lateness = now.duration_since(self.next_idle_tick);
+            let period = self.normal_interval.as_nanos();
+            let remaining = period - lateness.as_nanos() % period;
+            self.next_idle_tick = now + Duration::from_nanos(remaining as u64);
+            return true;
         }
-        let interval = if self.active {
-            Duration::from_secs_f64(1.0 / f64::from(self.tickrate))
-        } else {
-            self.normal_interval
-        };
-        self.next_gameplay_tick = now + interval;
-        true
+        let wall = Timestamp::from_duration(now.saturating_duration_since(self.origin));
+        self.due.clear();
+        self.normal_cadence
+            .advance_at(
+                wall,
+                Timestamp::ZERO,
+                self.simulation_clock.time.now(),
+                &mut self.due,
+            )
+            .delivered
+            != 0
     }
 
     /// `IdleMode.SetIdleMode`: entering needs idle mode to be enabled.
@@ -191,10 +250,16 @@ impl IdleMode {
         self.simulation_clock.advance(now, self.active);
         self.active = active;
         if active {
-            self.next_gameplay_tick = now;
+            self.next_idle_tick = now;
             Some(Transition::Entered)
         } else {
-            self.next_gameplay_tick = now;
+            self.next_idle_tick = now;
+            if let Some(rate) = self.normal_rate {
+                let wall = Timestamp::from_duration(now.saturating_duration_since(self.origin));
+                self.normal_cadence
+                    .set_rate_at(ACTIVE_GAMEPLAY, rate, wall)
+                    .expect("the active gameplay clock has a rate");
+            }
             Some(Transition::Exited)
         }
     }
@@ -327,5 +392,41 @@ mod tests {
         let mut idle = IdleMode::new(settings, start);
         assert_eq!(idle.update(start + Duration::from_secs(60), 0), None);
         assert_eq!(idle.peers_empty(start), None);
+    }
+
+    #[test]
+    fn active_tick_phase_survives_polling_jitter_at_supported_rates() {
+        let start = Instant::now();
+        for rate in [30, 60, 100, 128, 200, 255] {
+            let mut idle = IdleMode::new(config(), start);
+            idle.set_normal_tickrate(rate);
+            let ticks = (0..10_000)
+                .filter(|ms| idle.gameplay_due(start + Duration::from_millis(*ms)))
+                .count();
+            assert_eq!(ticks, rate as usize * 10);
+        }
+    }
+
+    #[test]
+    fn overdue_tick_preserves_elapsed_time_and_does_not_burst() {
+        let start = Instant::now();
+        let mut idle = IdleMode::new(config(), start);
+        idle.set_normal_tickrate(100);
+        assert!(idle.gameplay_due(start));
+        let late = start + Duration::from_millis(74);
+        assert!(idle.gameplay_due(late));
+        assert_eq!(idle.simulation_time(late), 0.074);
+        assert!(!idle.gameplay_due(late));
+        assert!(idle.gameplay_due(start + Duration::from_millis(80)));
+    }
+
+    #[test]
+    fn rates_outside_the_timeline_range_keep_the_previous_gate() {
+        let start = Instant::now();
+        let mut idle = IdleMode::new(config(), start);
+        idle.set_normal_tickrate(2 * Rate::MAX_HZ);
+        assert!(idle.gameplay_due(start));
+        assert!(!idle.gameplay_due(start + Duration::from_micros(499)));
+        assert!(idle.gameplay_due(start + Duration::from_micros(500)));
     }
 }

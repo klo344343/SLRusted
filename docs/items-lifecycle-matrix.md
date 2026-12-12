@@ -1,5 +1,8 @@
 # Working lifecycle matrix — all 70 ItemType (SCP:SL 14.2.9)
 
+> Historical lifecycle inventory. See [the consolidation matrix](gameplay-coverage-matrix.md)
+> for current evidence and remaining verification.
+
 Generated from `data/schema/schema.json` (`ItemType`, `ItemCategory`) and `data/world/items.json` (prefab, script, category). Lifecycle columns are filled from the Rust handlers named in the audit and refined as gaps are proven. This is a working document; `docs/items-parity-audit.md` remains the published audit.
 
 Legend: `G` = shared generic path in `inventory.rs`/`searches.rs`; `CLIENT_QA_REQUIRED` = no graphical-client acceptance yet.

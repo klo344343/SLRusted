@@ -165,7 +165,7 @@ impl Searches {
                     && !jar.fog.has_bounds()
                     && rooms.room_at(position, physics) != rooms.room_at(camera, physics)
                     && physics.is_some_and(|physics| {
-                        physics.linecast(position, camera, physics.layers.mask(&["Door"]))
+                        physics.linecast(position, camera, physics.layers().mask(&["Door"]))
                     })
                 {
                     return None;
@@ -213,7 +213,7 @@ impl Searches {
                     physics.linecast(
                         object.position,
                         center,
-                        physics.layers.mask(&["Default", "Glass", "CCTV", "Door"]),
+                        physics.layers().mask(&["Default", "Glass", "CCTV", "Door"]),
                     )
                 })
             {

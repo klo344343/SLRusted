@@ -1,0 +1,42 @@
+# Round 4 runtime execution contract
+
+Baseline: `572d7bb1f0ab8d1851190f61cbe0ec9d6c4694cf`. The owner approved this contract as the implementation basis. Candidate runtime changes still require isolated performance and integration validation.
+
+* The game thread exclusively owns authoritative `Session`, `World`, transport, lifecycle and commit order. Workers receive immutable snapshots and disjoint output slots. A scope must drain accepted work, including during unwind, before borrowed inputs or outputs can be mutated or dropped.
+* The dependency graph owner establishes resource conflicts, dependencies and stable commit order before submission. `TaskSpec` declarations do not cause the worker pool to enforce a DAG. Completion order is never authoritative order.
+* Tag prepared work with the relevant world identity, generation/incarnation and revisions. Validate coverage and stamps at the owner before applying results. On mismatch, rejection, panic or incomplete output, discard the affected preparation and use the existing authoritative sequential path. Never expose partially written results as complete.
+* Mandatory work cannot disappear when the bounded task or byte queue, budget, or scheduler admission rejects it. Opportunistic work may be discarded only when its existing caller has a correct sequential path. Do not retain borrowed results beyond the scope or create an unbounded retry queue.
+* One CPU budget includes the game thread, the shared pool, Rapier and other concurrent execution. A quota describes admission, not guaranteed CPU time. No subsystem may create an independent executor without integration review. Owner assistance needs an explicit accounting rule and must not silently add an extra CPU to an already full quota.
+  `CpuCapacity::after_reserving(owner_slots, other_slots)` computes remaining capacity without wrapping or rounding fractional capacity up and returns `None` when exhausted. When the preparation runtime is enabled, `start_rapier` caps the requested parallel Rapier pool to leave the owner and at least two preparation worker slots after reserving Rapier's additional stable pool. A cap is logged. When capacity is too small for parallel Rapier and two preparation workers it falls back to one Rapier worker. A sequential preparation runtime keeps the prior Rapier limit. The current server reserves its existing Rapier pools statically and does not resize them dynamically.
+* Dynamic admission requires measured cost and dispatch/barrier overhead by workload and size; unknown or stale estimates must have a safe fallback. A crossover measured with synthetic work is not a production threshold. Changes must preserve fixed simulation and network rates.
+
+## Monitor data and gaps
+
+`RuntimeHandle::stats()` exposes instantaneous active, parked and total workers, queue depth/estimated bytes, and cumulative submitted, executed, rejected, queue-wait, execution and idle wall-time counters. `worker_execution_ns_total`, `inline_execution_ns_total`, `scope_join_ns_total` and `scope_joins` are additional cumulative counters. `worker_occupied_ns` provides cumulative wall time per stable worker index, including active intervals at snapshot time; nested jobs count once and waits inside a held job are included. `worker_occupied_ns_total` is their sum. Join time includes nested worker assistance; execution times are inclusive, so nested work can overlap its parent. Snapshots are not atomic across all fields. Calculate rates from counter deltas over a monotonic interval; do not present cumulative counts as current utilization. These are wall times, not per-worker CPU utilization. It is not valid to subtract these aggregates from capacity to obtain reliable CPU usage.
+
+`TickRuntime::metrics()` provides a crate-visible snapshot for Monitor integration: pool stats, elapsed wall nanoseconds since runtime construction, the last scheduler decision including individual deferral reasons, detected core capacity and fixed owner/Rapier reservations in millionths of a core, cumulative owner-assist chunks/wall nanoseconds, owner barrier count and wall nanoseconds, and batch fallback counters for small inputs, timeline failure, admission, worker-budget control, undeclared access, submission rejection, scope failure and measured cost. Owner barrier time starts after submission and any owner assistance and ends when the scope returns; it includes scope cleanup and scheduling delays. Submission rejection is also split into queue full, byte budget/payload too large, shutdown and other. Reasons may overlap in a batch; early call-site thresholds outside `run_batch` are not counted. Pool scope join includes all callers and is not exclusively owner idle time. The scheduler still sees the previous frame, an assumed empty worker snapshot at scoped entry, and zero lock wait; these are not measured live contention. Reliable per-worker CPU, queue high-water marks, separate submit time and live Rapier usage remain open.
+
+The owner/admission candidate is gated by the non-default `slrusted/round4-runtime-experiment` Cargo feature pending performance acceptance. A separate `slrusted/round4-pool-experiment` feature enables the independently measurable worker-pool candidate that avoids allocating the credit-refill list when an eligible queue already has credit. In Auto and BoundedHybrid modes the owner/admission candidate compares wall observations for the same preparation, input count and worker quota; idle estimates expire using the scheduler cost TTL. A successful parallel batch supplies summed chunk wall time as a serial estimate and full batch wall time including scheduling and synchronization. A direct fallback updates the serial estimate; a periodic probe can reverse the decision. Fixed mode does not use this choice. These are estimates, not CPU measurements, and require real-workload performance acceptance. Owner assistance executes one admitted chunk only after another chunk was accepted by the pool, on the separately reserved owner slot; results remain ordered and validated by the existing callers. Pool and fallback telemetry remain available without these features.
+
+## Integration checklist
+
+Compare identical ordered results and lifecycle/stamp failures against sequential execution. Include queue-full, byte-budget, shutdown and panic paths. Test 2/4/6 workers and 60/120/255 TPS under small, medium and large real workloads; report p50/p95/p99, owner wait, queueing, worker and process CPU and deterministic fingerprints. Run isolated repeated paired baselines, record competing load and reject contaminated samples. Include separately measured instrumentation overhead and a reproducible fallback reason breakdown before adopting thresholds.
+
+The December 1 stationary- and moving-Dummy checks in [the runtime report](round4-runtime-report.md) did not dispatch any worker jobs under the existing benchmark settings. They cannot validate either experimental feature or the Auto cost policy. Both features remain off by default; do not infer CPU utilization or throughput improvements from these results. The fixed Rapier reservation protects owner and preparation capacity, but is not a dynamic CPU allocation policy and has not been performance-accepted against mixed workloads.
+
+## Round 4 final gameplay additions
+
+The SCP-1853 visibility pass adds two event-driven preparation ids and clocks without changing
+the scheduler: `16` probes `TryRaycastRoom`'s vertical room zones and `17` resolves the combined
+line-of-sight requests. Their preparation kinds are `8` and `9`; both are worker systems that
+read `PHYSICS` and are validated against the same batch and owner-generation stamps as the
+existing movement queries. The owner applies effects only after the scope drains. `physics_min_queries`
+still gates both: zero keeps the pass on the owner thread, and the caller falls back to direct
+`zone_at`/`linecast` calls when a batch is small, rejected, panics or loses its stamp.
+
+`TickRuntimeMetrics` exposes `vision_zone_queries`, `vision_line_queries`, `vision_zone_accepted`,
+`vision_line_accepted` and `vision_queries_rejected` as cumulative counters. The runtime report
+also prints the number of visibility scopes. `timeline_delivered` now has nine entries. The
+counters describe prepared/executed/validated queries, not CPU time, and a query batch below the
+parallel threshold is executed on the owner and still counted as accepted. Monitor rows appear
+for both new clocks; no new worker pool or configuration key was introduced.

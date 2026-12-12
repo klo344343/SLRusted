@@ -8,11 +8,12 @@ use std::collections::HashMap;
 use rand::Rng;
 use rand::seq::SliceRandom;
 
-/// SCP roles in `PlayerRoleLoader.AllRoles` order (by `RoleTypeId`): 173, 106, 049, 079, 096, 939, 3114.
-pub const SPAWNABLE_SCPS: [i8; 7] = [0, 3, 5, 7, 9, 16, 23];
+/// SCP roles in `PlayerRoleLoader.AllRoles` order (by `RoleTypeId`): 173, 106, 049, 079, 096, 939, 3114, 953.
+pub const SPAWNABLE_SCPS: [i8; 8] = [0, 3, 5, 7, 9, 16, 23, 30];
 const SCP_079: i8 = 7;
 const SCP_096: i8 = 9;
 const SCP_3114: i8 = 23;
+const SCP_953: i8 = 30;
 
 /// `ScpPlayerPicker.DefaultTickets` / `HumanTicketBonus`.
 const DEFAULT_TICKETS: i64 = 10;
@@ -68,6 +69,14 @@ fn spawn_chance(scp: i8, already: &[i8], active_holiday: i32) -> f32 {
                 0.0
             }
         }
+        // `Scp953Role.GetSpawnChance`: only after another SCP, never with 079.
+        SCP_953 => {
+            if !already.is_empty() && !already.contains(&SCP_079) {
+                1.0
+            } else {
+                0.0
+            }
+        }
         _ => 1.0,
     }
 }
@@ -86,9 +95,16 @@ pub struct Candidate<'a> {
 #[derive(Default)]
 pub struct ScpSpawner {
     tickets: HashMap<String, i64>,
+    /// Whether the SCP-953 disguise registry and role data loaded (`Session::set_scp953`).
+    /// Without them the role must never be picked: it would spawn without its abilities.
+    scp953_available: bool,
 }
 
 impl ScpSpawner {
+    pub fn set_scp953_available(&mut self, available: bool) {
+        self.scp953_available = available;
+    }
+
     fn tickets(&self, c: &Candidate) -> i64 {
         if c.preferences.is_some_and(|p| p.opt_out) {
             return 0;
@@ -100,8 +116,15 @@ impl ScpSpawner {
     }
 
     /// `ScpSpawner.NextScp`.
-    fn next_scp(enqueued: &[i8], active_holiday: i32, rng: &mut impl Rng) -> i8 {
-        let chances: Vec<f32> = SPAWNABLE_SCPS
+    fn next_scp(&self, enqueued: &[i8], active_holiday: i32, rng: &mut impl Rng) -> i8 {
+        // Without the disguise registry SCP-953 cannot be initialized; keep it out
+        // of both the weighted pick and the least-frequent fallback.
+        let pool: Vec<i8> = SPAWNABLE_SCPS
+            .iter()
+            .copied()
+            .filter(|s| *s != SCP_953 || self.scp953_available)
+            .collect();
+        let chances: Vec<f32> = pool
             .iter()
             .map(|s| {
                 if enqueued.contains(s) {
@@ -115,9 +138,8 @@ impl ScpSpawner {
         if total == 0.0 {
             // RandomLeastFrequentScp.
             let count = |s: i8| enqueued.iter().filter(|e| **e == s).count();
-            let allowed: Vec<i8> = SPAWNABLE_SCPS
-                .iter()
-                .copied()
+            let allowed: Vec<i8> = pool
+                .into_iter()
                 .filter(|s| allows_fallback(*s, active_holiday))
                 .collect();
             let least = allowed.iter().map(|s| count(*s)).min().unwrap_or(0);
@@ -128,10 +150,10 @@ impl ScpSpawner {
         for (i, c) in chances.iter().enumerate() {
             roll -= c;
             if roll < 0.0 {
-                return SPAWNABLE_SCPS[i];
+                return pool[i];
             }
         }
-        SPAWNABLE_SCPS[SPAWNABLE_SCPS.len() - 1]
+        *pool.last().unwrap()
     }
 
     /// `ScpPlayerPicker.ChoosePlayers` + `ScpSpawner.SpawnScps`: (candidate index, SCP role).
@@ -144,7 +166,7 @@ impl ScpSpawner {
     ) -> Vec<(usize, i8)> {
         let mut enqueued = Vec::new();
         for _ in 0..target {
-            let next = Self::next_scp(&enqueued, active_holiday, rng);
+            let next = self.next_scp(&enqueued, active_holiday, rng);
             enqueued.push(next);
         }
         let mut chosen = self.choose_players(candidates, target, rng);
@@ -279,5 +301,46 @@ mod tests {
         let other = candidates[1 - who].user_id;
         assert_eq!(spawner.tickets[other], DEFAULT_TICKETS + HUMAN_TICKET_BONUS);
         assert_eq!(spawner.tickets[candidates[who].user_id], DEFAULT_TICKETS);
+    }
+
+    #[test]
+    fn scp953_never_picked_without_disguise_data() {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let users: Vec<String> = (0..8).map(|i| format!("u{i}")).collect();
+        let candidates: Vec<Candidate> = users
+            .iter()
+            .map(|u| Candidate {
+                user_id: u,
+                preferences: None,
+            })
+            .collect();
+        let mut rng = StdRng::seed_from_u64(953);
+        // Unavailable (the default): no round may pick SCP-953, weighted or fallback.
+        let mut spawner = ScpSpawner::default();
+        for _ in 0..200 {
+            let picked =
+                spawner.spawn_scps(&candidates, 3, crate::seasonal::holiday::NONE, &mut rng);
+            assert!(
+                picked.iter().all(|(_, s)| *s != SCP_953),
+                "SCP-953 picked without disguise data: {picked:?}"
+            );
+        }
+        // Available: the native chance rule (after another SCP, never with 079)
+        // must be able to pick it.
+        let mut spawner = ScpSpawner::default();
+        spawner.set_scp953_available(true);
+        let mut seen = false;
+        for _ in 0..200 {
+            let picked =
+                spawner.spawn_scps(&candidates, 3, crate::seasonal::holiday::NONE, &mut rng);
+            if picked.iter().any(|(_, s)| *s == SCP_953) {
+                // `Scp953Role.GetSpawnChance` refuses only when 079 was already
+                // enqueued at its pick; 079's own chance does not check 953, so
+                // a later 079 pick remains possible in the native spawner too.
+                seen = true;
+            }
+        }
+        assert!(seen, "SCP-953 never picked with valid disguise data");
     }
 }

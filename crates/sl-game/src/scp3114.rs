@@ -68,9 +68,9 @@ mod hud_error {
 }
 
 /// `Scp3114Slap` constants.
-const SLAP_DAMAGE: f32 = 20.0;
+const SLAP_DAMAGE: f32 = 15.0;
 const SLAP_BASE_COOLDOWN: f64 = 0.5;
-const SLAP_HIT_HUME_REWARD: f32 = 175.0;
+const SLAP_HIT_HUME_REWARD: f32 = 25.0;
 /// `Scp3114Strangle.StrangleTimerOnDisguise`.
 const STRANGLE_TIMER_ON_DISGUISE: f64 = 12.0;
 /// `Scp3114Disguise.RangeSqr` / `Duration`.
@@ -231,6 +231,7 @@ impl Me {
             player_id: self.player_id,
             nickname: self.nickname.clone(),
             role: ROLE,
+            unit_name_id: 0,
         }
     }
 }
@@ -686,7 +687,7 @@ impl Scp3114 {
         let radius = p.slap_detection_radius;
         let mut object_groups = Vec::new();
         if let Some(c) = ctx.collisions {
-            let mask = c.world.layers.mask(&["Glass", "Door"]);
+            let mask = c.world.layers().mask(&["Glass", "Door"]);
             for overlap in c.world.overlap_sphere(origin, radius, mask) {
                 if overlap.group != 0 && !object_groups.contains(&overlap.group) {
                     object_groups.push(overlap.group);
@@ -738,11 +739,14 @@ impl Scp3114 {
         self.last_attack_result = flags;
         self.slap_cooldown.trigger(SLAP_BASE_COOLDOWN, now);
         out.push(self.rpc(p.slap, vec![flags]));
-        if flags & attack_result::KILLED_PLAYER == attack_result::KILLED_PLAYER {
+        if flags & attack_result::ATTACKED_PLAYER != 0 {
+            // `Scp3114Slap.DamagePlayers`: every hit grants 25 Hume Shield, not only a kill.
             out.push(Action::HumeShieldReward(SLAP_HIT_HUME_REWARD));
-            self.play_voice_line(p, voice_line::KILL_SLAP, now, rng, &mut out);
-        } else if flags & attack_result::ATTACKED_PLAYER != 0 {
-            self.play_voice_line(p, voice_line::SLAP, now, rng, &mut out);
+            if flags & attack_result::KILLED_PLAYER == attack_result::KILLED_PLAYER {
+                self.play_voice_line(p, voice_line::KILL_SLAP, now, rng, &mut out);
+            } else {
+                self.play_voice_line(p, voice_line::SLAP, now, rng, &mut out);
+            }
         }
         out
     }
@@ -1236,6 +1240,20 @@ mod tests {
         let mut w = NetworkWriter::new();
         write_network_behaviour(&mut w, Some((300, 1)));
         assert_eq!(w.as_bytes(), &[44, 1, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_slap_hit_grants_twenty_five_hume_shield() {
+        let p = params();
+        let mut s = Scp3114::spawn(&p, 0.0);
+        let mut rng = rand::thread_rng();
+        let out = s.finish_slap(&p, attack_result::ATTACKED_PLAYER, 1.0, &mut rng);
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::HumeShieldReward(25.0))),
+            "Scp3114Slap.DamagePlayers rewards every hit"
+        );
+        assert_eq!(SLAP_DAMAGE, 15.0);
     }
 
     #[test]

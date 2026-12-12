@@ -4,7 +4,6 @@
 //! `Lockdown2176`).
 
 use mirror_proto::{NetworkWriter, message_id, pack};
-use sl_net::server::RELIABLE;
 use sl_net::{ConnectionId, MirrorServer, world::World};
 
 use super::Session;
@@ -15,11 +14,20 @@ use crate::grenades::{Blast, Config, Projectile, Scp018Event, scp018, scp2176};
 use crate::inventory::item;
 use crate::players::Players;
 use crate::roles::is_scp;
+use sl_physics::math::Aabb;
 
 /// `MapGeneration.RoomName.HczTesla`.
 const ROOM_HCZ_TESLA: i32 = 25;
 /// `Scp2176Projectile.LockdownDisableValue`: a light that is already off only flickers this long.
 const LOCKDOWN_DISABLE_TIME: f32 = 0.1;
+
+/// Outward slack on the conservative flyby broadphase box so floating-point rounding can never
+/// reject a pair the exact [`ray_capsule`] test would accept. Padding only adds candidates.
+const FLYBY_FILTER_PAD: f32 = 1e-3;
+
+/// Only run the conservative flyby prefilter when there are enough players to filter out; below
+/// this many it cannot reduce exact tests and only adds a slab test. Behaviour is identical.
+const FLYBY_FILTER_MIN_PLAYERS: usize = 4;
 
 impl Session {
     /// One step of an activated SCP-018: a bounce damages the windows and doors it touched, a
@@ -39,15 +47,6 @@ impl Session {
             return;
         };
         match event.event {
-            scp018::Event::BounceSound { vel_sqr } => {
-                world.send_rpc(
-                    server,
-                    scp018::bounce_rpc(event.net_id, config.component, vel_sqr),
-                    true,
-                    RELIABLE,
-                    now,
-                );
-            }
             scp018::Event::Bounce { position, damage } => {
                 // `_damagedPlayersSinceLastBounce.Clear()`.
                 self.scp018_damaged.remove(&event.net_id);
@@ -81,7 +80,7 @@ impl Session {
             let Some(physics) = self.physics.as_ref() else {
                 return;
             };
-            let mask = physics.layers.mask(&["Door", "Glass"]);
+            let mask = physics.layers().mask(&["Door", "Glass"]);
             let mut groups: Vec<u32> = physics
                 .overlap_sphere(point, cfg.bounce_hitreg_radius, mask)
                 .into_iter()
@@ -134,11 +133,18 @@ impl Session {
     ) {
         let delta = sub(to, from);
         let distance = length(delta);
-        if distance <= f32::EPSILON {
-            return;
-        }
-        let direction = scale(delta, 1.0 / distance);
-        let mut hits = Vec::new();
+        // A degenerate `OverlapCapsule` still checks the sphere at the ball's position.
+        let moving = distance > f32::EPSILON;
+        let direction = if moving {
+            scale(delta, 1.0 / distance)
+        } else {
+            [0.0; 3]
+        };
+        // Reuse one scratch buffer across events; taken out so `deal_damage` can mutate `self`.
+        let mut hits = std::mem::take(&mut self.grenades.scp018_flyby_scratch);
+        hits.clear();
+        // Skip the conservative prefilter when there are too few players to reduce exact tests.
+        let filter = moving && self.order.len() >= FLYBY_FILTER_MIN_PLAYERS;
         for &conn in &self.order {
             if self
                 .scp018_damaged
@@ -155,13 +161,31 @@ impl Session {
             let scale = self.scale(conn);
             let radius = radius * scale[0].max(scale[2]);
             let height = height * scale[1];
+            let hit_radius = radius + cfg.flyby_hitreg_radius;
+            // Expanding the capsule by the projectile radius must keep its spine length.
+            let hit_half_height = height / 2.0 + cfg.flyby_hitreg_radius;
+            // Conservative broadphase reject: skip the 33-sample `ray_capsule` when the
+            // swept segment provably cannot touch this player's capsule. Same order, same
+            // state reads, same exact test on every surviving candidate.
+            if filter
+                && !flyby_may_hit(
+                    from,
+                    direction,
+                    distance,
+                    role.position,
+                    hit_half_height,
+                    hit_radius,
+                )
+            {
+                continue;
+            }
             if ray_capsule(
                 from,
                 direction,
                 distance,
                 role.position,
-                height / 2.0,
-                radius + cfg.flyby_hitreg_radius,
+                hit_half_height,
+                hit_radius,
             )
             .is_some()
             {
@@ -169,13 +193,14 @@ impl Session {
             }
         }
         if hits.is_empty() {
+            self.grenades.scp018_flyby_scratch = hits;
             return;
         }
         let attacker = players
             .get(event.owner)
             .filter(|player| player.net_id == event.attacker.net_id)
             .map(|_| event.owner);
-        for conn in hits {
+        for conn in hits.iter().copied() {
             self.scp018_damaged
                 .entry(event.net_id)
                 .or_default()
@@ -195,6 +220,8 @@ impl Session {
             };
             self.deal_damage(conn, handler, attacker, players, world, server, now);
         }
+        hits.clear();
+        self.grenades.scp018_flyby_scratch = hits;
     }
 
     /// The final `ServerFuseEnd` of an SCP throwable.
@@ -311,5 +338,176 @@ impl Session {
                 self.scp079_pending_signal_loss.push((conn, now));
             }
         }
+    }
+}
+
+/// Conservative broadphase for `Scp018Projectile.Update`'s `OverlapCapsule` sweep.
+///
+/// Returns `true` whenever `ray_capsule(origin, dir, max, center, half_height, radius)`
+/// could return `Some`, i.e. a **superset** of hits. `ray_capsule` samples 33 spheres of
+/// `radius` along the capsule spine; every sampled sphere lies inside the upright capsule, and
+/// the capsule lies inside the axis-aligned box `center +/- (half_segment + radius)`. A swept
+/// ray that touches any sampled sphere must touch that box, so a `false` here can never drop a
+/// pair the exact test would accept. The exact test still decides every `true`.
+fn flyby_may_hit(
+    origin: Vec3,
+    dir: Vec3,
+    max: f32,
+    center: Vec3,
+    half_height: f32,
+    radius: f32,
+) -> bool {
+    if max <= 0.0 {
+        return false;
+    }
+    // Mirror `ray_capsule`'s spine construction exactly.
+    let half_segment = (half_height - radius).max(0.0);
+    let bounds = Aabb {
+        min: [
+            center[0] - radius,
+            center[1] - half_segment - radius,
+            center[2] - radius,
+        ],
+        max: [
+            center[0] + radius,
+            center[1] + half_segment + radius,
+            center[2] + radius,
+        ],
+    };
+    let inv_dir = dir.map(|d| 1.0 / d);
+    bounds
+        .ray_padded([FLYBY_FILTER_PAD; 3], origin, inv_dir, max)
+        .is_some()
+}
+
+#[cfg(test)]
+mod flyby_filter_tests {
+    use super::flyby_may_hit;
+    use crate::geometry::{Vec3, ray_capsule, scale, sub};
+
+    fn check(origin: Vec3, dir: Vec3, max: f32, center: Vec3, half_height: f32, radius: f32) {
+        // `ray_capsule` requires a normalized dir; `scp018_flyby` always passes one.
+        let len = crate::geometry::length(dir);
+        if len <= f32::EPSILON || !len.is_finite() || max <= 0.0 {
+            return;
+        }
+        let dir = scale(dir, 1.0 / len);
+        if ray_capsule(origin, dir, max, center, half_height, radius).is_some() {
+            assert!(
+                flyby_may_hit(origin, dir, max, center, half_height, radius),
+                "false negative: origin={origin:?} dir={dir:?} max={max} center={center:?} hh={half_height} r={radius}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_is_a_superset_of_ray_capsule() {
+        // Adversarial exact cases: touching, tangent, inside, behind, boundary, zero spine.
+        let cases: &[(Vec3, Vec3, f32, Vec3, f32, f32)] = &[
+            ([0.0; 3], [1.0, 0.0, 0.0], 10.0, [5.0, 0.0, 0.0], 0.9, 0.3),
+            ([0.0; 3], [1.0, 0.0, 0.0], 10.0, [5.0, 0.3, 0.0], 0.9, 0.3),
+            (
+                [0.0; 3],
+                [1.0, 0.0, 0.0],
+                10.0,
+                [5.0, 0.3001, 0.0],
+                0.9,
+                0.3,
+            ),
+            ([0.0; 3], [1.0, 0.0, 0.0], 4.9, [5.0, 0.0, 0.0], 0.9, 0.3),
+            ([0.0; 3], [1.0, 0.0, 0.0], 5.0, [5.0, 0.0, 0.0], 0.9, 0.3),
+            (
+                [5.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                1.0,
+                [5.0, 0.0, 0.0],
+                0.9,
+                0.3,
+            ),
+            ([0.0; 3], [0.0, 1.0, 0.0], 10.0, [0.0, 5.0, 0.0], 0.9, 0.3),
+            ([0.0; 3], [0.0, 1.0, 0.0], 10.0, [0.0, 0.5, 0.0], 0.9, 0.3),
+            ([0.0; 3], [1.0, 1.0, 1.0], 100.0, [3.0, 3.0, 3.0], 1.8, 0.4),
+            (
+                [1.0, 1.0, 1.0],
+                [-1.0, 0.0, 0.0],
+                5.0,
+                [-2.0, 1.0, 1.0],
+                1.8,
+                0.36,
+            ),
+            ([0.0; 3], [0.0, 0.0, 1.0], 1.0, [0.0, 0.0, 0.5], 0.0, 0.5),
+            ([0.0; 3], [0.0, 0.0, 1.0], 1.0, [0.0, 0.0, 0.5], 0.1, 0.5),
+            // spine shorter than radius -> half_segment 0
+            ([0.0; 3], [1.0, 0.0, 0.0], 10.0, [5.0, 0.0, 0.0], 0.1, 0.5),
+            // capsule top/bottom sampled sphere edges
+            ([0.0; 3], [0.0, 1.0, 0.0], 10.0, [0.0, 0.0, 0.0], 1.8, 0.36),
+            (
+                [0.0, -5.0, 0.0],
+                [0.0, 1.0, 0.0],
+                10.0,
+                [0.0, 0.0, 0.0],
+                1.8,
+                0.36,
+            ),
+        ];
+        for &(o, d, m, c, hh, r) in cases {
+            check(o, d, m, c, hh, r);
+        }
+    }
+
+    #[test]
+    fn filter_is_a_superset_under_randomized_fuzz() {
+        // Deterministic LCG; no external RNG needed.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as u32) as f32 / u32::MAX as f32
+        };
+        for _ in 0..200_000 {
+            let origin = [
+                next() * 20.0 - 10.0,
+                next() * 20.0 - 10.0,
+                next() * 20.0 - 10.0,
+            ];
+            let target = [
+                next() * 20.0 - 10.0,
+                next() * 20.0 - 10.0,
+                next() * 20.0 - 10.0,
+            ];
+            // Mostly aim at the target to create hits, sometimes random direction.
+            let dir = if next() < 0.7 {
+                sub(target, origin)
+            } else {
+                [next() * 2.0 - 1.0, next() * 2.0 - 1.0, next() * 2.0 - 1.0]
+            };
+            let max = next() * 40.0 + 0.001;
+            let center = target;
+            let half_height = next() * 2.0;
+            let radius = next() * 1.0 + 0.001;
+            check(origin, dir, max, center, half_height, radius);
+        }
+    }
+
+    #[test]
+    fn filter_rejects_far_players() {
+        // No false negatives, but far-away players are filtered out (the point of the prefilter).
+        assert!(!flyby_may_hit(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            1.0,
+            [100.0, 0.0, 0.0],
+            1.8,
+            0.4
+        ));
+        assert!(!flyby_may_hit(
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            10.0,
+            [5.0, 100.0, 0.0],
+            1.8,
+            0.4
+        ));
     }
 }

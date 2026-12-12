@@ -1,0 +1,13 @@
+[network]
+bind = "127.0.0.1"
+port = 7777
+online = false
+
+[world]
+data = "data"
+
+[central_server]
+listing = false
+refresh_keys = false
+
+# Enable the optional host in the generated SLForge/slforge.toml.

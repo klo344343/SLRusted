@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace SLForge.SDK;
 
 /// <summary>A managed plugin instance. The host calls lifecycle methods serially.</summary>
@@ -5,6 +7,34 @@ public abstract class Plugin
 {
     /// <summary>Scoped services and remote calls, available after the host loads the plugin.</summary>
     public IModuleContext Context { get; internal set; } = null!;
+    /// <summary>The scoped configuration folder when loaded from a server installation.</summary>
+    public string? ConfigurationDirectory { get; internal set; }
+    /// <summary>The scoped data folder when loaded from a server installation.</summary>
+    public string? DataDirectory { get; internal set; }
+
+    /// <summary>Reads settings.json, writing the supplied defaults only on first use.</summary>
+    protected T LoadOrCreateConfig<T>(T defaults) where T : class
+    {
+        var directory = ConfigurationDirectory
+            ?? throw new InvalidOperationException("This host did not provide a configuration directory");
+        var file = Path.Combine(directory, "settings.json");
+        if (!File.Exists(file))
+        {
+            Directory.CreateDirectory(directory);
+            var temporary = Path.Combine(directory, $".settings-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew))
+                    JsonSerializer.Serialize(stream, defaults, new JsonSerializerOptions { WriteIndented = true });
+                try { File.Move(temporary, file); }
+                catch (IOException) when (File.Exists(file)) { }
+            }
+            finally { File.Delete(temporary); }
+        }
+        return JsonSerializer.Deserialize<T>(File.ReadAllText(file))
+            ?? throw new InvalidDataException($"Invalid plugin settings: {file}");
+    }
+
     public abstract void OnEnabled();
     public abstract void OnDisabled();
 

@@ -87,8 +87,10 @@ impl ModelHitboxes {
                     animated: None,
                     layer: 0,
                     trigger: false,
+                    pit_killer: false,
                     matrix: c.matrix,
                     identity: None,
+                    identity_source: None,
                     path: String::new(),
                     shape: c.shape.clone(),
                 });
@@ -143,8 +145,8 @@ impl ModelHitboxes {
         self.raycast_scaled(center, yaw, [1.0; 3], origin, dir, max)
     }
 
-    /// `raycast` with the owner's `FpcScaleController.Scale`: the hub's localScale scales the
-    /// model root's offset; the hitboxes stay in the model's own space.
+    /// `raycast` with the owner's `FpcScaleController.Scale`. The hitboxes remain in model space
+    /// and the input ray range and returned distance use world units.
     pub fn raycast_scaled(
         &self,
         center: Vec3,
@@ -154,11 +156,14 @@ impl ModelHitboxes {
         dir: Vec3,
         max: f32,
     ) -> Option<ModelHit> {
-        let (local_origin, local_dir) = self.model_ray(center, yaw, scale, origin, dir);
-        let hit = self.world.raycast(local_origin, local_dir, max, 1)?;
+        let (local_origin, local_dir, units_per_meter) =
+            self.model_ray(center, yaw, scale, origin, dir)?;
+        let hit = self
+            .world
+            .raycast(local_origin, local_dir, max * units_per_meter, 1)?;
         let index = hit.owner.checked_sub(1)? as usize;
         Some(ModelHit {
-            distance: hit.distance,
+            distance: hit.distance / units_per_meter,
             index: index as u8,
             kind: self.kinds.get(&index).copied().unwrap_or(0),
         })
@@ -191,14 +196,16 @@ impl ModelHitboxes {
         dir: Vec3,
         max: f32,
     ) -> Option<ModelHit> {
-        let (origin, dir) = self.model_ray(center, yaw, scale, origin, dir);
+        let (origin, dir, units_per_meter) = self.model_ray(center, yaw, scale, origin, dir)?;
+        let local_limit = max * units_per_meter;
         self.colliders
             .iter()
             .filter_map(|collider| {
                 let matrix = Affine::from_rows(matrices.get(collider.hitbox)?);
-                let distance = raycast_primitive(&collider.shape, &matrix, origin, dir, max)?;
+                let distance =
+                    raycast_primitive(&collider.shape, &matrix, origin, dir, local_limit)?;
                 Some(ModelHit {
-                    distance,
+                    distance: distance / units_per_meter,
                     index: u8::try_from(collider.hitbox).ok()?,
                     kind: collider.kind,
                 })
@@ -213,7 +220,7 @@ impl ModelHitboxes {
         scale: Vec3,
         origin: Vec3,
         dir: Vec3,
-    ) -> (Vec3, Vec3) {
+    ) -> Option<(Vec3, Vec3, f32)> {
         let body = yaw_rotation(yaw);
         // CharacterModel.OnPlayerMove: TransformPoint scales the model offset by the hub's
         // localScale. The model is a child of the hub (SetModel: SetParent(Hub.transform)),
@@ -228,18 +235,21 @@ impl ModelHitboxes {
         let inverse = conjugate(multiply(self.local_rotation, body));
         let local_origin = rotate(inverse, sub(origin, root_position));
         let local_dir = rotate(inverse, dir);
-        (
+        let local_dir = std::array::from_fn(|axis| local_dir[axis] / scale[axis]);
+        let local_length = length(local_dir);
+        let units_per_meter = local_length / length(dir);
+        if !units_per_meter.is_finite() || units_per_meter <= 0.0 {
+            return None;
+        }
+        Some((
             [
                 local_origin[0] / scale[0],
                 local_origin[1] / scale[1],
                 local_origin[2] / scale[2],
             ],
-            [
-                local_dir[0] / scale[0],
-                local_dir[1] / scale[1],
-                local_dir[2] / scale[2],
-            ],
-        )
+            local_dir.map(|component| component / local_length),
+            units_per_meter,
+        ))
     }
 
     /// `Physics.OverlapCapsule` against the model's hitboxes, approximated by spheres sampled
@@ -370,10 +380,44 @@ mod tests {
     #[test]
     fn hitbox_world_is_query_only_and_separate_from_player_collision() {
         let m = model();
-        assert_eq!(m.world.layers.names, ["Hitbox"]);
-        assert_eq!(m.world.layers.collision_matrix, [1]);
+        assert_eq!(m.world.layers().names, ["Hitbox"]);
+        assert_eq!(m.world.layers().collision_matrix, [1]);
         assert!(m.world.dynamics().is_none());
         assert!(m.world.instances().iter().all(|c| c.layer == 0));
+    }
+
+    #[test]
+    fn scaled_animated_and_static_hitboxes_use_world_ray_distances() {
+        let model = model();
+        let center = [0.0; 3];
+        let scale = [1.5, 1.0, 2.0];
+        let origin = [0.0, 0.7, -5.0];
+        let direction = [0.0, 0.0, 1.0];
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let pose = [identity, identity];
+
+        assert!(
+            model
+                .raycast_scaled(center, 0.0, scale, origin, direction, 4.7)
+                .is_none()
+        );
+        assert!(
+            model
+                .raycast_in_pose_scaled(center, 0.0, &pose, scale, origin, direction, 4.7)
+                .is_none()
+        );
+        let static_hit = model
+            .raycast_scaled(center, 0.0, scale, origin, direction, 5.0)
+            .unwrap();
+        let animated_hit = model
+            .raycast_in_pose_scaled(center, 0.0, &pose, scale, origin, direction, 5.0)
+            .unwrap();
+        assert_eq!((static_hit.index, animated_hit.index), (1, 1));
+        assert!((static_hit.distance - 4.76).abs() < 1e-4, "{static_hit:?}");
+        assert!(
+            (animated_hit.distance - static_hit.distance).abs() < 1e-4,
+            "{animated_hit:?}"
+        );
     }
 
     #[test]

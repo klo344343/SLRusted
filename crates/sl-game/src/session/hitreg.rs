@@ -9,7 +9,7 @@ use sl_net::server::RELIABLE;
 use sl_net::world::{HOST_CONNECTION, World};
 use sl_net::{ConnectionId, MirrorServer};
 
-use super::{Log, Session};
+use super::{GameplayPreparation, Log, Session};
 use crate::damage::{DamageHandler, Hitbox, Kind, Outcome, write_hitmarker};
 use crate::firearms::{Shot, ShotKind, write_autosync};
 use crate::geometry::{
@@ -20,7 +20,13 @@ use crate::hitboxes::locomotion::{LocomotionPoses, Mode};
 use crate::players::Players;
 use crate::roles::{is_enemy, is_scp, role};
 use crate::scp173::TARGET_BACKTRACKING;
+use std::collections::HashMap;
 
+// FpcBacktracker's attacker overload uses a shorter window and a visible forecast.
+const ATTACKER_BACKTRACK_SECONDS: f64 = 0.1;
+const ATTACKER_FORECAST_SECONDS: f32 = 0.15;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct HitboxMotion {
     mode: Mode,
     since: f64,
@@ -39,6 +45,155 @@ impl HitboxMotion {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MotionInput {
+    movement: u8,
+    grounded: bool,
+    velocity: Vec3,
+    yaw: f32,
+    walk: f32,
+    sprint: f32,
+    role: i8,
+    simulation_now: f64,
+    previous: Option<HitboxMotion>,
+}
+
+impl MotionInput {
+    fn classify(self, poses: &LocomotionPoses) -> Option<(Mode, f32)> {
+        let forward = rotate(crate::geometry::yaw_rotation(self.yaw), [0.0, 0.0, 1.0]);
+        let mode = Mode::classify(
+            self.movement,
+            self.velocity,
+            forward,
+            self.walk,
+            self.sprint,
+        )?;
+        if mode != Mode::Standing {
+            return self.grounded.then_some((mode, self.yaw));
+        }
+        let motion = self
+            .previous
+            .filter(|motion| motion.keeps_standing_orientation(self.yaw));
+        let classified = match (self.grounded, motion) {
+            (false, Some(motion)) if motion.mode == Mode::StandingAirborne => motion.mode,
+            (false, Some(motion))
+                if poses.can_start_airborne(
+                    self.role,
+                    motion.mode,
+                    self.simulation_now - motion.since,
+                ) =>
+            {
+                Mode::StandingAirborne
+            }
+            (false, _) => return None,
+            (true, Some(motion)) if motion.mode == Mode::StandingAirborne => poses
+                .landing_mode(self.role, self.simulation_now - motion.since)
+                .unwrap_or(Mode::Standing),
+            (true, Some(motion)) if matches!(motion.mode, Mode::StandingLanding(_)) => motion.mode,
+            (true, _) => Mode::Standing,
+        };
+        Some((classified, self.yaw))
+    }
+}
+
+/// Prepared locomotion classification. It borrows only the read-only capture table and stores
+/// its result locally. Session applies all results after the scoped computation has finished.
+pub struct HitboxMotionJob<'a> {
+    ordinal: usize,
+    conn: ConnectionId,
+    poses: &'a LocomotionPoses,
+    input: Option<MotionInput>,
+    outcome: Option<Option<(Mode, f32)>>,
+}
+
+impl HitboxMotionJob<'_> {
+    pub fn classify(&mut self) {
+        if self.outcome.is_none() {
+            self.outcome = Some(self.input.and_then(|input| input.classify(self.poses)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_hitbox_classification_matches_direct_application() {
+    let poses = LocomotionPoses::default();
+    let input = MotionInput {
+        movement: crate::motor::state::WALKING,
+        grounded: true,
+        velocity: [0.0; 3],
+        yaw: 42.0,
+        walk: 1.0,
+        sprint: 2.0,
+        role: role::CLASS_D,
+        simulation_now: 6.0,
+        previous: None,
+    };
+    let mut jobs = [
+        HitboxMotionJob {
+            ordinal: 0,
+            conn: 1,
+            poses: &poses,
+            input: Some(input),
+            outcome: None,
+        },
+        HitboxMotionJob {
+            ordinal: 1,
+            conn: 2,
+            poses: &poses,
+            input: None,
+            outcome: None,
+        },
+    ];
+    jobs[1].classify();
+    let expected = input.classify(&poses);
+    assert_eq!(expected, Some((Mode::Standing, 42.0)));
+    let mut motions = HashMap::new();
+    for mut job in jobs {
+        job.classify();
+        commit_motion(
+            &mut motions,
+            job.conn,
+            job.outcome.flatten(),
+            input.simulation_now,
+        );
+    }
+    assert_eq!(motions.len(), 1);
+    assert_eq!(
+        motions[&1],
+        HitboxMotion {
+            mode: Mode::Standing,
+            since: 6.0,
+            yaw: 42.0
+        }
+    );
+}
+
+fn commit_motion(
+    motions: &mut HashMap<ConnectionId, HitboxMotion>,
+    conn: ConnectionId,
+    result: Option<(Mode, f32)>,
+    now: f64,
+) {
+    let Some((mode, yaw)) = result else {
+        motions.remove(&conn);
+        return;
+    };
+    if motions
+        .get(&conn)
+        .is_none_or(|motion| motion.restarts(mode, yaw))
+    {
+        motions.insert(
+            conn,
+            HitboxMotion {
+                mode,
+                since: now,
+                yaw,
+            },
+        );
+    }
+}
+
 impl Session {
     pub fn set_locomotion_poses(&mut self, mut poses: LocomotionPoses) -> usize {
         poses.match_models(&self.spawnpoints);
@@ -47,7 +202,7 @@ impl Session {
         self.locomotion_poses.role_count()
     }
 
-    fn hitbox_motion_input(&self, conn: ConnectionId, now: f64) -> Option<(Mode, f32)> {
+    fn prepare_hitbox_motion(&self, conn: ConnectionId, now: f64) -> Option<MotionInput> {
         let player = self.roles.get(&conn)?;
         let fpc = self.fpc.get(&conn)?;
         if !player.is_alive()
@@ -64,68 +219,79 @@ impl Session {
             return None;
         }
         let speeds = self.spawnpoints.stats(i32::from(player.role))?.speeds;
-        let yaw = self.view_yaw(conn, player.yaw);
-        let forward = rotate(crate::geometry::yaw_rotation(yaw), [0.0, 0.0, 1.0]);
-        let mode = Mode::classify(
-            fpc.movement_state,
-            self.sampled_velocity(conn, now),
-            forward,
-            speeds.walk,
-            speeds.sprint,
-        )?;
-        if mode != Mode::Standing {
-            return fpc.grounded.then_some((mode, yaw));
-        }
-        let motion = self
-            .hitbox_motion
-            .get(&conn)
-            .filter(|motion| motion.keeps_standing_orientation(yaw));
-        let pose = match (fpc.grounded, motion) {
-            (false, Some(motion)) if motion.mode == Mode::StandingAirborne => motion.mode,
-            (false, Some(motion))
-                if self.locomotion_poses.can_start_airborne(
-                    player.role,
-                    motion.mode,
-                    self.simulation_now - motion.since,
-                ) =>
-            {
-                Mode::StandingAirborne
-            }
-            (false, _) => return None,
-            (true, Some(motion)) if motion.mode == Mode::StandingAirborne => self
-                .locomotion_poses
-                .landing_mode(player.role, self.simulation_now - motion.since)
-                .unwrap_or(Mode::Standing),
-            (true, Some(motion)) if matches!(motion.mode, Mode::StandingLanding(_)) => motion.mode,
-            (true, _) => Mode::Standing,
-        };
-        Some((pose, yaw))
+        Some(MotionInput {
+            movement: fpc.movement_state,
+            grounded: fpc.grounded,
+            velocity: self.sampled_velocity(conn, now),
+            yaw: self.view_yaw(conn, player.yaw),
+            walk: speeds.walk,
+            sprint: speeds.sprint,
+            role: player.role,
+            simulation_now: self.simulation_now,
+            previous: self.hitbox_motion.get(&conn).copied(),
+        })
     }
 
-    pub(super) fn update_hitbox_motion(&mut self, now: f64) {
+    fn hitbox_motion_input(&self, conn: ConnectionId, now: f64) -> Option<(Mode, f32)> {
+        self.prepare_hitbox_motion(conn, now)?
+            .classify(&self.locomotion_poses)
+    }
+
+    pub(super) fn update_hitbox_motion(
+        &mut self,
+        now: f64,
+        preparation: Option<&mut dyn GameplayPreparation>,
+    ) {
         if self.locomotion_poses.role_count() == 0 {
+            return;
+        }
+        if let Some(preparation) = preparation.filter(|executor| {
+            self.order.len() <= 128 && executor.parallel_hitboxes(self.order.len())
+        }) {
+            let poses = &self.locomotion_poses;
+            let mut jobs: Vec<_> = self
+                .order
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(ordinal, conn)| {
+                    let input = self.prepare_hitbox_motion(conn, now)?;
+                    Some(HitboxMotionJob {
+                        ordinal,
+                        conn,
+                        poses,
+                        input: Some(input),
+                        outcome: None,
+                    })
+                })
+                .collect();
+            if jobs.len() >= 16 {
+                preparation.classify_hitboxes(&mut jobs);
+            }
+            if !jobs.is_sorted_by_key(|job| job.ordinal) {
+                jobs.sort_unstable_by_key(|job| job.ordinal);
+            }
+            let mut jobs = jobs.into_iter().peekable();
+            for (ordinal, &conn) in self.order.iter().enumerate() {
+                let result = if jobs
+                    .peek()
+                    .is_some_and(|job| job.ordinal == ordinal && job.conn == conn)
+                {
+                    jobs.next().and_then(|mut job| {
+                        job.classify();
+                        job.outcome.flatten()
+                    })
+                } else {
+                    None
+                };
+                commit_motion(&mut self.hitbox_motion, conn, result, self.simulation_now);
+            }
             return;
         }
         for index in 0..self.order.len() {
             let conn = self.order[index];
-            let Some((mode, yaw)) = self.hitbox_motion_input(conn, now) else {
-                self.hitbox_motion.remove(&conn);
-                continue;
-            };
-            if self
-                .hitbox_motion
-                .get(&conn)
-                .is_none_or(|motion| motion.restarts(mode, yaw))
-            {
-                self.hitbox_motion.insert(
-                    conn,
-                    HitboxMotion {
-                        mode,
-                        since: self.simulation_now,
-                        yaw,
-                    },
-                );
-            }
+            let result = self.hitbox_motion_input(conn, now);
+            commit_motion(&mut self.hitbox_motion, conn, result, self.simulation_now);
         }
     }
 
@@ -158,7 +324,7 @@ impl Session {
         // by object net id, so a group is the door or window it belongs to.
         let (blocker, door_groups) = match self.physics.as_ref() {
             Some(physics) => {
-                let blocker = physics.layers.mask(&["Default", "Glass", "CCTV", "Door"]);
+                let blocker = physics.layers().mask(&["Default", "Glass", "CCTV", "Door"]);
                 let mut groups: Vec<u32> = physics
                     .overlap_sphere(center, he.radius, he.detection_mask)
                     .into_iter()
@@ -219,6 +385,29 @@ impl Session {
         }
     }
 
+    fn backtrack_shooter(
+        &self,
+        owner: ConnectionId,
+        position: Vec3,
+        camera_height: f32,
+        claimed: Vec3,
+        now: f64,
+    ) -> Vec3 {
+        let mut bounds = self.recent_bounds(owner, position, ATTACKER_BACKTRACK_SECONDS, now);
+        if bounds.contains(claimed) {
+            return claimed;
+        }
+        let camera = add(position, [0.0, camera_height, 0.0]);
+        if self.physics.as_ref().is_some_and(|physics| {
+            let vision = physics.layers().mask(&["Door", "Default"]);
+            !physics.linecast(camera, claimed, vision)
+        }) {
+            let forecast = scale(self.sampled_velocity(owner, now), ATTACKER_FORECAST_SECONDS);
+            bounds.encapsulate(add(position, forecast));
+        }
+        bounds.closest_point(claimed)
+    }
+
     /// `HitscanHitregModuleBase.Fire` for each bullet/pellet/beam of `shot`.
     pub(crate) fn fire(
         &mut self,
@@ -235,12 +424,21 @@ impl Session {
         let Some(attacker) = self.attacker(owner, players) else {
             return Vec::new();
         };
-        let claimed = self.waypoints.world(&shot.backtrack.owner_position);
-        let position = self
-            .recent_bounds(owner, state.position, TARGET_BACKTRACKING, now)
-            .closest_point(claimed);
+        let lag = server
+            .rtt(owner)
+            .filter(|rtt| rtt.is_finite() && *rtt > 0.0)
+            .unwrap_or_default()
+            / 2.0;
+        let (claimed, rotation) = self.waypoints.shot_frame(
+            &shot.backtrack.owner_position,
+            shot.backtrack.owner_rotation,
+            lag,
+        );
         let camera_height = self.camera_height(owner, state.role);
-        let rotation = normalize_quaternion(shot.backtrack.owner_rotation);
+        let position = self.backtrack_shooter(owner, state.position, camera_height, claimed, now);
+        // `ShotBacktrackData.ProcessShot` resolves both origin and camera rotation through
+        // the shooter's waypoint. On a rotated waypoint the wire quaternion is local to it.
+        let rotation = normalize_quaternion(rotation);
         let forward = normalized(rotate(rotation, [0.0, 0.0, 1.0]));
         let right = normalized(rotate(rotation, [1.0, 0.0, 0.0]));
         let up = normalized(rotate(rotation, [0.0, 1.0, 0.0]));
@@ -282,7 +480,11 @@ impl Session {
             };
             let mut center = r.position;
             if Some(conn) == primary {
-                let claim = self.waypoints.world(&shot.backtrack.target_position);
+                let (claim, _) = self.waypoints.shot_frame(
+                    &shot.backtrack.target_position,
+                    [0.0, 0.0, 0.0, 1.0],
+                    lag,
+                );
                 center = self
                     .recent_bounds(conn, r.position, TARGET_BACKTRACKING, now)
                     .closest_point(claim);
@@ -301,12 +503,15 @@ impl Session {
         let walls = self
             .physics
             .as_ref()
-            .map(|p| p.layers.mask(&["Default", "Glass", "CCTV", "Door"]));
+            .map(|p| p.layers().mask(&["Default", "Glass", "CCTV", "Door"]));
         let direction = [
             (forward[0] * 127.0).round_ties_even() as i8,
             (forward[2] * 127.0).round_ties_even() as i8,
         ];
-        let glass = self.physics.as_ref().and_then(|p| p.layers.index("Glass"));
+        let glass = self
+            .physics
+            .as_ref()
+            .and_then(|p| p.layers().index("Glass"));
         let attacker_is_scp = self.roles.get(&owner).is_some_and(|r| is_scp(r.role));
         let mut rng = rand::thread_rng();
         let mut dealt: Vec<(ConnectionId, f32)> = Vec::new();
@@ -566,7 +771,7 @@ impl Session {
             from.write(&mut w);
             server.send_packed(
                 victim,
-                &pack(self.damage_indicator_id, w.as_bytes()),
+                &pack(self.network.damage_indicator_id, w.as_bytes()),
                 RELIABLE,
                 now,
             );
@@ -574,7 +779,12 @@ impl Session {
         if hitmarker > 0.0 && shot.damage > 0.0 {
             let mut w = NetworkWriter::new();
             write_hitmarker(&mut w, hitmarker / shot.damage);
-            server.send_packed(owner, &pack(self.hitmarker_id, w.as_bytes()), RELIABLE, now);
+            server.send_packed(
+                owner,
+                &pack(self.network.hitmarker_id, w.as_bytes()),
+                RELIABLE,
+                now,
+            );
         }
         logs
     }
@@ -606,7 +816,7 @@ impl Session {
         let walls = self
             .physics
             .as_ref()
-            .map(|p| p.layers.mask(&["Default", "Glass", "CCTV", "Door"]));
+            .map(|p| p.layers().mask(&["Default", "Glass", "CCTV", "Door"]));
         // Collect every wall hit along the beam, sorted by distance.
         let wall_hits: Vec<sl_physics::Hit> = match (&self.physics, walls) {
             (Some(p), Some(mask)) => p.sphere_cast_all(camera, radius, dir, max, mask),
@@ -627,7 +837,10 @@ impl Session {
         let mut dealt: Vec<(ConnectionId, f32)> = Vec::new();
         let mut hitmarker = 0.0f32;
         let mut impacts = Vec::new();
-        let glass = self.physics.as_ref().and_then(|p| p.layers.index("Glass"));
+        let glass = self
+            .physics
+            .as_ref()
+            .and_then(|p| p.layers().index("Glass"));
         let attacker_is_scp = self.roles.get(&owner).is_some_and(|r| is_scp(r.role));
         let damage_at = |distance: f32| -> f32 {
             let beyond = distance - shot.full_damage_distance;
@@ -804,7 +1017,7 @@ impl Session {
             from.write(&mut w);
             server.send_packed(
                 victim,
-                &pack(self.damage_indicator_id, w.as_bytes()),
+                &pack(self.network.damage_indicator_id, w.as_bytes()),
                 RELIABLE,
                 now,
             );
@@ -812,7 +1025,12 @@ impl Session {
         if hitmarker > 0.0 && shot.damage > 0.0 {
             let mut w = NetworkWriter::new();
             write_hitmarker(&mut w, hitmarker / shot.damage);
-            server.send_packed(owner, &pack(self.hitmarker_id, w.as_bytes()), RELIABLE, now);
+            server.send_packed(
+                owner,
+                &pack(self.network.hitmarker_id, w.as_bytes()),
+                RELIABLE,
+                now,
+            );
         }
         logs
     }
@@ -939,7 +1157,7 @@ impl Session {
         for payload in payloads {
             let mut w = NetworkWriter::new();
             write_autosync(&mut w, shot.serial, shot.item_type, &payload);
-            let packed = pack(self.autosync_id, w.as_bytes());
+            let packed = pack(self.network.autosync_id, w.as_bytes());
             for &receiver in self.order.iter().filter(|c| **c != HOST_CONNECTION) {
                 server.send_packed(receiver, &packed, RELIABLE, now);
             }

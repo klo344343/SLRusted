@@ -486,6 +486,61 @@ fn queued_shots_survive_holster_but_not_drop() {
 }
 
 #[test]
+fn logicer_empty_reload_returns_to_fire_ready() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/items.json");
+    assert!(path.exists(), "missing required items.json");
+    let templates = FirearmTemplates::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let tmpl = templates.get(item::GUN_LOGICER).unwrap().clone();
+    let (action, reloader) = (tmpl.action_sync_id(), tmpl.reloader_sync_id());
+    let mut firearms = Firearms::new(templates);
+    let mut reserve = Reserve {
+        ammo_type: item::AMMO_762,
+        rounds: 100,
+    };
+    let serial = 98;
+    firearms.on_added(
+        serial,
+        item::GUN_LOGICER,
+        AddReason::AdminCommand,
+        0,
+        &mut reserve,
+    );
+    firearms.on_equipped(serial, 0.0);
+    firearms.update(serial, &mut reserve, 3.0);
+    let shoot = automatic_shot(action);
+    let mut t = 4.0;
+    for _ in 0..101 {
+        firearms
+            .on_command(serial, &shoot, &mut reserve, t)
+            .unwrap();
+        firearms.update(serial, &mut reserve, t);
+        t += 0.25;
+    }
+    assert_eq!(firearms.get(serial).unwrap().magazine_ammo(), 0);
+    assert!(!firearms.get(serial).unwrap().cocked());
+    firearms
+        .on_command(serial, &[reloader, 0], &mut reserve, t)
+        .unwrap();
+    for _ in 0..240 {
+        t += 0.05;
+        firearms.update(serial, &mut reserve, t);
+    }
+    assert_eq!(firearms.get(serial).unwrap().magazine_ammo(), 100);
+    assert!(
+        firearms.get(serial).unwrap().cocked(),
+        "empty reload must run the charge animation event"
+    );
+    firearms
+        .on_command(serial, &shoot, &mut reserve, t)
+        .unwrap();
+    let events = firearms.update(serial, &mut reserve, t + 0.01);
+    assert!(
+        events.iter().any(|e| matches!(e, Effect::Shot(_))),
+        "no shot after empty reload"
+    );
+}
+
+#[test]
 fn logicer_unload_waits_for_the_extracted_magazine_removal_event() {
     // AnimatorReloaderModuleBase.ReloaderMessageHeader.Unload.
     const UNLOAD: u8 = 1;
@@ -684,7 +739,8 @@ fn guard_shoots_class_d() {
         eprintln!("skipped: items.json predates the firearm data");
         return;
     };
-    let mut rng = rand::thread_rng();
+    use rand::SeedableRng as _;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(12345);
     let spawnpoints = RoleSpawnpoints::new(&roles, &facility, &mut rng);
     let waypoints = Waypoints::from_net_ids(vec![(100, [0.0, 0.0, 0.0]), (101, [40.0, 0.0, 0.0])]);
 
@@ -963,11 +1019,16 @@ fn guard_shoots_class_d() {
     // A wall: a bullet hole (ServerSendImpactDecal); glass: a crack on each side.
     // A breakable window three metres ahead, with its colliders in the physics group of its
     // net id (as `build_collisions` groups the Glass layer of the map).
+    // This pane survives a single FSP-9 hit and breaks within the tested sequence.
+    // Other BreakableGlass prefabs have different health and cannot be selected by map order.
+    // (15.0 removed the Gate A elevator panes; this checkpoint pane also has Health 45.)
     let window_template = templates
         .nested
-        .values()
-        .find(|t| t.behaviour_index("BreakableWindow").is_some())
-        .expect("extracted windows")
+        .get(&(
+            "HCZ_EZ_Checkpoint Part".into(),
+            "HCZ_EZ_Checkpoint Part/Checkpoint/Glass & Reflection Probes 1 1/Checkpoint Breakable Glass".into(),
+        ))
+        .expect("the checkpoint glass fixture is present in identities.json")
         .clone();
     let window_id = world.spawn(
         &mut server,
@@ -983,9 +1044,11 @@ fn guard_shoots_class_d() {
         None,
         &mut world,
     );
-    let window_component = window_template.behaviour_index("BreakableWindow").unwrap();
+    let window_component = window_template
+        .behaviour_index("MapGeneration.Spawnables.BreakableGlass")
+        .unwrap();
     let is_broken = window_template.behaviours[window_component]
-        .sync_var_index("IsBroken")
+        .sync_var_index("_isBroken")
         .unwrap();
     let broken = |world: &World| {
         world.get(window_id).unwrap().components[window_component]
@@ -1008,6 +1071,10 @@ fn guard_shoots_class_d() {
         assert!(decals.iter().all(|(_, d)| d[0] == decal));
         assert_eq!(seen.iter().filter(|(t, _)| *t == 1).count(), 1, "a tracer");
     }
+    assert!(
+        !broken(&world),
+        "the first glass hit leaves the pane intact"
+    );
     // The glass shots damage the window; once it breaks, its colliders stop blocking rays and
     // further shots leave no glass cracks.
     for _ in 0..4 {

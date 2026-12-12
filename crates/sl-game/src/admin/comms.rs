@@ -46,13 +46,58 @@ pub fn receive(ctx: &mut Ctx, sender: &Sender, id: i32, data: &str) {
         id::PLAYER_LIST => player_list(ctx, sender, data),
         id::PLAYER => player_info(ctx, sender, data),
         id::PLAYER_AUTH => player_auth(ctx, sender, data),
-        // RaGlobalBan needs RemoteAdminGlobalAccess (Northwood staff), which nobody has here.
-        id::GLOBAL_BAN => {}
+        id::GLOBAL_BAN => global_ban(ctx, sender, data),
         id::SERVER_STATUS => server_status(ctx, sender),
         id::TEAM_STATUS => team_status(ctx, sender),
         id::DUMMY_ACTIONS => dummy_actions(ctx, sender),
         _ => {}
     }
+}
+
+/// `RaGlobalBan.ReceiveData`: the staff game client submits the ban over its own StaffAPI
+/// session. The server responds to the encrypted request from the authenticated staff player.
+fn global_ban(ctx: &mut Ctx, sender: &Sender, data: &str) {
+    let Some((kind, target)) = data.split_once(' ') else {
+        return;
+    };
+    let Ok(kind) = kind.parse::<i32>() else {
+        return;
+    };
+    if target.is_empty() || !super::roles::may_globally_moderate(ctx, sender) {
+        return;
+    }
+    let by_id = (kind == 1).then(|| target.parse::<i32>().ok()).flatten();
+    let target = ctx.players.connections().into_iter().find(|&conn| {
+        if kind == 1 {
+            by_id.is_some() && ctx.player_id(conn) == by_id
+        } else {
+            ctx.player_nickname(conn).eq_ignore_ascii_case(target)
+        }
+    });
+    let Some((conn, token)) = target.and_then(|conn| {
+        ctx.auth
+            .auth_token(conn)
+            .map(|token| (conn, token.to_owned()))
+    }) else {
+        ctx.reply(sender, &format!("${} 0", id::GLOBAL_BAN), true, false, "");
+        return;
+    };
+    ctx.server_log(
+        Module::DataAccess,
+        &format!(
+            "{} accessed authentication token of {} for global moderation.",
+            ctx.log_name(sender),
+            ctx.logged_name(conn)
+        ),
+        LogType::RemoteAdminActivityMisc,
+    );
+    ctx.reply(
+        sender,
+        &format!("${} 1 {token}", id::GLOBAL_BAN),
+        true,
+        false,
+        "",
+    );
 }
 
 /// `RaDummyActions`: groups and action names for each networked dummy.

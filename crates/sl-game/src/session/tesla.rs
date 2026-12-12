@@ -12,15 +12,18 @@ use crate::players::Players;
 use crate::roles::role;
 use crate::subtitles::ty;
 
-/// `TeslaHitMsg` is a `NetworkBehaviour` reference: `u32 netId` then `u8 componentIndex`.
-/// A null reference writes only the zero net id, as `Mirror.WriteNetworkBehaviour` does.
+/// `TeslaHitMsg` (15.0): a `NetworkBehaviour` reference (`u32 netId`, then
+/// `u8 componentIndex` when non-null) followed by the `TriggerReason` byte.
+/// A null reference writes only the zero net id plus the reason byte.
 fn decode_hit(payload: &[u8]) -> Option<Option<(u32, u8)>> {
     let mut reader = NetworkReader::new(payload);
     let gate = reader.read_u32().ok()?;
     if gate == 0 {
+        reader.read_u8().ok()?;
         return reader.remaining().eq(&0).then_some(None);
     }
     let component = reader.read_u8().ok()?;
+    reader.read_u8().ok()?;
     reader.remaining().eq(&0).then_some(Some((gate, component)))
 }
 
@@ -37,8 +40,13 @@ fn tesla_hit_handler() -> DamageHandler {
 
 const RPC_DO_IDLE: &str = "System.Void TeslaGate::RpcDoIdle()";
 const RPC_DONE_IDLING: &str = "System.Void TeslaGate::RpcDoneIdling()";
-const RPC_PLAY_ANIMATION: &str = "System.Void TeslaGate::RpcPlayAnimation()";
-const RPC_INSTANT_BURST: &str = "System.Void TeslaGate::RpcInstantBurst()";
+const RPC_PLAY_ANIMATION: &str = "System.Void TeslaGate::RpcPlayAnimation(TeslaGate/TriggerReason)";
+const RPC_INSTANT_BURST: &str = "System.Void TeslaGate::RpcInstantBurst(TeslaGate/TriggerReason)";
+
+// `TeslaGate.TriggerReason` (byte enum): None=0, PlayerTriggering=1, Scp079=2, Scp2176=3, Custom=4.
+const REASON_PLAYER_TRIGGERING: u8 = 1;
+const REASON_SCP079: u8 = 2;
+const REASON_SCP2176: u8 = 3;
 
 impl Session {
     pub fn add_tesla(
@@ -61,6 +69,9 @@ impl Session {
         now: f64,
         fixed_delta: f32,
     ) -> Vec<Log> {
+        if self.teslas.gate_ids().next().is_none() {
+            return Vec::new();
+        }
         let mut active = Vec::with_capacity(self.order.len());
         for &conn in &self.order {
             let Some(state) = self.roles.get(&conn) else {
@@ -86,18 +97,30 @@ impl Session {
         for event in events {
             match event {
                 crate::tesla::Event::IdleStarted { gate } => {
-                    self.tesla_rpc(gate, RPC_DO_IDLE, world, server, now)
+                    self.tesla_rpc(gate, RPC_DO_IDLE, None, world, server, now)
                 }
                 crate::tesla::Event::IdleStopped { gate } => {
-                    self.tesla_rpc(gate, RPC_DONE_IDLING, world, server, now)
+                    self.tesla_rpc(gate, RPC_DONE_IDLING, None, world, server, now)
                 }
                 crate::tesla::Event::Triggered { gate, .. } => {
                     // `TeslaGate.ServerSideWaitForAnimation`: only the animation starts here.
-                    self.tesla_rpc(gate, RPC_PLAY_ANIMATION, world, server, now);
+                    self.tesla_rpc(
+                        gate,
+                        RPC_PLAY_ANIMATION,
+                        Some(REASON_PLAYER_TRIGGERING),
+                        world,
+                        server,
+                        now,
+                    );
                 }
-                crate::tesla::Event::InstantBurst { gate } => {
-                    self.tesla_rpc(gate, RPC_INSTANT_BURST, world, server, now)
-                }
+                crate::tesla::Event::InstantBurst { gate } => self.tesla_rpc(
+                    gate,
+                    RPC_INSTANT_BURST,
+                    Some(REASON_PLAYER_TRIGGERING),
+                    world,
+                    server,
+                    now,
+                ),
                 crate::tesla::Event::Shocked { gate, .. } => {
                     // `ServerSideWaitForAnimation` destroys tantrums after `windupTime`, before
                     // the cooldown. Lethal damage still waits for the client's hit message.
@@ -174,11 +197,16 @@ impl Session {
             .overload_2176(gate, lockdown_duration, &self.schema, world);
         for event in events {
             match event {
-                crate::tesla::Event::InstantBurst { gate } => {
-                    self.tesla_rpc(gate, RPC_INSTANT_BURST, world, server, now)
-                }
+                crate::tesla::Event::InstantBurst { gate } => self.tesla_rpc(
+                    gate,
+                    RPC_INSTANT_BURST,
+                    Some(REASON_SCP2176),
+                    world,
+                    server,
+                    now,
+                ),
                 crate::tesla::Event::IdleStopped { gate } => {
-                    self.tesla_rpc(gate, RPC_DONE_IDLING, world, server, now)
+                    self.tesla_rpc(gate, RPC_DONE_IDLING, None, world, server, now)
                 }
                 _ => {}
             }
@@ -204,7 +232,14 @@ impl Session {
         if self.teslas.scp079_burst(gate).is_none() {
             return false;
         }
-        self.tesla_rpc(gate, RPC_INSTANT_BURST, world, server, now);
+        self.tesla_rpc(
+            gate,
+            RPC_INSTANT_BURST,
+            Some(REASON_SCP079),
+            world,
+            server,
+            now,
+        );
         true
     }
 
@@ -212,6 +247,7 @@ impl Session {
         &self,
         id: u32,
         signature: &str,
+        reason: Option<u8>,
         world: &mut World,
         server: &mut MirrorServer,
         now: f64,
@@ -225,7 +261,7 @@ impl Session {
                 net_id: id,
                 component_index: component,
                 function_hash: function_hash(signature),
-                payload: Vec::new(),
+                payload: reason.into_iter().collect(),
             },
             true,
             RELIABLE,
@@ -239,11 +275,13 @@ mod hit_decode_tests {
     use super::*;
 
     #[test]
-    fn native_tesla_hit_payload_is_five_bytes_and_a_null_is_four() {
-        assert_eq!(decode_hit(&[7, 0, 0, 0, 3]), Some(Some((7, 3))));
-        assert_eq!(decode_hit(&[0, 0, 0, 0]), Some(None));
-        // The old four-byte non-null frame and a truncated component index are invalid.
-        assert_eq!(decode_hit(&[7, 0, 0, 0]), None);
-        assert_eq!(decode_hit(&[7, 0, 0, 0, 3, 0]), None);
+    fn native_tesla_hit_payload_is_six_bytes_and_a_null_is_five() {
+        // 15.0 frame: u32 netId, u8 componentIndex, u8 TriggerReason.
+        assert_eq!(decode_hit(&[7, 0, 0, 0, 3, 1]), Some(Some((7, 3))));
+        assert_eq!(decode_hit(&[0, 0, 0, 0, 1]), Some(None));
+        // Missing reason byte (either branch) and trailing garbage are invalid.
+        assert_eq!(decode_hit(&[7, 0, 0, 0, 3]), None);
+        assert_eq!(decode_hit(&[0, 0, 0, 0]), None);
+        assert_eq!(decode_hit(&[7, 0, 0, 0, 3, 1, 0]), None);
     }
 }

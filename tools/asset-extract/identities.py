@@ -17,6 +17,7 @@ from mapgen import _mul, _trs
 SCRIPT_IDENTITY = "Mirror.NetworkIdentity"
 SCRIPT_EFFECTS = "PlayerEffectsController"
 SCRIPT_COLLIDER = "Interactables.InteractableCollider"
+SCRIPT_ELEVATOR_PANEL = "Interactables.Interobjects.ElevatorPanel"
 SCRIPT_EVENT_OPENER = "Interactables.Interobjects.DoorUtils.DoorEventOpenerExtension"
 SCRIPT_DECONTAMINATION = "LightContainmentZoneDecontamination.DecontaminationController"
 
@@ -96,6 +97,13 @@ def _behaviours(ex, info: Behaviours, root_go) -> list[dict]:
                     "Christmas.Scp2536.Scp2536Controller": ("_minDistanceSqr", "_maxDistanceSqr"),
                 }.get(script, ())
                 entry["settings"] = {key: _jsonable(tree[key]) for key in keys if key in tree}
+                if script == "MapGeneration.Spawnables.BreakableGlass":
+                    # 15.0 replaced BreakableWindow; Health is an auto-property
+                    # serialized under its backing-field name.
+                    entry["settings"] = {
+                        "Health": _jsonable(tree.get("<Health>k__BackingField", tree.get("Health"))),
+                        "_preventScpDamage": _jsonable(tree.get("_preventScpDamage", 0)),
+                    }
                 if script == "PlayerRoles.Voice.Intercom":
                     entry["settings"] = {key: tree[source] for key, source in (
                         ("range", "_range"), ("wakeup_time", "_wakeupTime"),
@@ -200,6 +208,9 @@ def _behaviours(ex, info: Behaviours, root_go) -> list[dict]:
                             )
                         ),
                         "scp106_restrict_locked": bool(tree.get("_restrict106WhileLocked", False)),
+                        # PryableDoor: SCP-096's gate pry checks these serialized fields.
+                        "pry_block_mask": tree.get("_blockPryingMask", 0),
+                        "pry_anim_duration": tree.get("_pryAnimDuration", 0.0),
                     }
                     if anim is not None:
                         entry["door"]["animation"] = anim
@@ -235,10 +246,12 @@ def _behaviours(ex, info: Behaviours, root_go) -> list[dict]:
                     }
                 if script == SCRIPT_DECONTAMINATION:
                     # DecontaminationPhase: TimeTrigger in minutes (Start scales it by 60).
+                    # 15.0 typetrees name the auto-property backing field directly.
+                    phases = tree.get("DecontaminationPhases") or tree.get("<DecontaminationPhases>k__BackingField")
                     entry["decontamination"] = [
                         {"time_trigger": p["TimeTrigger"], "function": p["Function"],
                          "announcement": bool(p["AnnouncementLine"]["m_PathID"])}
-                        for p in tree["DecontaminationPhases"]
+                        for p in phases or []
                     ]
                 if script == SCRIPT_EFFECTS:
                     entry["effects"] = _effects(ex, ex.pptr(reader, tree["effectsGameObject"]).read())
@@ -275,6 +288,15 @@ def _effects(ex, root_go) -> list[dict]:
                 if tree is not None and "TimeBetweenTicks" in tree:
                     # TickingEffectBase.TimeBetweenTicks.
                     entry["time_between_ticks"] = tree["TimeBetweenTicks"]
+                elif script == "CustomPlayerEffects.Corroding":
+                    # `TickingEffectBase.TimeBetweenTicks = 1f` (C# initializer);
+                    # the 15.0 typetree for Corroding fails to generate.
+                    entry["time_between_ticks"] = 1.0
+                elif script == "CustomPlayerEffects.CardiacArrest":
+                    # Prefab value 1.0 (14.2.9 extraction); the 15.0 typetree for
+                    # CardiacArrest fails to generate (SerializeReference in its
+                    # outline hierarchy), so the field cannot be read directly.
+                    entry["time_between_ticks"] = 1.0
                 if script == "CustomPlayerEffects.SeveredHands" and tree is not None:
                     entry["tick_damage"] = tree["_tickDamage"]
                 if script == "CustomPlayerEffects.SeveredEyes" and tree is not None:
@@ -367,13 +389,15 @@ def _colliders(ex, root_go) -> list[dict]:
                 continue
             script = ex.script_name(reader)
             # InteractableCollider and its subclasses (door buttons are ButtonVariants).
-            if script != SCRIPT_COLLIDER and not script.startswith("Interactables.Interobjects.DoorButtons."):
+            if script not in (SCRIPT_COLLIDER, SCRIPT_ELEVATOR_PANEL) and not script.startswith("Interactables.Interobjects.DoorButtons."):
                 continue
             tree = ex.typetree(reader, script)
             if tree is None or "ColliderId" not in tree:
                 continue
             target = None
-            ref = tree.get("Target")
+            # ElevatorPanel.AssignChamber rewrites Target at runtime: the serialized _door,
+            # not the authored Target, identifies an external panel's final target.
+            ref = tree.get("_door") if script == SCRIPT_ELEVATOR_PANEL else tree.get("Target")
             if ref and ref.get("m_PathID"):
                 try:
                     t_reader = ex.pptr(reader, ref).deref()
@@ -383,12 +407,18 @@ def _colliders(ex, root_go) -> list[dict]:
                     target = None
             off = tree.get("VerificationOffset") or {"x": 0, "y": 0, "z": 0}
             d = _rotate(rotation, [off["x"], off["y"], off["z"]])
-            result.append({
+            item = {
                 "collider_id": tree["ColliderId"],
                 "path": path,
                 "target": target,
                 "point": [matrix[0][3] + d[0], matrix[1][3] + d[1], matrix[2][3] + d[2]],
-            })
+            }
+            if script == SCRIPT_ELEVATOR_PANEL:
+                item["elevator_panel"] = {
+                    "internal": not (ref and ref.get("m_PathID")),
+                    "position": [matrix[0][3], matrix[1][3], matrix[2][3]],
+                }
+            result.append(item)
         transform = _transform(go)
         for child_ptr in transform.m_Children if transform is not None else []:
             child = child_ptr.read()
@@ -473,14 +503,16 @@ def extract_identities(ex, scene_file: str, prefab_files: list[str], schema_path
     # A prefab's own root wins over copies nested in other prefabs (rooms).
     # Identities inside other prefabs (rooms): their own copy, by root prefab and path.
     prefabs: dict[int, dict] = {}
-    nested: dict[tuple[str, str], dict] = {}
+    nested: dict[tuple[str, str, str], dict] = {}
     for sf, obj, _ in ex.monobehaviours(ex.load(*prefab_files), {SCRIPT_IDENTITY}):
         entry = _identity(ex, info, obj)
         if entry is None:
             continue
         if not entry["is_root"]:
             root, path = _path_from_root(ex.game_object(obj))
-            nested.setdefault((root, path), {**entry, "root": root, "path": path, "file": sf.name})
+            source_key = f"{obj.assets_file.name}:{obj.path_id}"
+            nested.setdefault((root, path, source_key), {**entry, "root": root, "path": path,
+                                                        "source_key": source_key, "file": sf.name})
         if not entry["asset_id"]:
             continue
         entry["file"] = sf.name

@@ -16,7 +16,7 @@ use sl_game::spawnpoints::{HumanRoleData, RoleSpawnpoints};
 use sl_game::waypoints::Waypoints;
 use sl_mapgen::{MapGenData, MapGenerator};
 use sl_net::world::World;
-use sl_net::{MirrorServer, ServerConfig};
+use sl_net::{ConnectionId, MirrorServer, ServerConfig};
 
 struct Fixture {
     session: Session,
@@ -95,6 +95,30 @@ impl Fixture {
         self.session
             .on_set_nick(1, payload, &self.players, &mut self.world)
     }
+
+    fn add_player(&mut self, conn: ConnectionId, now: f64) {
+        self.server.on_connected(conn, now);
+        self.players
+            .on_add_player(&mut self.world, &mut self.server, conn, now)
+            .unwrap()
+            .unwrap();
+        self.session.on_player_added(conn);
+    }
+
+    fn visor_statuses(&mut self, now: f64) -> Vec<(ConnectionId, u16, u8)> {
+        self.server.flush(now);
+        let mut states = Vec::new();
+        while let Some(transmit) = self.server.poll_transmit() {
+            for packed in unbatch(&transmit.data).unwrap().1 {
+                let (id, bytes) = unpack(packed).unwrap();
+                if id == message_id(sl_game::session::scp1344::STATUS_MESSAGE) {
+                    let [lo, hi, state] = bytes.try_into().unwrap();
+                    states.push((transmit.conn, u16::from_le_bytes([lo, hi]), state));
+                }
+            }
+        }
+        states
+    }
 }
 
 fn encoded_string(value: &str) -> Vec<u8> {
@@ -113,6 +137,103 @@ fn scp1344(serial: u16, state: u8) -> Vec<u8> {
     let mut w = NetworkWriter::new();
     w.write_u16(serial).write_u8(state);
     w.into_bytes()
+}
+
+#[test]
+fn scp1344_detects_enemies_in_range_and_clears_after_movement_or_role_change() {
+    let Some(mut f) = Fixture::new(false) else {
+        return;
+    };
+    f.session.on_player_added(1);
+    f.add_player(2, 0.0);
+    for (conn, role) in [(1, role::CLASS_D), (2, role::SCIENTIST)] {
+        f.session.set_role(
+            conn,
+            role,
+            &f.players,
+            &mut f.world,
+            &mut f.server,
+            0.0,
+            &mut rand::thread_rng(),
+        );
+    }
+    assert!(f.session.teleport(1, [0.0, 0.0, 0.0], &mut f.server, 0.0));
+    assert!(f.session.teleport(2, [10.0, 0.0, 0.0], &mut f.server, 0.0));
+    assert!(
+        f.session
+            .enable_effect(1, "Scp1344", 0.0, &f.players, &mut f.world)
+    );
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &[], 1.0);
+    assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 1);
+    assert_eq!(f.session.effect_intensity(1, "Scp1344Detected"), 0);
+    assert!(f.session.teleport(2, [40.0, 0.0, 0.0], &mut f.server, 1.0));
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &[], 2.0);
+    assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 0);
+    assert!(f.session.teleport(2, [10.0, 0.0, 0.0], &mut f.server, 2.0));
+    f.session.set_role(
+        2,
+        role::CLASS_D,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        2.0,
+        &mut rand::thread_rng(),
+    );
+    assert!(f.session.teleport(2, [10.0, 0.0, 0.0], &mut f.server, 2.0));
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &[], 3.0);
+    assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 0);
+}
+
+/// The mark is recomputed from the live observer set every tick: when the only
+/// visor wearer disconnects, the target's `Scp1344Detected` must clear on the
+/// next update and stay cleared.
+#[test]
+fn scp1344_detected_clears_when_the_last_observer_disconnects() {
+    let Some(mut f) = Fixture::new(false) else {
+        return;
+    };
+    f.session.on_player_added(1);
+    f.add_player(2, 0.0);
+    for (conn, role) in [(1, role::CLASS_D), (2, role::SCIENTIST)] {
+        f.session.set_role(
+            conn,
+            role,
+            &f.players,
+            &mut f.world,
+            &mut f.server,
+            0.0,
+            &mut rand::thread_rng(),
+        );
+    }
+    assert!(f.session.teleport(1, [0.0, 0.0, 0.0], &mut f.server, 0.0));
+    assert!(f.session.teleport(2, [10.0, 0.0, 0.0], &mut f.server, 0.0));
+    assert!(
+        f.session
+            .enable_effect(1, "Scp1344", 0.0, &f.players, &mut f.world)
+    );
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &[], 1.0);
+    assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 1);
+
+    let observer_net_id = f.players.get(1).unwrap().net_id;
+    f.session.on_disconnected(1, Some(observer_net_id));
+    f.players
+        .on_disconnected(&mut f.world, &mut f.server, 1, 1.5);
+    f.server.on_disconnected(1);
+
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &[], 2.0);
+    assert_eq!(
+        f.session.effect_intensity(2, "Scp1344Detected"),
+        0,
+        "the last observer leaving must remove the mark"
+    );
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &[], 3.0);
+    assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 0);
 }
 
 #[test]
@@ -203,7 +324,7 @@ fn scp1344_applies_wearable_status_and_allows_canceling_removal() {
     f.session
         .add_pickup_template(item::SCP1344, pickup.clone(), Some(0.4));
     f.session.on_player_added(1);
-    f.session.force_start(&mut f.world);
+    f.session.force_start(&mut f.world, 0.0);
     f.session.set_role(
         1,
         role::CLASS_D,
@@ -257,17 +378,10 @@ fn scp1344_applies_wearable_status_and_allows_canceling_removal() {
     }
     assert_eq!(effect(&f, "CustomPlayerEffects.Scp1344"), 1);
     assert_eq!(effect(&f, "CustomPlayerEffects.Blindness"), 100);
-    f.server.flush(7.7);
-    let mut states = Vec::new();
-    while let Some(transmit) = f.server.poll_transmit() {
-        for packed in unbatch(&transmit.data).unwrap().1 {
-            let (id, bytes) = unpack(packed).unwrap();
-            if id == message_id(sl_game::session::scp1344::STATUS_MESSAGE) {
-                states.push(bytes[2]);
-            }
-        }
-    }
-    assert_eq!(states, [1, 2, 3, 4]);
+    assert_eq!(
+        f.visor_statuses(7.7),
+        [1, 2, 3, 4].map(|state| (1, serial, state))
+    );
     step(&mut f, 8.5);
     assert_eq!(f.session.inventories().unwrap().current(1), None);
     assert!(
@@ -277,6 +391,29 @@ fn scp1344_applies_wearable_status_and_allows_canceling_removal() {
             .select_serial(1, serial, &f.players, &mut f.world)
             .is_none()
     );
+
+    // The local inventory requests a snapshot with Idle and serial 0.
+    const IDLE: u8 = 0;
+    const ACTIVE: u8 = 4;
+    let request_snapshot = |f: &mut Fixture, now| {
+        assert!(
+            f.session
+                .on_scp1344_status(2, &scp1344(0, IDLE), &f.players, &mut f.server, now,)
+        );
+        f.visor_statuses(now)
+    };
+    f.add_player(2, 8.51);
+    assert_eq!(request_snapshot(&mut f, 8.52), [(2, serial, ACTIVE)]);
+    assert!(request_snapshot(&mut f, 8.53).is_empty());
+
+    let observer = f.players.get(2).unwrap();
+    f.session.on_disconnected(2, Some(observer.net_id));
+    f.players
+        .on_disconnected(&mut f.world, &mut f.server, 2, 8.54);
+    f.server.on_disconnected(2);
+    f.add_player(2, 8.55);
+    assert_eq!(request_snapshot(&mut f, 8.56), [(2, serial, ACTIVE)]);
+
     let [lo, hi] = serial.to_le_bytes();
     assert!(f.session.on_drop(
         1,

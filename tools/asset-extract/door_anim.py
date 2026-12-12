@@ -21,8 +21,10 @@ approximation of the original curve shape, not a copy of it; the endpoints and t
 from __future__ import annotations
 
 import zlib
+import math
 
 from identities import _transform, _trs, _mul, _qmul
+from chopper import _streamed_frames
 
 
 def _crc(path: str) -> int:
@@ -62,6 +64,98 @@ def _curve_start(tree: dict) -> dict[int, int]:
         starts[i] = curve
         curve += _binding_curves(binding)
     return starts
+
+
+def _local_trs(go) -> dict | None:
+    """A GameObject's authored local transform, as written by `Transform`."""
+    t = _transform(go)
+    if t is None:
+        return None
+    p, q, sc = t.m_LocalPosition, t.m_LocalRotation, t.m_LocalScale
+    return {
+        "local_position": [p.x, p.y, p.z],
+        "local_rotation": [q.x, q.y, q.z, q.w],
+        "local_scale": [sc.x, sc.y, sc.z],
+    }
+
+
+def _authored_chain(go, root_go) -> list[dict] | None:
+    """The authored local transforms from `root_go` (exclusive) down to `go` (inclusive).
+
+    A native evaluator walks this chain to rebuild the world pose: animated nodes take their
+    sampled local transform, every other node keeps the authored one. This is what makes an
+    animated ancestor carry a static descendant even when the descendant has no clip binding.
+    """
+    chain = []
+    root_id = root_go.object_reader.path_id
+    cur = go
+    while cur is not None:
+        if cur.object_reader.path_id == root_id:
+            break
+        path = _path_to(cur, root_go)
+        local = _local_trs(cur)
+        if path is None or local is None:
+            return None
+        chain.append({"path": path, **local})
+        t = _transform(cur)
+        if t is None or not t.m_Father.m_PathID:
+            return None
+        cur = t.m_Father.read().m_GameObject.read()
+    chain.reverse()
+    return chain
+
+
+def _compiled_transform_curves(
+    clip_reader, anim_go, root_go, with_authored: bool = False
+) -> list[dict]:
+    """Preserve streamed Transform polynomial keys and their hierarchy frames verbatim.
+
+    This is source data for an Animator evaluator, not a sampled approximation. Bindings with
+    no streamed keys are omitted; callers must not treat an omitted curve as an evaluated pose.
+    `with_authored` additionally records the authored local pose and hierarchy chain of every
+    binding, which an evaluator needs as the reference pose the clip moves away from.
+    """
+    tree = clip_reader.read_typetree()
+    bindings = tree.get("m_ClipBindingConstant", {}).get("genericBindings", [])
+    starts = _curve_start(tree)
+    by_curve: dict[int, list[list[float]]] = {}
+    for time, keys in _streamed_frames(clip_reader.read()):
+        if not math.isfinite(time):
+            continue
+        for index, coeff in keys:
+            if all(math.isfinite(value) for value in coeff):
+                by_curve.setdefault(index, []).append([float(time), *map(float, coeff)])
+    result = []
+    for index, binding in enumerate(bindings):
+        if binding.get("typeID") != 4 or binding.get("attribute") not in (1, 2, 4):
+            continue
+        hashed = binding.get("path", 0)
+        relative = _crc_path(hashed, anim_go) if hashed else ""
+        go = _find_go(anim_go, relative) if relative else anim_go
+        if go is None:
+            continue
+        path = _path_to(go, root_go)
+        parent = _transform(go).m_Father
+        parent_go = parent.read().m_GameObject.read() if parent.m_PathID else root_go
+        parent_pose = _pose_relative(parent_go, root_go)
+        if path is None or parent_pose is None:
+            continue
+        first = starts[index]
+        curves = [by_curve.get(first + axis, []) for axis in range(_binding_curves(binding))]
+        if not any(curves):
+            continue
+        entry = {"path": path, "attribute": binding["attribute"],
+                 "custom_type": binding.get("customType", 0),
+                 "parent_matrix": parent_pose, "curves": curves}
+        if with_authored:
+            local = _local_trs(go)
+            chain = _authored_chain(go, root_go)
+            if local is None or chain is None:
+                continue
+            entry["local"] = local
+            entry["chain"] = chain
+        result.append(entry)
+    return result
 
 
 def _qnorm(q: list[float]) -> list[float]:
@@ -504,16 +598,43 @@ def _find_go(anim_go, path):
 
 
 def door_animation(
-    ex, owner, tree, root_go, anim_field: str = "MainAnimator", with_rotation: bool = False
+    ex,
+    owner,
+    tree,
+    root_go,
+    anim_field: str = "MainAnimator",
+    with_rotation: bool = False,
+    with_authored: bool = False,
 ) -> dict | None:
     """The animation settings of a `DoorVariant` (`MainAnimator`) or a `LockerChamber`
     (`_animator`), or None when it has no usable Animator. `with_rotation` also records the
-    clip's rotation and BoxCollider-centre bindings; the door schema keeps translation only."""
+    clip's rotation and BoxCollider-centre bindings; the door schema keeps translation only.
+    `with_authored` keeps each streamed binding's authored local pose and hierarchy chain, which
+    a native evaluator needs to rebuild the world pose; the door schema omits it."""
     ref = tree.get(anim_field) or {}
-    if not ref.get("m_PathID"):
-        return None
     try:
-        anim = ex.pptr(owner, ref).deref()
+        if ref.get("m_PathID"):
+            anim = ex.pptr(owner, ref).deref()
+        elif tree.get("_mainDriver", {}).get("m_PathID"):
+            # 15.0: DoorVariant.MainAnimator is gone; the door's `_mainDriver`
+            # (AnimatorDoorDriver) finds its Animator with GetComponent on the
+            # same GameObject.
+            driver = ex.pptr(owner, tree["_mainDriver"]).deref()
+            if ex.script_name(driver) != "Interactables.Interobjects.DoorUtils.AnimatorDoorDriver":
+                return None
+            driver_go = ex.game_object(driver)
+            if driver_go is None:
+                return None
+            anim = None
+            for comp in driver_go.m_Component:
+                component = comp.component.deref()
+                if component.type.name == "Animator":
+                    anim = component
+                    break
+            if anim is None:
+                return None
+        else:
+            return None
         anim_tree = anim.read_typetree()
         ctrl_ref = anim_tree.get("m_Controller") or {}
         if not ctrl_ref.get("m_PathID"):
@@ -523,6 +644,23 @@ def door_animation(
         anim_go = anim.read().m_GameObject.read()
     except Exception:  # noqa: BLE001
         return None
+    # AnimatorOverrideController (e.g. the Gate A chamber): its states live on the
+    # referenced base controller, and state clips resolve through the override list.
+    clip_overrides = {}
+    if isinstance(ct.get("m_Clips"), list) and isinstance(ct.get("m_Controller"), dict):
+        base_ref = ct["m_Controller"]
+        if base_ref.get("m_PathID"):
+            try:
+                base = ex.pptr(ctrl, base_ref).deref()
+                base_ct = base.read_typetree()
+            except Exception:  # noqa: BLE001
+                return None
+            for entry in ct["m_Clips"]:
+                orig = entry.get("m_OriginalClip") or {}
+                over = entry.get("m_OverrideClip") or {}
+                if orig.get("m_PathID") and over.get("m_PathID"):
+                    clip_overrides[(orig.get("m_FileID", 0), orig["m_PathID"])] = over
+            ctrl, ct = base, base_ct
     controller = ct.get("m_Controller") or {}
     machines = controller.get("m_StateMachineArray") or []
     if not machines:
@@ -561,12 +699,18 @@ def door_animation(
         speed = d.get("m_Speed", 1.0)
         if speed == 0:
             return None
-        reader = ex.pptr(ctrl, clips[clip_id]).deref()
+        clip_ref = clips[clip_id]
+        override = clip_overrides.get(
+            (clip_ref.get("m_FileID", 0), clip_ref.get("m_PathID"))
+        )
+        reader = ex.pptr(ctrl, override or clip_ref).deref()
         length = reader.read_typetree().get("m_MuscleClip", {}).get("m_StopTime", 0.0)
         return {
             "reader": reader,
             "duration": length / abs(speed),
             "reverse": speed < 0,
+            "speed": speed,
+            "clip_duration": length,
         }
 
     def transition_duration(state, want_open):
@@ -625,6 +769,16 @@ def door_animation(
         "close_time": close_time,
         "open_reverse": opened["reverse"],
         "close_reverse": closed["reverse"],
+        "compiled_curves": {
+            "open": {"clip_duration": opened["clip_duration"], "speed": opened["speed"],
+                     "transition_duration": transition_duration(closed_state, True),
+                     "bindings": _compiled_transform_curves(
+                         opened["reader"], anim_go, root_go, with_authored)},
+            "close": {"clip_duration": closed["clip_duration"], "speed": closed["speed"],
+                      "transition_duration": transition_duration(open_state, False),
+                      "bindings": _compiled_transform_curves(
+                          closed["reader"], anim_go, root_go, with_authored)},
+        },
         "panels": panels,
         "state": state,
     }

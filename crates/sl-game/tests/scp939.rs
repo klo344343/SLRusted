@@ -7,13 +7,35 @@ use std::sync::Arc;
 
 use mirror_proto::{NetworkReader, NetworkWriter, message_id, unbatch, unpack};
 use sl_game::damage::Ragdolls;
-use sl_game::fpc::{SyncData, write_player_id};
+use sl_game::fpc::{SyncData, read_player_id, write_player_id};
+use sl_game::inventory::{Inventories, ItemData, item};
+use sl_game::motor::state;
 use sl_game::player::{PlayerConfig, PlayerFactory};
 use sl_game::players::Players;
 use sl_game::roles::role;
 use sl_game::scp939::Scp939Params;
 use sl_game::session::{Session, SessionConfig};
 use sl_game::spawnpoints::{HumanRoleData, RoleSpawnpoints};
+
+#[test]
+fn extracted_environmental_mimicry_includes_sequence_count() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/roles.json");
+    if !path.exists() {
+        return;
+    }
+    let roles: Vec<HumanRoleData> =
+        serde_json::from_slice(&std::fs::read(path).expect("read roles.json"))
+            .expect("parse roles.json");
+    let count = roles
+        .iter()
+        .flat_map(|role| &role.subroutines)
+        .find(|subroutine| subroutine.script.ends_with(".EnvironmentalMimicry"))
+        .and_then(|subroutine| subroutine.fields["sequence_count"].as_u64());
+    assert!(
+        count.is_some_and(|count| count > 0),
+        "regenerate roles.json with the current roles extractor"
+    );
+}
 use sl_game::stats::STAT_MESSAGE;
 use sl_game::subroutines::{SUBROUTINE_MESSAGE, SubroutineMessage};
 use sl_game::waypoints::{RelativePosition, Waypoints};
@@ -62,6 +84,8 @@ struct Fixture {
     params: Scp939Params,
     ready: Vec<(ConnectionId, String)>,
     rng: rand::rngs::ThreadRng,
+    templates: sl_proto::Templates,
+    roles: Vec<HumanRoleData>,
 }
 
 fn fixture() -> Option<Fixture> {
@@ -155,6 +179,8 @@ fn fixture() -> Option<Fixture> {
         params,
         ready,
         rng,
+        templates,
+        roles,
     })
 }
 
@@ -205,6 +231,544 @@ impl Fixture {
     fn messages(&mut self, now: f64) -> Vec<(ConnectionId, Vec<u8>)> {
         received(&mut self.server, now)
     }
+}
+
+#[test]
+fn environmental_mimicry_rejects_trailing_command_bytes() {
+    let Some(mut f) = fixture() else {
+        return;
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/roles.json");
+    let roles: Vec<HumanRoleData> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let index = roles
+        .iter()
+        .find(|r| r.role == i32::from(role::SCP_939))
+        .and_then(|r| {
+            r.subroutines
+                .iter()
+                .position(|s| s.script.ends_with(".EnvironmentalMimicry"))
+        })
+        .expect("regenerate roles.json with EnvironmentalMimicry") as u8
+        + 1;
+    let msg = SubroutineMessage {
+        index,
+        target: f.players.get(1).unwrap().player_id,
+        role: role::SCP_939,
+        payload: vec![0, 0],
+    };
+    let mut writer = NetworkWriter::new();
+    msg.write(&mut writer);
+    assert!(
+        f.session
+            .on_subroutine(
+                1,
+                writer.as_bytes(),
+                &f.players,
+                &mut f.world,
+                &mut f.server,
+                1.0
+            )
+            .is_err()
+    );
+}
+
+fn ripple_index(name: &str) -> u8 {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/roles.json");
+    let roles: Vec<HumanRoleData> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let role = roles
+        .iter()
+        .find(|r| r.role == i32::from(role::SCP_939))
+        .unwrap();
+    (role
+        .subroutines
+        .iter()
+        .position(|s| s.script.ends_with(name))
+        .expect("regenerate roles.json with SCP-939 ripple subroutines")
+        + 1) as u8
+}
+
+#[test]
+fn footstep_ripple_carries_source_position_and_distance_only_to_939() {
+    let Some(mut f) = fixture() else { return };
+    place(&mut f.session, 1, 0.0, 0);
+    place(&mut f.session, 2, 1.0, 0);
+    f.update(1.0);
+    let _ = f.messages(1.0);
+    let index = ripple_index(".FootstepRippleTrigger");
+    f.session
+        .on_player_footstep_sound(2, 0.99, &f.players, &mut f.server, 1.1);
+    assert!(f.rpcs(1, index, 1.1).is_empty());
+    f.session
+        .on_player_footstep_sound(2, 1.0, &f.players, &mut f.server, 1.2);
+    let messages = f.messages(1.2);
+    let matching: Vec<_> = messages
+        .iter()
+        .filter_map(|(conn, bytes)| {
+            let (id, payload) = unpack(bytes).ok()?;
+            if id != message_id(SUBROUTINE_MESSAGE) {
+                return None;
+            }
+            let msg = SubroutineMessage::read(&mut NetworkReader::new(payload)).ok()?;
+            (msg.index == index).then_some((*conn, msg.payload))
+        })
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].0, 1);
+    let mut reader = NetworkReader::new(&matching[0].1);
+    assert_eq!(
+        read_player_id(&mut reader).unwrap(),
+        f.players.get(2).unwrap().player_id
+    );
+    let position = RelativePosition::read(&mut reader).unwrap();
+    assert_eq!(position.z, 256);
+    assert_eq!(reader.read_u8().unwrap(), 1);
+    assert_eq!(reader.remaining(), 0);
+}
+
+#[test]
+fn flamingo_relocation_emits_a_footstep_ripple() {
+    let Some(mut f) = fixture() else { return };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/colliders.json");
+    if !path.exists() {
+        return;
+    }
+    let mut colliders = sl_physics::data::ColliderFile::load(&path).unwrap();
+    let layer = colliders
+        .layers
+        .iter()
+        .position(|name| name == "Default")
+        .unwrap();
+    colliders.prefabs.insert(
+        "test:flamingo-floor".into(),
+        vec![
+            serde_json::from_value(serde_json::json!({
+                "layer": layer, "matrix": [1,0,0,0,0,1,0,0,0,0,1,0], "path": "floor",
+                "shape": "box", "center": [0.0, -0.5, 0.0], "size": [30.0, 1.0, 30.0],
+            }))
+            .unwrap(),
+        ],
+    );
+    let mut builder = sl_physics::data::WorldBuilder::new(&colliders);
+    assert!(
+        builder
+            .add_prefab(
+                "test:flamingo-floor",
+                [0.0; 3],
+                sl_game::geometry::yaw_rotation(0.0),
+                0,
+                |_| 0
+            )
+            .unwrap()
+    );
+    f.session
+        .set_physics(builder.build_with_dynamics().unwrap(), &f.world);
+    f.session.set_role(
+        2,
+        role::FLAMINGO,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        0.5,
+        &mut f.rng,
+    );
+    let y = sl_game::spawnpoints::base_role(&f.roles, i32::from(role::FLAMINGO))
+        .and_then(|r| r.movement.as_ref())
+        .unwrap()
+        .height
+        * 0.5;
+    assert!(f.session.teleport(1, [0.0, 1.0, 0.0], &mut f.server, 0.6));
+    assert!(f.session.teleport(2, [0.0, y, 1.0], &mut f.server, 0.6));
+    f.update(1.0);
+    let index = ripple_index(".FootstepRippleTrigger");
+    let _ = f.messages(1.0);
+    let mut ripples = Vec::new();
+    for frame in 1..=90 {
+        let now = 1.0 + f64::from(frame) / 60.0;
+        let mut writer = NetworkWriter::new();
+        SyncData {
+            movement_state: state::WALKING,
+            position: Some(f.session.waypoints.relative([
+                0.0,
+                y,
+                1.0 + (frame.min(30) as f32) * 0.06,
+            ])),
+            rotation: None,
+            custom: false,
+        }
+        .write(&mut writer);
+        assert!(f.session.on_fpc_from_client(2, writer.as_bytes()));
+        f.update(now);
+        ripples.extend(f.rpcs(1, index, now));
+    }
+    assert!(
+        !ripples.is_empty(),
+        "regenerate roles.json with the SCP-1507 model settings"
+    );
+    for payload in ripples {
+        let mut reader = NetworkReader::new(&payload);
+        assert_eq!(
+            read_player_id(&mut reader).unwrap(),
+            f.players.get(2).unwrap().player_id
+        );
+        RelativePosition::read(&mut reader).unwrap();
+        assert_eq!(reader.read_u8().unwrap(), 30);
+    }
+}
+
+#[test]
+fn pickup_ripple_checks_velocity_range_and_payload() {
+    let Some(mut f) = fixture() else { return };
+    place(&mut f.session, 1, 0.0, 0);
+    f.update(1.0);
+    let _ = f.messages(1.0);
+    let index = ripple_index(".PickupRippleTrigger");
+    f.session.on_pickup_collision_sound(
+        [0.0, 0.0, 1.0],
+        8.49,
+        1.0,
+        0.0,
+        &f.players,
+        &mut f.server,
+        1.1,
+    );
+    f.session.on_pickup_collision_sound(
+        [0.0, 0.0, 4.0],
+        8.5,
+        1.0,
+        0.0,
+        &f.players,
+        &mut f.server,
+        1.1,
+    );
+    assert!(f.rpcs(1, index, 1.1).is_empty());
+    f.session.on_pickup_collision_sound(
+        [0.0, 0.0, 3.0],
+        8.5,
+        1.0,
+        0.0,
+        &f.players,
+        &mut f.server,
+        1.2,
+    );
+    let rpcs = f.rpcs(1, index, 1.2);
+    assert_eq!(rpcs.len(), 1);
+    let mut reader = NetworkReader::new(&rpcs[0]);
+    assert_eq!(RelativePosition::read(&mut reader).unwrap().z, 768);
+    assert_eq!(reader.remaining(), 0);
+}
+
+#[test]
+fn motor_steps_and_pickup_contacts_send_ripples_in_the_gameplay_tick() {
+    let Some(mut f) = fixture() else { return };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world");
+    let items = root.join("items.json");
+    let colliders = root.join("colliders.json");
+    if !items.exists() || !colliders.exists() {
+        return;
+    }
+    let items = std::fs::read_to_string(items).unwrap();
+    let mut colliders = sl_physics::data::ColliderFile::load(&colliders).unwrap();
+    let floor_layer = colliders
+        .layers
+        .iter()
+        .position(|name| name == "Default")
+        .unwrap();
+    let floor = "test:ripple-floor";
+    colliders.prefabs.insert(
+        floor.into(),
+        vec![
+            serde_json::from_value(serde_json::json!({
+                "layer": floor_layer, "matrix": [1,0,0,0,0,1,0,0,0,0,1,0], "path": "floor",
+                "shape": "box", "center": [0.0, -0.5, 0.0], "size": [30.0, 1.0, 30.0],
+            }))
+            .unwrap(),
+        ],
+    );
+    let rotation = sl_game::geometry::yaw_rotation(0.0);
+    let mut builder = sl_physics::data::WorldBuilder::new(&colliders);
+    assert!(
+        builder
+            .add_prefab(floor, [0.0; 3], rotation, 0, |_| 0)
+            .unwrap()
+    );
+    f.session
+        .set_physics(builder.build_with_dynamics().unwrap(), &f.world);
+    f.session
+        .set_inventories(Inventories::new(ItemData::parse(&items).unwrap()));
+    let grounded_y = |role| {
+        sl_game::spawnpoints::base_role(&f.roles, i32::from(role))
+            .and_then(|r| r.movement.as_ref())
+            .map(|m| m.height * 0.5)
+            .unwrap()
+    };
+    let class_d_y = grounded_y(role::CLASS_D);
+    assert!(
+        f.session
+            .teleport(1, [0.0, grounded_y(role::SCP_939), 0.0], &mut f.server, 0.6,)
+    );
+    assert!(
+        f.session
+            .teleport(2, [0.0, class_d_y, 1.0], &mut f.server, 0.6)
+    );
+    f.update(1.0);
+    let footsteps = ripple_index(".FootstepRippleTrigger");
+    let pickups = ripple_index(".PickupRippleTrigger");
+    let _ = f.messages(1.0);
+
+    let mut walking_ripples = Vec::new();
+    for frame in 1..=36 {
+        let now = 1.0 + f64::from(frame) / 60.0;
+        let mut writer = NetworkWriter::new();
+        SyncData {
+            movement_state: state::WALKING,
+            position: Some(f.session.waypoints.relative([
+                0.0,
+                class_d_y,
+                1.0 + frame as f32 * 0.06,
+            ])),
+            rotation: None,
+            custom: false,
+        }
+        .write(&mut writer);
+        assert!(f.session.on_fpc_from_client(2, writer.as_bytes()));
+        f.update(now);
+        walking_ripples.extend(f.rpcs(1, footsteps, now));
+    }
+    assert!(
+        !walking_ripples.is_empty(),
+        "regenerate roles.json and check the walk cycle"
+    );
+    assert!(walking_ripples.len() < 4, "steps must follow phase markers");
+    for payload in walking_ripples {
+        let mut reader = NetworkReader::new(&payload);
+        assert_eq!(
+            read_player_id(&mut reader).unwrap(),
+            f.players.get(2).unwrap().player_id
+        );
+        assert!(RelativePosition::read(&mut reader).unwrap().z > 256);
+        // AnimatedCharacterModel.FootstepLoudness.Civilian.
+        assert_eq!(reader.read_u8().unwrap(), 8);
+    }
+
+    let raw: serde_json::Value = serde_json::from_str(&items).unwrap();
+    let ball = raw["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["item_type"].as_i64() == Some(i64::from(item::SCP018)))
+        .unwrap();
+    let asset = ball["pickup"]["asset_id"].as_u64().unwrap() as u32;
+    let weight = ball["fields"]["_weight"].as_f64().map(|value| value as f32);
+    f.session
+        .add_pickup_template(item::SCP018, f.templates.prefabs[&asset].clone(), weight);
+    let net_id = f
+        .session
+        .place_pickup(
+            &sl_mapgen::pickups::SpawnedPickup {
+                item_type: item::SCP018,
+                position: [6.0, 2.0, 0.0],
+                rotation,
+                weight,
+                locked: false,
+                source: sl_mapgen::pickups::PickupSource::Spawnpoint("ripple floor".into()),
+                deferred: None,
+            },
+            &mut f.world,
+            &mut f.server,
+            1.6,
+        )
+        .unwrap();
+    for frame in 1..=60 {
+        let now = 1.6 + f64::from(frame) / 60.0;
+        f.update(now);
+        let ripples = f.rpcs(1, pickups, now);
+        if !ripples.is_empty() {
+            assert!(
+                f.session
+                    .physics_events()
+                    .pickup_contacts()
+                    .iter()
+                    .any(|e| e.contact.net_id == net_id)
+            );
+            // Six metres exceeds the four-metre default. The impact needs its exported range.
+            assert_eq!(ripples.len(), 1);
+            return;
+        }
+    }
+    panic!("expected a ripple from the ball hitting the floor; regenerate items.json");
+}
+
+#[test]
+fn late_spectator_receives_ripples_only_while_watching_scp939() {
+    let Some(mut f) = fixture() else { return };
+    place(&mut f.session, 1, 0.0, 0);
+    place(&mut f.session, 2, 1.0, 0);
+    f.update(1.0);
+    f.server.on_connected(3, 1.1);
+    f.players
+        .on_add_player(&mut f.world, &mut f.server, 3, 1.1)
+        .unwrap()
+        .unwrap();
+    f.session.on_player_added(3);
+    f.ready.push((3, "ID_Offline_3".into()));
+    f.session.set_role(
+        3,
+        role::SPECTATOR,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.2,
+        &mut f.rng,
+    );
+    f.update(1.3);
+    let mut target = NetworkWriter::new();
+    target.write_u32(f.players.get(1).unwrap().net_id);
+    assert!(
+        f.session
+            .on_spectated_net_id(3, target.as_bytes(), &f.players, &mut f.server, 1.4)
+    );
+    let _ = f.messages(1.4);
+    let index = ripple_index(".FootstepRippleTrigger");
+    f.session
+        .on_player_footstep_sound(2, 8.0, &f.players, &mut f.server, 1.5);
+    let messages = f.messages(1.5);
+    let mut recipients: Vec<_> = messages
+        .iter()
+        .filter_map(|(conn, bytes)| {
+            let (id, payload) = unpack(bytes).ok()?;
+            if id != message_id(SUBROUTINE_MESSAGE) {
+                return None;
+            }
+            let msg = SubroutineMessage::read(&mut NetworkReader::new(payload)).ok()?;
+            (msg.index == index).then_some(*conn)
+        })
+        .collect();
+    recipients.sort_unstable();
+    assert_eq!(recipients, vec![1, 3]);
+    f.session.set_role(
+        1,
+        role::CLASS_D,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        2.0,
+        &mut f.rng,
+    );
+    let _ = f.messages(2.0);
+    f.session
+        .on_player_footstep_sound(2, 8.0, &f.players, &mut f.server, 2.1);
+    assert!(f.rpcs(3, index, 2.1).is_empty());
+}
+
+#[test]
+fn recording_requires_consent_and_revocation_reaches_only_the_recorder() {
+    let Some(mut f) = fixture() else { return };
+    place(&mut f.session, 1, 0.0, 0);
+    place(&mut f.session, 2, 1.0, 32768);
+    f.update(1.0);
+    let _ = f.messages(1.0);
+    let recorder = ripple_index(".MimicryRecorder");
+    let victim_id = f.players.get(2).unwrap().player_id;
+    for now in [1.1, 1.9, 2.7] {
+        f.command(
+            1,
+            f.params.claw,
+            &claw_payload(0.0, &[(victim_id, 1.0)]),
+            now,
+        );
+    }
+    assert_eq!(f.session.role(2).unwrap().role, role::SPECTATOR);
+    assert!(f.rpcs(1, recorder, 2.7).is_empty());
+
+    f.session.set_role(
+        2,
+        role::CLASS_D,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        3.0,
+        &mut f.rng,
+    );
+    place(&mut f.session, 2, 1.0, 32768);
+    f.update(3.1);
+    assert!(f.session.on_vc_privacy(2, &[7], &f.players));
+    let _ = f.messages(3.1);
+    for now in [3.6, 4.4, 5.2] {
+        f.command(
+            1,
+            f.params.claw,
+            &claw_payload(0.0, &[(victim_id, 1.0)]),
+            now,
+        );
+    }
+    let grant = f.rpcs(1, recorder, 5.2);
+    assert_eq!(grant.len(), 1);
+    let mut reader = NetworkReader::new(&grant[0]);
+    assert!(!reader.read_bool().unwrap());
+    assert_eq!(read_player_id(&mut reader).unwrap(), victim_id);
+    assert_eq!(reader.remaining(), 0);
+    let mut payload = NetworkWriter::new();
+    write_player_id(&mut payload, victim_id);
+    f.command(1, recorder, payload.as_bytes(), 5.3);
+    let confirmation = f.rpcs(2, recorder, 5.3);
+    assert_eq!(confirmation.len(), 1);
+    assert!(f.session.on_vc_privacy(2, &[0], &f.players));
+    f.update(5.4);
+    let revoked = f.rpcs(1, recorder, 5.4);
+    assert_eq!(revoked.len(), 1);
+    let mut reader = NetworkReader::new(&revoked[0]);
+    assert!(reader.read_bool().unwrap());
+    assert_eq!(read_player_id(&mut reader).unwrap(), victim_id);
+    assert_eq!(reader.remaining(), 0);
+}
+
+#[test]
+fn mimic_point_is_replayed_to_late_join_and_removed_at_max_distance() {
+    let Some(mut f) = fixture() else { return };
+    place(&mut f.session, 1, 0.0, 0);
+    f.update(1.0);
+    let _ = f.messages(1.0);
+    let index = ripple_index(".MimicPointController");
+    f.command(1, index, &[], 1.1);
+    let placed = f.rpcs(1, index, 1.1);
+    assert_eq!(placed.len(), 1);
+    let mut reader = NetworkReader::new(&placed[0]);
+    assert_eq!(reader.read_u8().unwrap(), 25);
+    let point = RelativePosition::read(&mut reader).unwrap();
+    assert_eq!(reader.remaining(), 0);
+
+    f.server.on_connected(3, 1.2);
+    f.players
+        .on_add_player(&mut f.world, &mut f.server, 3, 1.2)
+        .unwrap()
+        .unwrap();
+    f.session.on_player_added(3);
+    f.ready.push((3, "ID_Offline_3".into()));
+    f.update(1.3);
+    let replay = f.rpcs(3, index, 1.3);
+    assert_eq!(replay.len(), 1);
+    let mut reader = NetworkReader::new(&replay[0]);
+    assert_eq!(reader.read_u8().unwrap(), 25);
+    assert_eq!(RelativePosition::read(&mut reader).unwrap(), point);
+    assert_eq!(reader.remaining(), 0);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/roles.json");
+    let roles: Vec<HumanRoleData> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let max = roles
+        .iter()
+        .find(|r| r.role == i32::from(role::SCP_939))
+        .unwrap()
+        .subroutines
+        .iter()
+        .find(|s| s.script.ends_with(".MimicPointController"))
+        .unwrap()
+        .fields["<MaxDistance>k__BackingField"]
+        .as_f64()
+        .expect("regenerate roles.json with Mimic Point distance") as f32;
+    place(&mut f.session, 1, max, 0);
+    f.update(2.0);
+    let removed = f.rpcs(1, index, 2.0);
+    assert_eq!(removed, vec![vec![27]]);
 }
 
 fn claw_payload(z: f32, targets: &[(i32, f32)]) -> Vec<u8> {
@@ -263,6 +827,104 @@ fn claw_damages_and_kills() {
         2.7,
     );
     assert_eq!(f.session.role(2).unwrap().role, role::SPECTATOR);
+}
+
+#[test]
+fn grounded_focus_jump_starts_lunge_before_following_fast_client_positions() {
+    let Some(mut f) = fixture() else {
+        assert_ne!(
+            std::env::var("SLRUSTED_STRICT_FIXTURES").as_deref(),
+            Ok("1"),
+            "missing SCP-939 fixtures"
+        );
+        return;
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/colliders.json");
+    assert!(
+        path.exists(),
+        "SCP-939 motor regression requires colliders.json"
+    );
+    let mut colliders = sl_physics::data::ColliderFile::load(&path).unwrap();
+    let layer = colliders
+        .layers
+        .iter()
+        .position(|name| name == "Default")
+        .unwrap();
+    colliders.prefabs.insert(
+        "test:lunge-floor".into(),
+        vec![
+            serde_json::from_value(serde_json::json!({
+                "layer": layer, "matrix": [1,0,0,0,0,1,0,0,0,0,1,0], "path": "floor",
+                "shape": "box", "center": [0.0, -0.5, 0.0], "size": [30.0, 1.0, 30.0]
+            }))
+            .unwrap(),
+        ],
+    );
+    let mut builder = sl_physics::data::WorldBuilder::new(&colliders);
+    assert!(
+        builder
+            .add_prefab(
+                "test:lunge-floor",
+                [0.0; 3],
+                sl_game::geometry::yaw_rotation(0.0),
+                0,
+                |_| 0
+            )
+            .unwrap()
+    );
+    f.session
+        .set_physics(builder.build_with_dynamics().unwrap(), &f.world);
+    let y = sl_game::spawnpoints::base_role(&f.roles, i32::from(role::SCP_939))
+        .unwrap()
+        .movement
+        .as_ref()
+        .unwrap()
+        .height
+        * 0.5;
+    assert!(f.session.teleport(1, [0.0, y, 0.0], &mut f.server, 0.6));
+    f.update(1.0);
+    let mut hold = NetworkWriter::new();
+    hold.write_bool(true);
+    f.command(1, f.params.focus_key, hold.as_bytes(), 1.01);
+    for frame in 1..=180 {
+        f.update(1.0 + f64::from(frame) / 60.0);
+    }
+    let _ = f.messages(4.0);
+    let mut packet = NetworkWriter::new();
+    SyncData {
+        movement_state: state::WALKING,
+        position: Some(f.session.waypoints.relative([0.0, y, 0.0])),
+        rotation: None,
+        custom: true,
+    }
+    .write(&mut packet);
+    assert!(f.session.on_fpc_from_client(1, packet.as_bytes()));
+    f.update(4.0 + 1.0 / 60.0);
+    let actions = f.rpcs(1, f.params.lunge, 4.0 + 1.0 / 60.0);
+    assert!(
+        !actions.is_empty(),
+        "grounded focus jump must announce the lunge"
+    );
+    let jumped = f.session.role(1).unwrap().position;
+    let mut follow = NetworkWriter::new();
+    SyncData {
+        movement_state: state::WALKING,
+        position: Some(f.session.waypoints.relative([
+            jumped[0],
+            jumped[1] + 0.04,
+            jumped[2] + 0.20,
+        ])),
+        rotation: None,
+        custom: false,
+    }
+    .write(&mut follow);
+    assert!(f.session.on_fpc_from_client(1, follow.as_bytes()));
+    f.update(4.0 + 2.0 / 60.0);
+    let moved = f.session.role(1).unwrap().position;
+    assert!(
+        moved[2] > jumped[2] + 0.05,
+        "lunge must follow the claimed forward move: {jumped:?} -> {moved:?}"
+    );
 }
 
 #[test]
@@ -359,6 +1021,117 @@ fn cloud_amnesias_a_player_inside() {
 }
 
 #[test]
+fn a_second_failed_cloud_does_not_orphan_the_first_network_identity() {
+    use sl_game::scp939::cloud_state;
+
+    let Some(mut f) = fixture() else { return };
+    let Some(asset) = f.session.scp939_cloud_asset_for_test() else {
+        return;
+    };
+    let mut held = NetworkWriter::new();
+    held.write_bool(true);
+    let mut released = NetworkWriter::new();
+    released.write_bool(false);
+    f.command(1, f.params.cloud, held.as_bytes(), 1.0);
+    f.command(1, f.params.cloud, released.as_bytes(), 1.1);
+    f.update(1.2);
+    assert_eq!(cloud_sync_vars(&f).unwrap().1, cloud_state::DESTROYED);
+    let old = f
+        .world
+        .objects()
+        .find(|(_, obj)| obj.asset_id == asset)
+        .unwrap()
+        .0;
+
+    let next = 1.3 + f.params.cloud_failed_cooldown;
+    assert!(next < 1.2 + f64::from(f.params.cloud_destroy_time));
+    f.command(1, f.params.cloud, held.as_bytes(), next);
+    assert_eq!(
+        f.world
+            .objects()
+            .filter(|(_, obj)| obj.asset_id == asset)
+            .count(),
+        2
+    );
+    f.session.set_role(
+        1,
+        role::CLASS_D,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        next + 0.1,
+        &mut f.rng,
+    );
+    f.update(next + 0.2);
+    assert!(
+        f.world.get(old).is_some(),
+        "the previous fade was cut short"
+    );
+    f.update(next + 1.0 + f64::from(f.params.cloud_destroy_time));
+    assert_eq!(
+        f.world
+            .objects()
+            .filter(|(_, obj)| obj.asset_id == asset)
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn damaging_the_cloud_owner_clears_the_attackers_amnesia() {
+    let Some(mut f) = fixture() else { return };
+    place(&mut f.session, 1, 0.0, 0);
+    place(&mut f.session, 2, 1.0, 32768);
+    f.update(1.0);
+    let mut hold = NetworkWriter::new();
+    hold.write_bool(true);
+    f.command(1, f.params.cloud, hold.as_bytes(), 1.1);
+    let mut now = 1.1;
+    for _ in 0..20 {
+        now += 0.1;
+        f.update(now);
+    }
+    let mut release = NetworkWriter::new();
+    release.write_bool(false);
+    f.command(1, f.params.cloud, release.as_bytes(), now + 0.1);
+    f.update(now + 0.2);
+    f.update(now + 0.3);
+    assert!(
+        f.session.effect_intensity(2, "AmnesiaVision") > 0,
+        "the cloud amnesiaed the attacker before the hit"
+    );
+
+    // `Scp939AmnesticCloudInstance.OnAnyPlayerDamaged`: the attacker is inside the cloud and
+    // damages the cloud's owner, so only that attacker's AmnesiaVision is disabled.
+    let attacker = sl_game::damage::Attacker {
+        net_id: f.players.get(2).unwrap().net_id,
+        player_id: f.players.get(2).unwrap().player_id,
+        nickname: "Victim".into(),
+        role: role::CLASS_D,
+        unit_name_id: 0,
+    };
+    let handler = sl_game::damage::DamageHandler::scp049(
+        attacker,
+        10.0,
+        sl_game::damage::scp049_attack::CARDIAC_ARREST,
+    );
+    f.session.deal_damage(
+        1,
+        handler,
+        Some(2),
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        now + 0.4,
+    );
+    assert_eq!(
+        f.session.effect_intensity(2, "AmnesiaVision"),
+        0,
+        "the attacker's amnesia was cleared by the hit"
+    );
+}
+
+#[test]
 fn cloud_places_itself_at_the_max_hold_and_syncs_the_normalized_hold_byte() {
     let Some(mut f) = fixture() else { return };
     place(&mut f.session, 1, 0.0, 0);
@@ -440,14 +1213,13 @@ fn changing_the_role_resets_scp939() {
 }
 
 #[test]
-fn damaged_effect_fires_on_a_shield_only_hit() {
+fn damaged_effect_is_absent_on_a_shield_only_hit() {
     let Some(mut f) = fixture() else { return };
     place(&mut f.session, 1, 0.0, 0);
     place(&mut f.session, 2, 5.0, 0);
     f.update(1.0);
     // The SCP-939 starts with a full hume shield. A 40-damage hit is absorbed entirely by the
-    // shield; the pre-damage shield matches ShieldOverHealth at full health, so the damaged
-    // effect fires (Scp939DamagedEffect.CheckDamagedConditions).
+    // shield; in 14.2.9 this fired Scp939DamagedEffect, which 15.0 removed from the role.
     let before = f.session.health(1).unwrap();
     assert!(before.hume_shield > 0.0, "the shield starts full");
     let attacker = sl_game::damage::Attacker {
@@ -455,6 +1227,7 @@ fn damaged_effect_fires_on_a_shield_only_hit() {
         player_id: f.players.get(2).unwrap().player_id,
         nickname: "Victim".into(),
         role: role::CLASS_D,
+        unit_name_id: 0,
     };
     let handler = sl_game::damage::DamageHandler::scp939(
         attacker,
@@ -477,10 +1250,14 @@ fn damaged_effect_fires_on_a_shield_only_hit() {
         "the shield absorbed the hit"
     );
     assert!(after.hume_shield < before.hume_shield);
+    // 15.0 removed `Scp939DamagedEffect` from the role (no such subroutine in
+    // roles.json), so no damaged-effect RPC exists anymore.
+    assert_eq!(
+        f.params.damaged, 0,
+        "15.0 has no Scp939DamagedEffect subroutine"
+    );
     let rpcs = f.rpcs(1, f.params.damaged, 4.0);
-    assert_eq!(rpcs.len(), 1, "the damaged RPC fires");
-    assert_eq!(rpcs[0].len(), 1);
-    assert!(rpcs[0][0] < 255, "Random.Range(0, 255)");
+    assert!(rpcs.is_empty(), "no damaged RPC in 15.0: {rpcs:?}");
 }
 
 #[test]

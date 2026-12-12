@@ -1,0 +1,47 @@
+name: Alpha 3 Linux package
+
+on:
+  push:
+    branches: ["feature/alpha3-gameplay-fixes"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-package:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: alpha3-linux-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo build --locked --release -p slrusted --jobs 2
+      - name: Verify source revision and package the public files
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/release/slrusted --version | grep -F "$GITHUB_SHA"
+          mkdir -p dist/package
+          cp target/release/slrusted dist/package/
+          cp tools/release/assets/{start-server.sh,slrusted.service,slrusted.example.toml,LICENSE-NOTICE.txt} dist/package/
+          cp CHANGELOG.md docs/alpha-install.md dist/package/
+          python -I -c 'import importlib.util,json,subprocess,pathlib; s=importlib.util.spec_from_file_location("package", "tools/release/package.py"); p=importlib.util.module_from_spec(s); s.loader.exec_module(p); m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--format-version","1"])); sid=next(x["id"] for x in m["packages"] if x["name"]=="slrusted"); p.stage_dependency_notices(pathlib.Path("dist/package"),m,sid)'
+          tar -C dist/package -czf dist/SLRusted-alpha3-linux-x86_64.tar.gz .
+          sha256sum dist/SLRusted-alpha3-linux-x86_64.tar.gz > dist/linux-SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alpha3-linux-${{ github.sha }}
+          path: |
+            dist/SLRusted-alpha3-linux-x86_64.tar.gz
+            dist/linux-SHA256.txt
+          if-no-files-found: error

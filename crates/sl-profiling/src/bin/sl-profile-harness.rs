@@ -4,10 +4,12 @@
 //!   sl-profile-harness [--out DIR] [--label NAME] [--warmup N] [--repeat N]
 //!                      [--raw] [--env K=V ...] -- <command> [args...]
 //!
-//! Each run is a fresh child process. Wall time covers spawn through wait.
-//! Child CPU time is polled from the OS at most every 200 microseconds; wait is
-//! wall minus the last CPU sample and is therefore accurate to that granularity.
-//! In-process spans (see `profiling_demo` and the server integration) are exact.
+//! Each run is a fresh child process. Wall time covers spawn through wait. Child
+//! CPU time is the aggregate of all process threads, polled from the OS at most
+//! every 200 microseconds and sampled once more after `try_wait`. In a
+//! multithreaded process, `wall - aggregate CPU` is not a wait measurement: it
+//! can be negative and is exported only as the explicitly named signed
+//! `wall_minus_cpu_ns`. Use in-process spans for per-thread wait estimates.
 
 use sl_profiling::clock;
 use sl_profiling::report::{json_string, metric_json};
@@ -21,7 +23,7 @@ use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CPU_POLL_INTERVAL: Duration = Duration::from_micros(200);
 const USAGE: &str = "usage: sl-profile-harness [--out DIR] [--label NAME] [--warmup N] \
@@ -137,12 +139,18 @@ fn parse_count(value: &OsString, option: &str) -> Result<usize, Box<dyn Error>> 
     })
 }
 
+/// Signed diagnostic only. Aggregate process CPU may exceed wall time when the
+/// child uses multiple threads, so this value must never be called "wait".
+fn wall_minus_cpu_ns(wall_ns: u64, cpu_ns: u64) -> i128 {
+    i128::from(wall_ns) - i128::from(cpu_ns)
+}
+
 #[derive(Clone, Debug)]
 struct RunSample {
     run: usize,
     wall_ns: u64,
     cpu_ns: Option<u64>,
-    wait_ns: Option<u64>,
+    wall_minus_cpu_ns: Option<i128>,
     exit_code: Option<i32>,
 }
 
@@ -153,7 +161,7 @@ fn run_once(options: &Options, run: usize) -> Result<RunSample, Box<dyn Error>> 
         command.env(key, value);
     }
 
-    let start = Instant::now();
+    let instant = std::time::Instant::now();
     let mut child = command.spawn()?;
     let pid = child.id();
     let mut last_cpu = clock::process_cpu_ns_by_pid(pid);
@@ -166,17 +174,17 @@ fn run_once(options: &Options, run: usize) -> Result<RunSample, Box<dyn Error>> 
             None => thread::sleep(CPU_POLL_INTERVAL),
         }
     };
-    let wall_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let wall_ns = u64::try_from(instant.elapsed().as_nanos()).unwrap_or(u64::MAX);
     // After try_wait the PID may already be gone on Linux. Windows still allows
     // OpenProcess while the stdlib Child owns the handle, so try once more there.
     let cpu_ns = clock::process_cpu_ns_by_pid(pid).or(last_cpu);
-    let wait_ns = cpu_ns.map(|cpu| wall_ns.saturating_sub(cpu));
+    let wall_minus_cpu_ns = cpu_ns.map(|cpu| wall_minus_cpu_ns(wall_ns, cpu));
     require_success(status, run)?;
     Ok(RunSample {
         run,
         wall_ns,
         cpu_ns,
-        wait_ns,
+        wall_minus_cpu_ns,
         exit_code: status.code(),
     })
 }
@@ -234,27 +242,32 @@ fn summary_csv(label: &str, metrics: &[(&str, Option<&MetricSummary>)]) -> Strin
 }
 
 fn runs_csv(runs: &[RunSample]) -> String {
-    let mut out = String::from("run,wall_ns,cpu_ns,wait_ns,exit_code\n");
+    let mut out = String::from("run,wall_ns,cpu_ns,wall_minus_cpu_ns,exit_code\n");
     for run in runs {
         let cpu = run
             .cpu_ns
             .map_or_else(String::new, |value| value.to_string());
-        let wait = run
-            .wait_ns
+        let difference = run
+            .wall_minus_cpu_ns
             .map_or_else(String::new, |value| value.to_string());
         let code = run
             .exit_code
             .map_or_else(|| "signal".to_owned(), |value| value.to_string());
-        let _ = writeln!(out, "{},{},{cpu},{wait},{code}", run.run, run.wall_ns);
+        let _ = writeln!(out, "{},{},{cpu},{difference},{code}", run.run, run.wall_ns);
     }
     out
 }
 
-fn report_json(options: &Options, runs: &[RunSample], wall: &MetricSummary) -> String {
+fn report_json(
+    options: &Options,
+    runs: &[RunSample],
+    wall: &MetricSummary,
+    cpu: Option<&MetricSummary>,
+) -> String {
     let mut out = String::with_capacity(2048 + runs.len() * 128);
     out.push('{');
     json_string(&mut out, "schema");
-    out.push_str(":\"sl-profile-harness/1\",");
+    out.push_str(":\"sl-profile-harness/2\",");
     json_string(&mut out, "label");
     out.push(':');
     json_string(&mut out, &options.label);
@@ -297,14 +310,23 @@ fn report_json(options: &Options, runs: &[RunSample], wall: &MetricSummary) -> S
     json_string(&mut out, "cpu_resolution_ns");
     match clock::cpu_clock_resolution_ns() {
         Some(resolution) => {
-            let _ = write!(out, ":{}}}", resolution);
+            let _ = write!(out, ":{},", resolution);
         }
-        None => out.push_str(":null}"),
+        None => out.push_str(":null,"),
     }
-    out.push(',');
+    json_string(&mut out, "cpu_scope");
+    out.push_str(":\"aggregate_process_threads\",");
     json_string(&mut out, "cpu_sampling");
-    out.push_str(":\"poll_at_most_200us_before_wait\",");
-    json_string(&mut out, "profiling_feature");
+    out.push_str(":\"poll_at_most_200us_then_final_sample_after_wait\"},");
+    json_string(&mut out, "wait");
+    out.push_str(":{");
+    json_string(&mut out, "measured");
+    out.push_str(":false,");
+    json_string(&mut out, "note");
+    out.push_str(":\"wall_minus_aggregate_cpu_is_not_a_wait_measurement\"},");
+    // This describes the harness process, not the benchmarked child: the
+    // harness cannot observe the child's compile-time features.
+    json_string(&mut out, "harness_profiling_feature");
     out.push_str(if sl_profiling::is_enabled() {
         ":true,"
     } else {
@@ -315,25 +337,12 @@ fn report_json(options: &Options, runs: &[RunSample], wall: &MetricSummary) -> S
     json_string(&mut out, "wall_ns");
     out.push(':');
     metric_json(&mut out, wall);
-    for (name, samples) in [
-        (
-            "cpu_ns",
-            runs.iter().filter_map(|run| run.cpu_ns).collect::<Vec<_>>(),
-        ),
-        (
-            "wait_ns",
-            runs.iter()
-                .filter_map(|run| run.wait_ns)
-                .collect::<Vec<_>>(),
-        ),
-    ] {
-        out.push(',');
-        json_string(&mut out, name);
-        out.push(':');
-        match metric_or_none(samples) {
-            Some(metric) => metric_json(&mut out, &metric),
-            None => out.push_str("null"),
-        }
+    out.push(',');
+    json_string(&mut out, "cpu_ns");
+    out.push(':');
+    match cpu {
+        Some(metric) => metric_json(&mut out, metric),
+        None => out.push_str("null"),
     }
     out.push_str("},");
     json_string(&mut out, "runs");
@@ -350,8 +359,8 @@ fn report_json(options: &Options, runs: &[RunSample], wall: &MetricSummary) -> S
                 run.run, run.wall_ns
             );
             push_optional_number(&mut out, run.cpu_ns);
-            out.push_str(",\"wait_ns\":");
-            push_optional_number(&mut out, run.wait_ns);
+            out.push_str(",\"wall_minus_cpu_ns\":");
+            push_optional_signed(&mut out, run.wall_minus_cpu_ns);
             match run.exit_code {
                 Some(code) => {
                     let _ = write!(out, ",\"exit_code\":{code}}}");
@@ -376,6 +385,15 @@ fn push_optional_number(out: &mut String, value: Option<u64>) {
     }
 }
 
+fn push_optional_signed(out: &mut String, value: Option<i128>) {
+    match value {
+        Some(value) => {
+            let _ = write!(out, "{value}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let options = parse_options()?;
     for run in 0..options.warmup {
@@ -389,22 +407,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let wall = metric_or_none(runs.iter().map(|run| run.wall_ns).collect())
         .ok_or_else(|| io::Error::other("no successful runs"))?;
     let cpu = metric_or_none(runs.iter().filter_map(|run| run.cpu_ns).collect());
-    let wait = metric_or_none(runs.iter().filter_map(|run| run.wait_ns).collect());
 
     fs::create_dir_all(&options.out)?;
     let file_label = safe_label(&options.label);
     let json_path = options.out.join(format!("{file_label}.json"));
     let csv_path = options.out.join(format!("{file_label}.csv"));
-    fs::write(&json_path, report_json(&options, &runs, &wall))?;
+    fs::write(
+        &json_path,
+        report_json(&options, &runs, &wall, cpu.as_ref()),
+    )?;
     fs::write(
         &csv_path,
         summary_csv(
             &options.label,
-            &[
-                ("wall_ns", Some(&wall)),
-                ("cpu_ns", cpu.as_ref()),
-                ("wait_ns", wait.as_ref()),
-            ],
+            &[("wall_ns", Some(&wall)), ("cpu_ns", cpu.as_ref())],
         ),
     )?;
     if options.raw {
@@ -435,6 +451,48 @@ mod tests {
     }
 
     #[test]
+    fn wall_minus_cpu_is_signed_and_not_named_wait() {
+        assert_eq!(wall_minus_cpu_ns(20, 10), 10);
+        assert_eq!(wall_minus_cpu_ns(10, 20), -10);
+        assert_eq!(wall_minus_cpu_ns(10, 10), 0);
+    }
+
+    #[test]
+    fn runs_csv_labels_the_signed_difference() {
+        let runs = [RunSample {
+            run: 1,
+            wall_ns: 10,
+            cpu_ns: Some(15),
+            wall_minus_cpu_ns: Some(-5),
+            exit_code: Some(0),
+        }];
+        let csv = runs_csv(&runs);
+        assert!(csv.starts_with("run,wall_ns,cpu_ns,wall_minus_cpu_ns,exit_code\n"));
+        assert!(csv.contains("1,10,15,-5,0"));
+        assert!(!csv.contains("wait_ns"));
+    }
+
+    #[test]
+    fn report_json_keeps_the_signed_difference_negative() {
+        let options = Options {
+            raw: true,
+            ..Options::default()
+        };
+        let runs = [RunSample {
+            run: 1,
+            wall_ns: 10,
+            cpu_ns: Some(15),
+            wall_minus_cpu_ns: Some(-5),
+            exit_code: Some(0),
+        }];
+        let wall = MetricSummary::from_samples(&mut [10]).unwrap();
+        let json = report_json(&options, &runs, &wall, None);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["runs"][0]["wall_minus_cpu_ns"], -5);
+        assert!(parsed["runs"][0].get("wait_ns").is_none());
+    }
+
+    #[test]
     fn report_json_has_valid_metadata_objects() {
         let options = Options {
             label: "check".to_owned(),
@@ -442,9 +500,18 @@ mod tests {
             ..Options::default()
         };
         let wall = MetricSummary::from_samples(&mut [10]).unwrap();
-        let json = report_json(&options, &[], &wall);
+        let json = report_json(&options, &[], &wall, None);
+        assert!(json.contains("\"schema\":\"sl-profile-harness/2\""));
         assert!(json.contains("\"label\":\"check\""));
         assert!(json.contains("\"env\":{}"));
         assert!(json.contains("\"runs\":null"));
+        assert!(json.contains("\"wait\":{\"measured\":false"));
+        assert!(json.contains("\"cpu_ns\":null"));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["schema"], "sl-profile-harness/2");
+        assert_eq!(parsed["wait"]["measured"], false);
+        assert!(parsed["summary"]["cpu_ns"].is_null());
+        assert!(parsed.get("profiling_feature").is_none());
+        assert!(parsed.get("harness_profiling_feature").is_some());
     }
 }

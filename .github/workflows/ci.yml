@@ -5,8 +5,14 @@ on:
     branches: [main, "feat/**", "fix/**", "integration/**"]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
   # No closed game assets are present in CI; data-dependent tests skip themselves.
   RUST_BACKTRACE: 1
 
@@ -17,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-2022]
     steps:
       - uses: actions/checkout@v4
 
@@ -38,39 +44,43 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ matrix.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ matrix.os }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
       - name: Format check
         id: fmt
-        run: cargo fmt --all --check
+        run: cargo fmt --all -- --check
 
       - name: Clippy (no warnings)
         id: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --jobs 2 -- -D warnings
 
       - name: Build release
         id: build
-        run: cargo build --release -p slrusted
+        run: cargo build --locked --release -p slrusted --jobs 2
+
+      - name: Smoke release version and source revision
+        id: smoke
+        run: python -I -c "import os,pathlib,subprocess; p=pathlib.Path('target/release')/('slrusted.exe' if os.name=='nt' else 'slrusted'); assert subprocess.check_output([p,'--version'],text=True).strip().endswith('('+os.environ['GITHUB_SHA']+')')"
 
       - name: Fuzz smoke (seeded decoder properties)
         id: fuzz
         env:
           PROPTEST_CASES: 256
-        run: cargo test -p sl-fuzz --test proptest_decoders
+        run: cargo test --locked --jobs 2 -p sl-fuzz --test proptest_decoders
 
       - name: Transport fuzz smoke (fragmented sessions)
         id: fuzz_transport
         env:
           PROPTEST_CASES: 64
-        run: cargo test -p litenet --test loopback fragmented_messages_survive_loss_reorder_and_duplicates -- --exact
+        run: cargo test --locked --jobs 2 -p litenet --test loopback fragmented_messages_survive_loss_reorder_and_duplicates -- --exact
 
       - name: Bot smoke (data-free unit tests)
         id: bot
-        run: cargo test -p sl-bot --lib
+        run: cargo test --locked --jobs 2 -p sl-bot --lib
 
       - name: Test (asset-dependent tests skip without data/)
         id: tests
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --locked --workspace --jobs 2 --no-fail-fast
 
       - name: Protocol audit tests (synthetic fixtures)
         id: audit_tests
@@ -106,6 +116,7 @@ jobs:
           FMT: ${{ steps.fmt.outcome }}
           CLIPPY: ${{ steps.clippy.outcome }}
           BUILD: ${{ steps.build.outcome }}
+          SMOKE: ${{ steps.smoke.outcome }}
           FUZZ: ${{ steps.fuzz.outcome }}
           FUZZ_TRANSPORT: ${{ steps.fuzz_transport.outcome }}
           BOT: ${{ steps.bot.outcome }}
@@ -117,7 +128,7 @@ jobs:
           COVERAGE_SCAN: ${{ steps.coverage_scan.outcome }}
           COVERAGE_REPORT: ${{ steps.coverage_report.outcome }}
           COVERAGE_GATE: ${{ steps.coverage_gate.outcome }}
-        run: python -I -c "import json,os,pathlib; p=pathlib.Path('target/ci'); p.mkdir(parents=True,exist_ok=True); (p/'checks.json').write_text(json.dumps({k:os.environ.get(k,'') for k in ('FMT','CLIPPY','BUILD','FUZZ','FUZZ_TRANSPORT','BOT','TESTS','AUDIT_TESTS','DIFF_TESTS','CLI_TESTS','RELEASE_TESTS','COVERAGE_SCAN','COVERAGE_REPORT','COVERAGE_GATE')},indent=2),encoding='utf-8')"
+        run: python -I -c "import json,os,pathlib; p=pathlib.Path('target/ci'); p.mkdir(parents=True,exist_ok=True); (p/'checks.json').write_text(json.dumps({k:os.environ.get(k,'') for k in ('FMT','CLIPPY','BUILD','SMOKE','FUZZ','FUZZ_TRANSPORT','BOT','TESTS','AUDIT_TESTS','DIFF_TESTS','CLI_TESTS','RELEASE_TESTS','COVERAGE_SCAN','COVERAGE_REPORT','COVERAGE_GATE')},indent=2),encoding='utf-8')"
 
       - name: Record toolchain version
         if: always()
@@ -134,7 +145,7 @@ jobs:
   # run the asset-dependent suites locally; it does not pretend to run them in CI.
   asset-tests-note:
     name: asset-dependent tests (local only)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - run: |
           echo "Asset-dependent tests (oracle maps, schema hashes, item templates) require"

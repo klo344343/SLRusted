@@ -58,17 +58,19 @@ fn extracted_workstation_activates_and_expires_with_native_distance() {
     assert!(stations.add(net_id, template, [0.0; 3], [0.0, 0.0, 0.0, 1.0]));
     let mut command = NetworkWriter::new();
     command.write_u32(net_id).write_u8(activation as u8);
-    assert!(stations.interact(&mut world, command.as_bytes(), collider.point, true));
+    assert!(stations.interact(&mut world, command.as_bytes(), collider.point, true, 10.0));
     assert_eq!(status(&world, template, net_id), 1); // PoweringUp
 
-    stations.update(&schema, &mut world, 1.01, &[]);
+    stations.update(&schema, &mut world, 10.9, &[]);
+    assert_eq!(status(&world, template, net_id), 1);
+    stations.update(&schema, &mut world, 11.01, &[]);
     assert_eq!(status(&world, template, net_id), 3); // Online
     assert!(stations.any_online_near([2.399, 0.0, 0.0]));
     assert!(!stations.any_online_near([2.4, 0.0, 0.0]));
 
-    stations.update(&schema, &mut world, 30.1, &[]);
+    stations.update(&schema, &mut world, 41.11, &[collider.point]);
     assert_eq!(status(&world, template, net_id), 2); // PoweringDown
-    stations.update(&schema, &mut world, 2.51, &[]);
+    stations.update(&schema, &mut world, 43.62, &[]);
     assert_eq!(status(&world, template, net_id), 0); // Offline
 }
 

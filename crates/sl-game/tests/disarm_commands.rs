@@ -130,7 +130,7 @@ fn fixture() -> Option<Fixture> {
     let ready = f.ready();
     f.session
         .update(&f.players, &mut f.world, &mut f.server, &ready, 0.0);
-    f.session.force_start(&mut f.world);
+    f.session.force_start(&mut f.world, 0.0);
     f.session
         .update(&f.players, &mut f.world, &mut f.server, &ready, 1.0);
     Some(f)

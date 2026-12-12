@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
-use sl_game::roles::{parse_role, role};
+use sl_game::roles::{is_flamingo, is_human, is_scp, parse_role, role};
 
 use crate::bot::{Bot, NetEvent};
 use crate::server::{ServerOptions, TestServer};
@@ -93,6 +93,10 @@ fn default_seed() -> i32 {
 
 fn default_timeout() -> f64 {
     180.0
+}
+
+fn is_assigned_playable_role(id: i8) -> bool {
+    is_human(id) || is_scp(id) || is_flamingo(id) || id == role::SCP_079
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -276,6 +280,18 @@ impl Runner {
                     Ok(())
                 } else {
                     Err(format!("role {role_name} not active"))
+                }
+            }
+            "wait_assigned_role" => {
+                let ok = self.wait_for_bot(step.bot, t(30.0), |b| {
+                    b.role
+                        .as_ref()
+                        .is_some_and(|r| is_assigned_playable_role(r.role))
+                })?;
+                if ok {
+                    Ok(())
+                } else {
+                    Err("no playable role was synced".into())
                 }
             }
             "tp" => {
@@ -1302,6 +1318,15 @@ pub fn run(scenario: &Scenario, data: &Path, binary: Option<PathBuf>) -> Report 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assigned_role_wait_accepts_playable_roles_but_not_spectators() {
+        assert!(is_assigned_playable_role(role::CLASS_D));
+        assert!(is_assigned_playable_role(role::SCP_939));
+        assert!(is_assigned_playable_role(role::SCP_079));
+        assert!(!is_assigned_playable_role(role::SPECTATOR));
+        assert!(!is_assigned_playable_role(role::NONE));
+    }
 
     #[test]
     fn waiting_for_one_bot_keeps_other_clients_alive_with_local_data() {

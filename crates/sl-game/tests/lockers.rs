@@ -3,6 +3,8 @@
 //! wall medkits opened by anyone, and what waits for a named door spawned when it opens. Needs
 //! the extracted data (skipped otherwise).
 
+mod locker_fixtures;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,7 +21,8 @@ use sl_game::roles::role;
 use sl_game::session::{Session, SessionConfig};
 use sl_game::spawnpoints::{HumanRoleData, RoleSpawnpoints};
 use sl_game::waypoints::Waypoints;
-use sl_mapgen::{DotNetRandom, MapGenData, MapGenerator};
+use sl_mapgen::pickups::LockerRef;
+use sl_mapgen::{DotNetRandom, MapGenData, MapGenerator, SpawnedStructure};
 use sl_net::world::World;
 use sl_net::{MirrorServer, ServerConfig};
 use sl_proto::Templates;
@@ -54,9 +57,10 @@ fn lockers_pedestals_and_door_spawns() {
         "world/identities.json",
         "world/mapgen.json",
         "world/locker_anim.json",
+        "world/roles.json",
+        "world/items.json",
     ];
-    if needed.iter().any(|p| !root.join(p).exists()) {
-        eprintln!("skipped: extracted data missing");
+    if !locker_fixtures::available(needed.map(|p| root.join(p)).iter().map(|p| p.as_path())) {
         return;
     }
     let schema = Arc::new(sl_proto::Schema::load(&root.join("schema/schema.json")).unwrap());
@@ -87,6 +91,7 @@ fn lockers_pedestals_and_door_spawns() {
         serde_json::from_str(&std::fs::read_to_string(root.join("world/roles.json")).unwrap())
             .unwrap();
     let mut rng = rand::thread_rng();
+    let ordinary_waypoints = Waypoints::from_net_ids(anchors.clone());
     let mut session = Session::new(
         SessionConfig::default(),
         schema.clone(),
@@ -116,7 +121,29 @@ fn lockers_pedestals_and_door_spawns() {
 
     // The distributors, as the server runs them.
     let mut dist_rng = DotNetRandom::new(7);
-    let structures = sl_mapgen::distribute_structures(&mapgen, &facility, &mut dist_rng).unwrap();
+    let mut structures =
+        sl_mapgen::distribute_structures(&mapgen, &facility, &mut dist_rng).unwrap();
+    let (template, ewl) = mapgen
+        .structures
+        .templates
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.prefab == "Experimental Weapon Locker")
+        .unwrap();
+    structures.retain(|s| s.template != template);
+    let ewl_index = structures.len();
+    for x in [1000.0, 1010.0] {
+        structures.push(SpawnedStructure {
+            template,
+            prefab: ewl.prefab.clone(),
+            asset_id: ewl.asset_id,
+            structure_type: ewl.structure_type,
+            position: [x, 100.0, 1000.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            spawnpoint: String::new(),
+            deferred_until_door: None,
+        });
+    }
     let contents = sl_mapgen::fill_lockers(
         &sl_mapgen::locker_instances(&mapgen, &facility, &structures),
         &available,
@@ -247,12 +274,16 @@ fn lockers_pedestals_and_door_spawns() {
     assert_eq!(denied, LockerInteraction::Denied);
     assert!(locked(&world, &templates, item));
     // A scientist keycard lacks ContainmentLevelTwo; the O5 card has everything.
+    let mut o5_serial = 0;
     for (card, opens) in [(item::KEYCARD_SCIENTIST, false), (item::KEYCARD_O5, true)] {
         let serial = session
             .inventories_mut()
             .unwrap()
             .give(1, card, 1, &players, &mut world, &mut server, 2.0)
             .unwrap();
+        if opens {
+            o5_serial = serial;
+        }
         select(&mut session, serial, &players, &mut world);
         session.inventories_mut().unwrap().take_outbox();
         let result = session.locker_interact(1, pedestal, 0, &mut world, &mut server, 3.0);
@@ -287,6 +318,9 @@ fn lockers_pedestals_and_door_spawns() {
         .panel_group(pedestal, 0)
         .expect("the pedestal chamber is animated");
     let closed_point = session.lockers().chamber_point(pedestal, 0).unwrap();
+    // The Animator's first update after `isOpen` changes still shows the source state (Unity's
+    // transition only starts on the next frame), so feed one real tick before the large step.
+    session.lockers_mut().update(1.0 / 120.0);
     session.lockers_mut().update(0.4);
     let progress = session
         .lockers()
@@ -300,12 +334,13 @@ fn lockers_pedestals_and_door_spawns() {
         "half-way progress {progress}"
     );
     let moving = session.lockers().chamber_point(pedestal, 0).unwrap();
+    // 15.0 pedestals: the interactable sits on the Door object at the hinge
+    // (`VerificationOffset` 0), so its point does not ride the swing the way the
+    // 14.2.9 Cube.001 point did; the flap's collision panel still advances with
+    // `progress` above. The riding case is asserted on the medkit below.
     assert!(
-        (0..3)
-            .map(|k| (moving[k] - closed_point[k]).powi(2))
-            .sum::<f32>()
-            > 1e-4,
-        "the interact point must ride the opening flap: {closed_point:?} -> {moving:?}"
+        (0..3).all(|k| (moving[k] - closed_point[k]).abs() < 1e-3),
+        "the pedestal hinge point stays put: {closed_point:?} -> {moving:?}"
     );
     session.lockers_mut().update(2.0);
     let progress = session
@@ -352,6 +387,7 @@ fn lockers_pedestals_and_door_spawns() {
     assert_eq!(session.lockers().opened(&world, pedestal), Some(0));
     assert!(!locked(&world, &templates, item));
     // Closing runs the clip back: the flap and its interact point return to the closed pose.
+    session.lockers_mut().update(1.0 / 120.0);
     session.lockers_mut().update(2.0);
     let progress = session
         .lockers()
@@ -369,6 +405,163 @@ fn lockers_pedestals_and_door_spawns() {
         "the interact point returned to {back:?}, closed pose {closed_point:?}"
     );
 
+    // Both items use overrides on the same PrecisionLockerChamber, not separate prefabs.
+    let mut item_types = Vec::new();
+    let dt = 1.0 / 120.0;
+    for (index, start) in [(ewl_index, 10.0), (ewl_index + 1, 20.0)] {
+        let id = session
+            .lockers()
+            .net_id(LockerRef::Structure(index))
+            .unwrap();
+        let at = session.lockers().chamber_point(id, 0).unwrap();
+        select(&mut session, 0, &players, &mut world);
+        session.teleport(1, at, &mut server, start);
+        assert_eq!(
+            session.locker_interact(1, id, 0, &mut world, &mut server, start),
+            LockerInteraction::Denied
+        );
+        select(&mut session, o5_serial, &players, &mut world);
+        assert!(session.lockers().chambers(id)[0].2.is_empty());
+        let first = session.locker_interact(1, id, 0, &mut world, &mut server, start + 0.1);
+        let LockerInteraction::Toggled {
+            open: true, spawn, ..
+        } = first
+        else {
+            panic!("{first:?}");
+        };
+        let [expected] = spawn.as_slice() else {
+            panic!("expected one item per EWL, got {spawn:?}");
+        };
+        item_types.push(expected.item_type);
+        let ids = session.lockers().chambers(id)[0].2.clone();
+        assert_eq!(ids.len(), 1);
+        let view = session
+            .pickup_views(&world)
+            .into_iter()
+            .find(|p| p.net_id == ids[0])
+            .unwrap();
+        assert_eq!(view.item_type, expected.item_type);
+        assert_eq!(view.position, expected.position);
+        assert!(!view.locked);
+        let chamber = &ewl.locker.as_ref().unwrap().chambers[0];
+        let spawnpoint = &chamber
+            .spawnpoint_overrides
+            .iter()
+            .find(|o| o.items.contains(&view.item_type))
+            .unwrap()
+            .spawnpoint;
+        let origin = world.get(id).unwrap().position;
+        assert_eq!(
+            view.position,
+            std::array::from_fn(|i| origin[i] + spawnpoint.local_position[i])
+        );
+        let object = world.get(view.net_id).unwrap();
+        let spawn_waypoint = object
+            .components
+            .iter()
+            .find_map(|component| {
+                let list = component.state().lists.first()?;
+                (list.items().len() >= 11).then(|| list.items()[1][0])
+            })
+            .expect("pickup spawn physics snapshot");
+        assert_eq!(
+            spawn_waypoint,
+            ordinary_waypoints.relative(view.position).waypoint,
+            "the pickup spawns using the ordinary waypoint before the locker assignment"
+        );
+        let ordinary = session
+            .pickup_views(&world)
+            .into_iter()
+            .find(|p| p.net_id != view.net_id)
+            .expect("an ordinary pickup");
+        let advance = |session: &mut Session,
+                       world: &mut World,
+                       server: &mut MirrorServer,
+                       first: usize,
+                       last: usize,
+                       at: f64| {
+            for frame in first..=last {
+                let now = at + frame as f64 * dt;
+                session.update_with_simulation(&players, world, server, &[], now, now, dt);
+            }
+        };
+        let closed_door = session.lockers().pickup_waypoint_pose(id, 0).unwrap();
+        let closed_item = sl_physics::math::Affine::from_pose(
+            view.position,
+            world.get(view.net_id).unwrap().rotation,
+        );
+        advance(&mut session, &mut world, &mut server, 1, 96, start + 0.1);
+        let still_door = session.lockers().pickup_waypoint_pose(id, 0).unwrap();
+        let still_item = world.get(view.net_id).unwrap();
+        assert_eq!(
+            still_door, closed_door,
+            "Oracle: central door is stationary at 0.8 s"
+        );
+        assert_eq!(
+            still_item.position, view.position,
+            "pickup is stationary before the central door moves"
+        );
+        assert_eq!(
+            sl_physics::math::Affine::from_pose(still_item.position, still_item.rotation),
+            closed_item,
+            "pickup rotation is stationary before the central door moves"
+        );
+        advance(&mut session, &mut world, &mut server, 97, 150, start + 0.1);
+        let moving_door = session.lockers().pickup_waypoint_pose(id, 0).unwrap();
+        let moving_item = world.get(view.net_id).unwrap();
+        let expected_item = moving_door
+            .then(&closed_door.inverse().unwrap())
+            .then(&closed_item);
+        assert_ne!(
+            moving_door, closed_door,
+            "Oracle: central door has moved by 1.25 s"
+        );
+        for i in 0..3 {
+            assert!(
+                (moving_item.position[i] - expected_item.0[i][3]).abs() < 0.002,
+                "pickup must retain its position relative to the door"
+            );
+        }
+        let expected_rotation = sl_physics::math::q_from_affine(&expected_item);
+        let dot = moving_item
+            .rotation
+            .iter()
+            .zip(expected_rotation)
+            .map(|(a, b)| a * b)
+            .sum::<f32>()
+            .abs();
+        assert!(
+            dot > 0.99999,
+            "pickup must retain its rotation relative to the door: {dot}"
+        );
+        assert_eq!(
+            world.get(ordinary.net_id).unwrap().position,
+            ordinary.position
+        );
+        assert_eq!(
+            session.locker_interact(1, id, 0, &mut world, &mut server, start + 0.6),
+            LockerInteraction::Ignored
+        );
+        advance(&mut session, &mut world, &mut server, 151, 394, start + 0.1);
+        let settled = world.get(view.net_id).unwrap().position;
+        advance(&mut session, &mut world, &mut server, 395, 395, start + 0.1);
+        assert_eq!(world.get(view.net_id).unwrap().position, settled);
+        for (offset, open) in [(3.4, false), (6.7, true)] {
+            let now = start + offset;
+            let point = session.lockers().chamber_point(id, 0).unwrap();
+            session.teleport(1, point, &mut server, now);
+            let toggled = session.locker_interact(1, id, 0, &mut world, &mut server, now);
+            assert!(
+                matches!(toggled, LockerInteraction::Toggled { open: state, unlock, spawn, .. } if state == open && unlock.is_empty() && spawn.is_empty())
+            );
+            assert_eq!(session.lockers().opened(&world, id), Some(u16::from(open)));
+            assert_eq!(session.lockers().chambers(id)[0].2, ids);
+            advance(&mut session, &mut world, &mut server, 1, 391, now);
+        }
+    }
+    item_types.sort_unstable();
+    assert_eq!(item_types, [item::PARTICLE_DISRUPTOR, item::JAILBIRD]);
+
     // A chamber without permissions (a wall medkit's door) opens with an empty hand.
     let (medkit, chamber) = lockers
         .iter()
@@ -383,11 +576,20 @@ fn lockers_pedestals_and_door_spawns() {
         .expect("a chamber anyone can open");
     select(&mut session, 0, &players, &mut world);
     let at = session.lockers().chamber_point(medkit, chamber).unwrap();
-    session.teleport(1, at, &mut server, 11.0);
-    let opened = session.locker_interact(1, medkit, chamber, &mut world, &mut server, 11.0);
+    session.teleport(1, at, &mut server, 31.0);
+    let opened = session.locker_interact(1, medkit, chamber, &mut world, &mut server, 31.0);
     assert!(
         matches!(opened, LockerInteraction::Toggled { open: true, .. }),
         "{opened:?}"
+    );
+    // The medkit's interact point (`Cube.001`, offset from the hinge) rides the
+    // opening flap instead of staying at the authored closed pose.
+    session.lockers_mut().update(1.0 / 120.0);
+    session.lockers_mut().update(0.4);
+    let riding = session.lockers().chamber_point(medkit, chamber).unwrap();
+    assert!(
+        (0..3).map(|k| (riding[k] - at[k]).powi(2)).sum::<f32>() > 1e-4,
+        "the medkit interact point must ride the opening flap: {at:?} -> {riding:?}"
     );
 
     // Opening every named door spawns everything that waited for one.
@@ -402,7 +604,7 @@ fn lockers_pedestals_and_door_spawns() {
             &mut session,
             &mut world,
             &mut server,
-            12.0,
+            32.0,
         );
         spawned += s.pickups + s.structures;
     }

@@ -142,6 +142,13 @@ fn interaction_target_state_reads_the_door_for_requester_specific_permissions() 
     );
     let mut doors = Doors::new(schema);
     doors.add(id, template, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+    // Extracted door templates can start open; HashMap iteration does not select a fixed one.
+    doors.set_open(&mut world, id, true);
+    assert_eq!(
+        doors.interaction_target_state(&world, &command(id, 0)),
+        Some(true)
+    );
+    doors.set_open(&mut world, id, false);
     assert_eq!(
         doors.interaction_target_state(&world, &command(id, 0)),
         Some(false)

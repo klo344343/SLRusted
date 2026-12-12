@@ -16,8 +16,8 @@ use crate::token::{Token, TokenError};
 #[derive(Clone, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct BadgeToken {
-    pub badge_text: String,
-    pub badge_color: String,
+    pub badge_text: Option<String>,
+    pub badge_color: Option<String>,
     /// `BadgeType`: 0 patreon, 1 staff, 2 management, 3 hidden-by-default.
     pub badge_type: i32,
     pub staff: bool,
@@ -42,8 +42,8 @@ impl Default for BadgeToken {
     fn default() -> Self {
         let epoch = DateTime::<chrono::Utc>::UNIX_EPOCH.fixed_offset();
         Self {
-            badge_text: String::new(),
-            badge_color: String::new(),
+            badge_text: None,
+            badge_color: None,
             badge_type: 0,
             staff: false,
             remote_admin: false,
@@ -117,8 +117,7 @@ impl BadgeToken {
         if self.user_id != hashed {
             return Err(BadgeError::UserId);
         }
-        let decoded = crate::token::base64_utf8(&self.nickname).unwrap_or_default();
-        if decoded != nickname {
+        if crate::token::base64_utf8(&self.nickname).as_deref() != Some(nickname) {
             return Err(BadgeError::Nickname);
         }
         Ok(())
@@ -126,8 +125,8 @@ impl BadgeToken {
 
     /// Whether the token carries a badge at all (`BadgeText`/`BadgeColor` not "(none)").
     pub fn has_badge(&self) -> bool {
-        (!self.badge_text.is_empty() && self.badge_text != "(none)")
-            || (!self.badge_color.is_empty() && self.badge_color != "(none)")
+        self.badge_text.as_deref().is_some_and(|s| s != "(none)")
+            || self.badge_color.as_deref().is_some_and(|s| s != "(none)")
     }
 }
 
@@ -207,8 +206,8 @@ mod tests {
 
     fn token() -> BadgeToken {
         BadgeToken {
-            badge_text: "Northwood Staff".into(),
-            badge_color: "red".into(),
+            badge_text: Some("Northwood Staff".into()),
+            badge_color: Some("red".into()),
             badge_type: 1,
             staff: true,
             serial: "serial-1".into(),
@@ -239,6 +238,12 @@ mod tests {
         );
         assert_eq!(
             t.check_against_auth("serial-1", "76561198000000000@steam$salt", "Other"),
+            Err(BadgeError::Nickname)
+        );
+        let mut malformed = t;
+        malformed.nickname = "%%%".into();
+        assert_eq!(
+            malformed.check_against_auth("serial-1", "76561198000000000@steam$salt", ""),
             Err(BadgeError::Nickname)
         );
     }
@@ -325,10 +330,18 @@ mod tests {
     fn has_badge_matches_the_none_checks() {
         let mut t = token();
         assert!(t.has_badge());
-        t.badge_text = "(none)".into();
-        t.badge_color = "(none)".into();
+        t.badge_text = Some("(none)".into());
+        t.badge_color = Some("(none)".into());
         assert!(!t.has_badge());
-        t.badge_color = "red".into();
+        t.badge_color = Some("red".into());
         assert!(t.has_badge());
+        t.badge_text = Some(String::new());
+        t.badge_color = None;
+        assert!(t.has_badge());
+        t.badge_text = None;
+        assert!(!t.has_badge());
+        let json = serde_json::to_string(&t).unwrap();
+        let decoded: BadgeToken = serde_json::from_str(&json).unwrap();
+        assert!(!decoded.has_badge());
     }
 }

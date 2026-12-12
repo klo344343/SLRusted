@@ -60,6 +60,9 @@ pub enum Event {
     /// The override set back to `None` or `Disabled`: `EnableElevators` and
     /// `ServerDisableDecontamination` (`DeconReset`, the effect lifted in the zone).
     Reset,
+    /// A phase boundary was crossed (15.0): the session sends the phase's
+    /// `DecontaminationAnnouncementMessage` and the elapsed-time message.
+    PhaseAdvanced { index: usize, elapsed: f32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +141,12 @@ impl Decontamination {
         })
     }
 
+    /// Client-side gas hook follows the replicated override, independently of
+    /// the damage coroutine and the local announcement audio.
+    pub fn gas_enabled(&self) -> bool {
+        self.status == Status::Forced
+    }
+
     pub fn status(&self) -> Status {
         self.status
     }
@@ -180,8 +189,8 @@ impl Decontamination {
     /// This is the watchdog form of [`Self::start`] used by the per-frame update.
     pub fn ensure_started(
         &mut self,
-        schema: &Schema,
-        world: &mut World,
+        _schema: &Schema,
+        _world: &mut World,
         now: f64,
         round_started: bool,
     ) {
@@ -193,19 +202,19 @@ impl Decontamination {
             return;
         }
         // NetworkTime.time is never 0 on a running server; keep the "unset" marker apart.
+        // 15.0 removed the RoundStartTime/_timeOffset SyncVars: the elapsed clock
+        // is internal and synchronised with DecontaminationElapsedMessage instead.
         self.round_start = now.max(f64::MIN_POSITIVE);
-        self.set_var(schema, world, "RoundStartTime", json!(self.round_start));
     }
 
     /// `TimeOffset` setter: give a newly adjusted clock one second before its next announcement.
-    pub fn set_time_offset(&mut self, schema: &Schema, world: &mut World, value: f32, now: f64) {
+    pub fn set_time_offset(&mut self, _schema: &Schema, _world: &mut World, value: f32, now: f64) {
         if !value.is_finite() {
             return;
         }
         self.time_offset = value;
         self.just_joined_cooldown = 9.0;
         self.last_update = Some(now);
-        self.set_var(schema, world, "_timeOffset", json!(value));
     }
 
     /// The `DecontaminationOverride` setter.
@@ -279,6 +288,10 @@ impl Decontamination {
         if phase.function == function::OPEN_CHECKPOINTS {
             events.push(Event::Evacuate);
         }
+        events.push(Event::PhaseAdvanced {
+            index: self.next_phase,
+            elapsed: elapsed as f32,
+        });
         if self.next_phase == self.phases.len() - 1 {
             self.stop_updating = true;
         } else {

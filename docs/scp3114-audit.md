@@ -139,7 +139,7 @@ the skeleton; SCP teammates see through the disguise (`_teammateProgressMultipli
   `PlayerRolesUtils.AttackMask` (Default, Door, Glass); `IDestructible` hits damage
   windows/doors; enemy players collected, **primary target** = max `GetDot`
   (camera-local position shrunk by radius·0.5 / height·0.5), ties → closest.
-- Damage: `Scp3114DamageHandler(owner, 20, Slap)`. Kill → hume shield +175 (capped).
+- Damage: `Scp3114DamageHandler(owner, 15, Slap)`. Any hit → hume shield +25 (capped); a kill adds the kill event.
 - RPC: empty when triggered, else `AttackResult` byte (None 0, AttackedObject 1,
   AttackedPlayer 2, KilledPlayer 6). Clients play the hitmarker themselves.
 

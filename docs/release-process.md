@@ -1,88 +1,45 @@
 # Release process
 
-SLRusted releases are built and packaged **locally** by the owner. Nothing is published
-automatically, and no binary or closed game file is uploaded anywhere by the tooling.
+## Published Alpha 3 baseline
 
-## What a release contains
+The existing `alpha3-pre` tag is immutable for this documentation update. The published commit, assets, sizes, binary hashes and validation scope are recorded in [Alpha 3 validation](alpha3-validation.md). Do not rebuild or replace the published artifacts just to change documentation. Do not change `main` or previous tags without explicit owner approval.
 
-- The `slrusted` release binary for one OS/architecture.
-- `README.md`, `AGENTS.md`, license, and the operational docs (`release-process.md`,
-  `resource-limits.md`, `observability.md`).
-- `BUILD-INFO.txt`: package version, source Git commit and source timestamp, build method,
-  OS/arch, Rust version, and the binary's SHA-256.
-- `REQUIRED-LOCAL-FILES.txt`: the list of files the user must generate locally from their own
-  game copy (schema, identities, mapgen, colliders, items, roles, elevators). These are **not**
-  shipped.
-- `CHANGELOG.md` when present.
-- A `.sha256` checksum file next to the archive.
+## Validate a future candidate
 
-## What a release never contains
-
-- Anything under `data/` (the network schema, extracted assets, item templates, oracle dumps).
-- The Central Server master key or any cached token key (`schema.json` carries the master key;
-  `data/cache/central_token_key.json` is the cached key).
-- Local configuration (`slrusted.toml`) or the Remote Admin app folder (`AppData/`).
-
-The packaging script stages only an explicit file list, rejects forbidden paths and names,
-rejects symbolic links, and scans staged text files for PEM private keys. It does not prove
-the contents or provenance of an arbitrary binary supplied with `--skip-build`.
-
-## Build and package
+Use a clean checkout, the pinned Rust compiler and existing Cargo target for each platform. Keep private game data outside Git. Record actual commands, SHA, OS, fixture coverage and skipped tests; only rerun affected checks during development, then select an explicit release gate.
 
 ```sh
-# From the repository root, on a clean checkout of the commit you want to release:
-python -I tools/release/package.py            # builds release, then packages into dist/
-python -I tools/release/package.py --skip-build   # reuse an explicitly unverified binary
-python -I tools/release/tests/test_package.py     # synthetic packaging regression tests
+cargo fmt --all -- --check
+git diff --check
+cargo clippy --locked --workspace --all-targets --jobs 2 -- -D warnings
+cargo test --locked --workspace --jobs 2
+python -I tools/release/tests/test_package.py
+cargo build --locked --release -p slrusted --jobs 2
 ```
 
-The script refuses a dirty working tree, a changed HEAD, output under a `data` directory, and
-overwriting an existing archive or checksum. The default path builds with `cargo --locked`.
-`--skip-build` records `existing_binary_unverified`: the recorded commit describes the clean
-source tree, and does **not** prove which source produced the reused binary. A clean Cargo
-build is stronger evidence, but the binary does not carry a verifiable source attestation.
+Use `SLRUSTED_TEST_DATA` and `SLRUSTED_STRICT_FIXTURES=1` for the tests that support them. Run relevant private scenarios offline on each platform and original-client QA separately; do not claim skipped fixtures as passed. Exercise clean shutdown; inspect Linux ELF and dependencies using `file`, `readelf` and `ldd`. An untested platform must be identified in the release notes.
 
-Archive entries use a fixed order, permissions and timestamp from `SOURCE_DATE_EPOCH`, or
-the Git commit timestamp when that variable is absent. Given identical staged file bytes,
-binary, source metadata, Python and compression library, repeated runs produce the same ZIP
-and checksum in separate output directories. This is archive reproducibility; it does not
-establish that independently compiled Rust binaries or different OS checkouts are identical.
-On 2026-11-27, two local runs using the same reused binary produced byte-identical archives;
-that binary's source provenance and independent compilation reproducibility were not verified.
+## Packaging tools: existing contract vs Alpha 3
 
-## Cross-platform builds
+The checked-in Python tools build native archives with `SLRusted-v{version}-{os}-x86_64` filenames and a rich per-platform manifest (`archive`, `binary`, `build_method`, compiler, source date). `verify.py` also checks a fixed internal root and allowlist. The published Alpha 3 uses `SLRusted-alpha3-...` names, compact `binary_sha256`, a Windows named root and Linux root-level contents with no internal manifest. The old verifier is not directly compatible. This is a known tooling gap; do not imply it has been resolved or edit the release manifest by hand to hide it.
 
-The CI matrix (`.github/workflows/ci.yml`) is configured to build and test on `ubuntu-latest` and
-`windows-latest` with the pinned toolchain (`rust-toolchain.toml`). It runs `cargo fmt --check`,
-`cargo clippy -D warnings`, `cargo build --release -p slrusted` and `cargo test --workspace`.
-Asset-dependent tests **skip** in CI because the closed assets are never present; they are run
-locally by the owner (see below). CI tests the packaging logic with invented files and uploads
-the toolchain version and synthetic reports; it does not upload the packaged server binary.
+For **the published Alpha 3**, compare the two archive SHA-256 values with the trusted `SHA256SUMS.txt`, compare internal binary hashes with the aggregate manifest and check the executable version locally. The source snapshot's four hashes were independently checked and match. See [installation](alpha-install.md).
 
-To produce both platform archives, run the packaging script on each OS (or in each CI runner
-as a manual, owner-triggered step). The script names archives
-`slrusted-<version>-<os>-<arch>-<commit12>.zip`.
+For future packages made using the checked-in Python tool contract (not the published Alpha 3 layout), run on the relevant native platform:
 
-## Asset-dependent tests (local only)
+```sh
+python -I tools/release/package.py --out dist
+python -I tools/release/verify.py smoke dist/ARCHIVE dist/PLATFORM.json --data /path/to/private/data
+```
 
-These need `data/` generated from your own game copy and are **not** run in CI:
+Replace `ARCHIVE` and `PLATFORM.json` with the actual produced filenames. `--skip-build` marks reused output as unverified. For matching full-format manifests and archives, collect the two platforms in a clean staging directory and combine with the actual workspace version and full Git SHA:
 
-- `mirror-proto` schema hash cross-checks (`data/schema/schema.json`).
-- `sl-mapgen` oracle map / structure / pickup / hazard comparisons (`data/oracle*/`).
-- `sl-world` item template comparison, `sl-proto` template serialization (`data/oracle-spawns/`).
-- `sl-game` facility, spawn, hitbox and physics comparisons.
+```sh
+python -I tools/release/verify.py combine dist --version VERSION --commit COMMIT_SHA
+```
 
-Generate the data per the README ("Generating local data"), then `cargo test --workspace`.
-If a test reports stale data, regenerate the named file with the extractor and re-run.
+`VERSION` and `COMMIT_SHA` are placeholders. The output is `release-manifest.json` and `SHA256SUMS.txt`. Do not reuse the previous Alpha's version or hash. Normalized archives alone do not guarantee reproducible binaries.
 
-## Linux note
+## Publish only with owner permission
 
-The Linux CI job has not been executed in the verification worktree. Any test that requires a
-local Northwood component (e.g. the real-game LiteNetLib interop harness, which needs the
-game's DLLs via dotnet) is optional and skips when that component is absent; CI does not
-fake its success. The interop harness can be exercised locally when the owner's harness is built.
-
-## Publishing
-
-The owner reviews `dist/`, verifies the checksum and `BUILD-INFO.txt`, and publishes manually.
-The tooling never pushes, uploads, or creates a release on its own.
+Review the exact branch, dirty files and asset contents; exclude RARs, original game files, keys, caches, private fixtures, operator configuration, plugin builds and QA logs. Keep required license notices. Preserve Git SHA, archive and binary hashes, platform-specific validation and known issues. Push only the authorized branch and explicitly approved tag, use a prerelease and retain repository visibility. Do not silently merge to `main`. Verify the downloaded uploaded assets against the approved local hashes. A hash is integrity metadata, not a signature or proof of compilation from a source commit.

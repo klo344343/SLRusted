@@ -21,8 +21,7 @@ use rand::Rng;
 use sl_admin::{AdminData, AdminPaths};
 use sl_auth::auth::random_string;
 use sl_auth::central::{
-    CentralConfig, REFRESH_INTERVAL, TokenKey, parse_public_key_response,
-    select_and_fetch_token_key,
+    CentralConfig, REFRESH_INTERVAL, TokenKey, select_and_fetch_cached_token_key,
 };
 use sl_auth::preauth::{
     BanDetails, Decision, Preauth, PreauthConfig, Preauthenticated, ServerView,
@@ -31,7 +30,7 @@ use sl_config::Config;
 use sl_console::{Console, ConsoleColor, Logger, OutputCode, ServerArgs};
 use sl_game::admin::{self, Ctx, Handlers, NextRoundAction, Requests, Sender, ServerRoles};
 use sl_game::auth::{AuthSettings, Authentication, ConnectionInfo, FIXED_DELTA_TIME};
-use sl_game::collision::build_collisions;
+use sl_game::collision::build_collisions_with_executor;
 use sl_game::damage::Ragdolls;
 use sl_game::distribution::{Distribution, door_names};
 use sl_game::doors::{Doors, Interactor};
@@ -49,27 +48,40 @@ use sl_game::spawnpoints::{HumanRoleData, RoleSpawnpoints};
 use sl_game::waypoints::Waypoints;
 use sl_mapgen::{MapGenData, MapGenerator};
 use sl_metrics::{Metrics, Probe};
-use sl_net::driver::{NetDriver, NetHandler, RequestAnswer};
+#[cfg(not(feature = "network-thread-experiment"))]
+use sl_net::driver::NetDriver;
+use sl_net::driver::{NetHandler, RequestAnswer};
 use sl_net::server::RELIABLE;
+#[cfg(feature = "network-thread-experiment")]
+use sl_net::thread_transport::ThreadNetDriver as NetDriver;
 use sl_net::world::World;
 use sl_net::{ConnectionId, MirrorServer, ServerConfig, ServerEvent};
 use sl_physics::data::ColliderFile;
+use sl_physics::dynamics::PhysicsExecutor;
 use sl_proto::{Schema, Templates};
 
+mod central_listing;
+mod monitor_telemetry;
 mod slforge;
+mod tick_runtime;
+mod tps;
 
 const SEED_MESSAGE: &str = "MapGeneration.SeedSynchronizer+SeedMessage";
 const ROUND_RESTART_MESSAGE: &str = "RoundRestarting.RoundRestartMessage";
-// RoundRestartType.FastRestart has no fields after the type byte.
-const FAST_RESTART: u8 = 1;
-/// `RoundRestartType.FullRestart`.
-const FULL_RESTART: u8 = 0;
-/// `RoundRestartType.RedirectRestart`.
+/// `RoundRestartType.RegularRestart`: only the type byte follows.
+const REGULAR_RESTART: u8 = 0;
+/// `RoundRestartType.ServerRebootRestart`: a delay byte follows.
+const SERVER_REBOOT_RESTART: u8 = 1;
+/// `RoundRestartType.RedirectRestart`: a u16 port and a delay byte follow.
 const REDIRECT_RESTART: u8 = 2;
-/// `RoundRestart.ChangeLevel`: redirected players reconnect after 0.1 s.
-const REDIRECT_DELAY: f32 = 0.1;
-/// `full_restart_rejoin_time`: seconds clients wait before rejoining a restarted server.
+/// `full_restart_rejoin_time`: seconds clients wait before rejoining a restarted server
+/// (`RoundRestart` sends `_bootupTime ?? 25f` with the reboot restart message).
 const FULL_RESTART_REJOIN_TIME: f32 = 25.0;
+
+/// `RoundRestartMessage.WriteSelf`: reconnect delay as one ceiling byte in [0, 255].
+fn restart_delay_byte(delay: f32) -> u8 {
+    delay.clamp(0.0, 255.0).ceil() as u8
+}
 /// `ServerLogs.AppendLog` writes queued entries every 100 ms.
 const SERVER_LOGS_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 /// `CustomNetworkManager.FastRestartDelay`.
@@ -77,7 +89,8 @@ const FAST_RESTART_DELAY: f64 = 3.2;
 /// Keep transport and preauthentication responsive while idle without spinning at the game rate.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
-/// Config mtimes are stat'ed at 10 Hz. The reload debounce still governs reload latency.
+/// Config file stamps (mtime + size) are sampled at 10 Hz. The debounce still governs reload
+/// latency, and the reload verifies the bytes around the read.
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// `ServerStatic.ProcessServerArgs` arguments followed by a separate value.
 const OFFICIAL_ARGS_WITH_VALUE: [&str; 4] =
@@ -185,10 +198,12 @@ fn load_collisions(
     facility: sl_mapgen::Facility,
     owners: HashMap<(usize, String), u32>,
     duplicate_owners: sl_game::collision::DuplicateOwners,
+    source_owners: sl_game::collision::SourceOwners,
     structures: Vec<sl_mapgen::SpawnedStructure>,
     chambers: Vec<(u32, String)>,
     door_panels: sl_game::collision::DoorPanelMap,
     locker_panels: Vec<sl_game::lockers::LockerPanel>,
+    physics_executor: Option<PhysicsExecutor>,
 ) -> Option<mpsc::Receiver<CollisionWorld>> {
     if !path.exists() {
         log("no world/colliders.json: walls do not block sight (re-run tools/asset-extract)");
@@ -214,11 +229,17 @@ fn load_collisions(
             chambers: &chambers,
             door_panels: Some(&door_panels),
             duplicate_owners: Some(&duplicate_owners),
+            source_owners: Some(&source_owners),
             locker_panels: Some(&locker_panels),
             chopper: chopper.as_ref(),
         };
         let built = ColliderFile::load(&path).and_then(|data| {
-            let (mut physics, missing) = build_collisions(&data, &facility, &owners, extras)?;
+            if !data.has_pit_killer_metadata() {
+                log("WARNING: world/colliders.json lacks PitKiller metadata; lethal pit zones are unavailable. Regenerate it with tools/asset-extract/extract.py ... colliders");
+            }
+            let (mut physics, missing) = build_collisions_with_executor(
+                &data, &facility, &owners, extras, physics_executor.as_ref(),
+            )?;
             let walls =
                 sl_game::collision::detect_connector_walls(&data, &facility, &owners, &mut physics);
             Ok::<_, sl_physics::data::DataError>((physics, missing, walls, data))
@@ -262,7 +283,7 @@ type LoadedConfig = (
 );
 
 /// The configuration file, then command line overrides. Returns the TOML base (with the
-/// --flag overrides applied), the path, the sections it contains (they win over
+/// --flag overrides applied), the path, the fields it contains (they win over
 /// `config_gameplay.txt`) and the overrides themselves (re-applied after the game overlay,
 /// so the command line always wins).
 fn load_config() -> Result<LoadedConfig, Box<dyn Error>> {
@@ -301,7 +322,7 @@ fn load_config() -> Result<LoadedConfig, Box<dyn Error>> {
     }
     let (mut config, created) = Config::load_or_create(&path)?;
     let sections = std::fs::read_to_string(&path)
-        .map(|text| Config::sections(&text))
+        .map(|text| Config::keys(&text))
         .unwrap_or_default();
     if created {
         log(format!(
@@ -412,43 +433,43 @@ fn effective_gameplay_values(
         (
             "player_list_title",
             c.lobby.player_list_title.clone(),
-            Some("lobby"),
+            Some("lobby.player_list_title"),
             Some("--title"),
         ),
         (
             "max_players",
             c.network.slots.to_string(),
-            Some("network"),
+            Some("network.slots"),
             Some("--slots"),
         ),
         (
             "server_tickrate",
             c.network.tickrate.to_string(),
-            Some("network"),
+            Some("network.tickrate"),
             Some("--tickrate"),
         ),
         (
             "friendly_fire",
             c.gameplay.friendly_fire.to_string(),
-            Some("gameplay"),
+            Some("gameplay.friendly_fire"),
             None,
         ),
         (
             "lobby_waiting_time",
             c.lobby.waiting_time.to_string(),
-            Some("lobby"),
+            Some("lobby.waiting_time"),
             None,
         ),
         (
             "auto_round_restart_time",
             c.gameplay.auto_round_restart_time.to_string(),
-            Some("gameplay"),
+            Some("gameplay.auto_round_restart_time"),
             None,
         ),
         (
             "map_seed",
             c.world.seed.to_string(),
-            Some("world"),
+            Some("world.seed"),
             Some("--seed"),
         ),
     ];
@@ -719,6 +740,7 @@ fn apply_config_reload(
     next.network.bind = config.network.bind;
     next.network.port = config.network.port;
     next.network.online = config.network.online;
+    next.central_server = config.central_server.clone();
     next.world.data = config.world.data.clone();
     next.slforge = config.slforge.clone();
     next.admin.app_folder = config.admin.app_folder.clone();
@@ -777,6 +799,13 @@ fn apply_config_reload(
     // Authentication settings (not the online mode or the key: those need a restart).
     auth.settings.timeout = next.authentication.timeout;
     auth.settings.use_global_bans = next.authentication.use_global_bans;
+    auth.settings.global_mutes_voicechat = next.authentication.global_mutes_voicechat;
+    auth.settings.global_mutes_intercom = next.authentication.global_mutes_intercom;
+    auth.settings.hide_patreon_badges_by_default =
+        next.authentication.hide_patreon_badges_by_default;
+    auth.settings.hide_staff_badges_by_default = next.authentication.hide_staff_badges_by_default;
+    auth.settings.hide_management_badges_by_default =
+        next.authentication.hide_management_badges_by_default;
     auth.settings.enforce_same_ip = next.authentication.enforce_same_ip;
     auth.settings.skip_enforcement_for_local = next.authentication.skip_enforcement_for_local;
     auth.settings.allow_same_account = next.authentication.same_account_joining;
@@ -838,7 +867,7 @@ fn apply_config_reload(
     server_info.gameplay_config = load_gameplay_yaml(config_sources.gameplay.as_deref());
     server_info.effective_gameplay = effective_gameplay_values(
         &candidate.settings,
-        &candidate.toml_sections,
+        &candidate.toml_keys,
         config_sources,
         cli_overrides,
     );
@@ -847,6 +876,7 @@ fn apply_config_reload(
     server_info.query_port_shift = candidate.settings.query.port_shift;
     server_info.bans = admin::BanSettings {
         ip_banning: next.admin.ip_banning,
+        gban_ban_ip: next.admin.gban_ban_ip,
         broadcast_kicks: next.admin.broadcast_kicks,
         broadcast_kick_text: next.admin.broadcast_kick_text.clone(),
         broadcast_kick_duration: next.admin.broadcast_kick_duration,
@@ -1063,6 +1093,7 @@ fn log(text: impl AsRef<str>) {
 }
 
 fn log_color(text: impl AsRef<str>, color: ConsoleColor) {
+    monitor_telemetry::note_log(text.as_ref());
     match LOGGER.get() {
         Some(logger) => logger.log(text.as_ref(), color),
         None => println!("{}", text.as_ref()),
@@ -1206,6 +1237,7 @@ impl NetHandler for Frame<'_> {
 /// The send tick's view: only the entity states (no connection requests arrive here).
 struct SendFrame<'a> {
     world: &'a mut World,
+    runtime: Option<&'a mut tick_runtime::TickRuntime>,
 }
 
 impl NetHandler for SendFrame<'_> {
@@ -1223,18 +1255,22 @@ impl NetHandler for SendFrame<'_> {
     }
 
     fn entity_states_packed(&mut self, conn: ConnectionId, now: f64, emit: &mut dyn FnMut(&[u8])) {
-        self.world.entity_states_packed(conn, now, emit);
+        let executor = self
+            .runtime
+            .as_deref_mut()
+            .map(|runtime| runtime as &mut dyn sl_net::world::EntityStateExecutor);
+        self.world
+            .entity_states_packed_with(conn, now, executor, emit);
     }
 }
 
 /// Where the last verified `publickey.php` response is kept between runs.
 const KEY_CACHE: &str = "cache/central_token_key.json";
+const CENTRAL_SERVERS_CACHE: &str = "cache/CentralServers";
 
 /// The cached token key, verified with the master key again (a tampered cache is ignored).
 fn load_cached_key(data: &std::path::Path, master_pem: &str) -> Option<TokenKey> {
-    let body = std::fs::read_to_string(data.join(KEY_CACHE)).ok()?;
-    let master = sl_crypto::PublicKey::from_pem(master_pem).ok()?;
-    parse_public_key_response(&body, &master).ok()
+    sl_auth::central::load_cached_token_key(&data.join(KEY_CACHE), master_pem)
 }
 
 /// Fetches the token key off the game loop: right away, then every `REFRESH_INTERVAL` like
@@ -1246,6 +1282,7 @@ fn spawn_key_refresh(
     master_pem: String,
     data: PathBuf,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    refresh: mpsc::Receiver<()>,
 ) -> mpsc::Receiver<TokenKey> {
     use std::sync::atomic::Ordering;
     let (tx, rx) = mpsc::channel();
@@ -1256,7 +1293,11 @@ fn spawn_key_refresh(
             let mut failures: u32 = 0;
             loop {
                 let mut central = CentralConfig::default();
-                match select_and_fetch_token_key(&mut central, &master_pem) {
+                match select_and_fetch_cached_token_key(
+                    &mut central,
+                    &master_pem,
+                    &data.join(CENTRAL_SERVERS_CACHE),
+                ) {
                     Ok(key) => {
                         failures = 0;
                         log(format!(
@@ -1267,7 +1308,10 @@ fn spawn_key_refresh(
                         if let Some(dir) = path.parent() {
                             let _ = std::fs::create_dir_all(dir);
                         }
-                        if let Err(e) = std::fs::write(&path, &key.response) {
+                        let temporary = path.with_extension("tmp");
+                        if let Err(e) = std::fs::write(&temporary, &key.response)
+                            .and_then(|()| std::fs::rename(&temporary, &path))
+                        {
                             log(format!("could not cache the token key: {e}"));
                         }
                         if tx.send(key).is_err() {
@@ -1291,14 +1335,39 @@ fn spawn_key_refresh(
                     if shutdown.load(Ordering::Relaxed) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(200).min(deadline - Instant::now()));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    match refresh.recv_timeout(Duration::from_millis(200).min(remaining)) {
+                        Ok(()) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => (),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
                 }
             }
         });
     rx
 }
 
+#[cfg(feature = "profiling")]
+#[global_allocator]
+static PROFILE_ALLOCATOR: sl_profiling::CountingAllocator = sl_profiling::CountingAllocator;
+
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("SLRUSTED_GIT_COMMIT"),
+    ")"
+);
+
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!("slrusted {VERSION}");
+        return;
+    }
+    #[cfg(feature = "profiling")]
+    sl_profiling::mark_counting_allocator_installed();
     if let Err(e) = run() {
         eprintln!("slrusted: {e}");
         std::process::exit(1);
@@ -1376,6 +1445,7 @@ fn build_round(
     server: &mut MirrorServer,
     seed: i32,
     now: f64,
+    physics_executor: Option<&PhysicsExecutor>,
 ) -> Result<RoundScene, Box<dyn Error>> {
     let scene_config = scene_config(config);
     let scene = spawn_scene_objects(schema, &templates.scene, &scene_config, world, server, now)?;
@@ -1383,7 +1453,15 @@ fn build_round(
 
     // The facility: the client generates the same rooms from the seed; the server spawns their
     // networked objects and the room connectors.
-    let facility = MapGenerator::new(mapgen)?.generate(seed);
+    let holiday = match config.gameplay.active_holiday {
+        1 => sl_mapgen::Holiday::Christmas,
+        2 => sl_mapgen::Holiday::Halloween,
+        3 => sl_mapgen::Holiday::AprilFools,
+        _ => sl_mapgen::Holiday::None,
+    };
+    let facility = MapGenerator::new(mapgen)?
+        .with_holiday(holiday)
+        .generate(seed);
     for warning in &facility.warnings {
         log(format!("map generation: {warning}"));
     }
@@ -1403,6 +1481,7 @@ fn build_round(
     // (prefab instance, identity path) -> every spawn of that identity; a prefab can hold two
     // same-named siblings (the surface gates' two `BlastDoor`s), which `owners` collapses.
     let mut duplicate_owners: sl_game::collision::DuplicateOwners = HashMap::new();
+    let mut source_owners = sl_game::collision::SourceOwners::new();
     // net id -> identity path, for the pocket teleport trigger lookup.
     let mut facility_object_paths: HashMap<u32, String> = HashMap::new();
     let mut elevators = match ElevatorData::load(&config.world.data.join("world/elevators.json")) {
@@ -1417,6 +1496,9 @@ fn build_round(
         let has_waypoint = o.template.net_id_waypoint;
         let position = o.world_position;
         let net_id = world.spawn(server, o.object, None, now);
+        if let Some(source) = o.source_key {
+            source_owners.insert((o.instance, source), net_id);
+        }
         facility_objects.push((
             net_id,
             o.template.clone(),
@@ -1495,6 +1577,11 @@ fn build_round(
     let roles: Vec<HumanRoleData> = serde_json::from_str(&std::fs::read_to_string(
         config.world.data.join("world/roles.json"),
     )?)?;
+    if !sl_game::spawnpoints::has_flamingo_relocation_metadata(&roles) {
+        log(
+            "WARNING: world/roles.json lacks SCP-1507 relocation metadata; special footsteps and SCP-939 ripples are unavailable for affected roles. Regenerate it with tools/asset-extract/extract.py ... roles",
+        );
+    }
     let spawnpoints = RoleSpawnpoints::new(&roles, &facility, &mut rand::thread_rng());
     let round_start = templates
         .scene
@@ -1816,6 +1903,35 @@ fn build_round(
         Some(p) => session.set_scp939(p),
         None => log("roles.json has no SCP-939 cloud instance: re-run tools/asset-extract (roles)"),
     }
+    // SCP-953 (15.0): disguise registry + role params. Missing disguises.json
+    // leaves the role unspawnable rather than guessing registry indices.
+    let scp953_disguises: Vec<sl_game::scp953::DisguiseData> = {
+        let path = config.world.data.join("world/disguises.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| serde_json::from_value(v.get("disguises")?.clone()).ok())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    };
+    match sl_game::scp953::Scp953Params::from_roles(&roles, scp953_disguises) {
+        Some(p) => {
+            session.set_scp953(p);
+            if let Err(e) =
+                session.load_scp953_rig(&config.world.data.join("world/grapple-rig-v2.json"))
+            {
+                log(format!(
+                    "SCP-953 terminal physics unavailable: {e}. Run tools/asset-extract/grapple_rig.py"
+                ));
+            }
+        }
+        None => log("roles.json/disguises.json have no SCP-953 data: re-run tools/asset-extract"),
+    }
+    match sl_game::chaoscar::ChaosCarParams::from_roles(&roles) {
+        Some(p) => session.set_chaoscar(p),
+        None => log("roles.json has no DrivableChaosCar data: re-run tools/asset-extract (roles)"),
+    }
     if let Some(t) = templates
         .prefabs
         .values()
@@ -1904,10 +2020,12 @@ fn build_round(
         facility,
         owners,
         duplicate_owners,
+        source_owners,
         structure_colliders,
         session.elevators().chamber_prefabs(),
         collision_panels,
         locker_panel_list,
+        physics_executor.cloned(),
     );
     Ok(RoundScene {
         players,
@@ -1951,6 +2069,14 @@ fn pocket_teleport_triggers(
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    #[cfg(unix)]
+    let shutdown_signal = {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            signal_hook::flag::register(signal, Arc::clone(&flag))?;
+        }
+        flag
+    };
     // ServerStatic.ProcessServerArgs: what LocalAdmin passes (-console, -port, -appdatapath...).
     let server_args = ServerArgs::parse(std::env::args())?;
     let mut console = Console::from_args(&server_args)?;
@@ -1965,7 +2091,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }));
     }
-    let (mut toml_base, toml_path, toml_sections, cli_overrides) = load_config()?;
+    let (mut toml_base, toml_path, toml_keys, cli_overrides) = load_config()?;
     let app_folder_source = configure_app_folder(
         &mut toml_base,
         &toml_path,
@@ -1978,11 +2104,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     if let Some(path) = &server_args.app_data_path {
         config.admin.app_folder = PathBuf::from(path);
     }
-    log(format!("slrusted {}", env!("CARGO_PKG_VERSION")));
+    log(format!("slrusted {VERSION}"));
     log(format!(
         "app folder: {} (source: {app_folder_source:?})",
         config.admin.app_folder.display()
     ));
+
+    sl_config::ensure_hoster_policy(&config.admin.app_folder, std::path::Path::new("."))?;
 
     // GameCore.ConfigFile: config/<port>/config_gameplay.txt under the TOML settings, and
     // config_sharing.txt for the administrative files. -configpath overrides the per-port
@@ -2009,7 +2137,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     ) {
         Ok((path, created)) => {
             if created {
-                log(format!("created {} from ConfigTemplates", path.display()));
+                log(format!("created {}", path.display()));
             }
             Some(path)
         }
@@ -2034,7 +2162,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut game_settings = sl_config::reload::load_candidate_with(
         &config_sources,
         &toml_base,
-        &toml_sections,
+        &toml_keys,
         &config.admin.app_folder,
         config.network.port,
         config_folder.as_deref(),
@@ -2058,16 +2186,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     game_settings.settings.config = config.clone();
     let effective_gameplay = effective_gameplay_values(
         &game_settings.settings,
-        &game_settings.toml_sections,
+        &game_settings.toml_keys,
         &config_sources,
         &cli_overrides,
     );
     report_effective_gameplay(&effective_gameplay);
-    if !game_settings.toml_sections.is_empty() {
-        let mut sections: Vec<_> = game_settings.toml_sections.iter().collect();
-        sections.sort_unstable();
+    if !game_settings.toml_keys.is_empty() {
+        let mut keys: Vec<_> = game_settings.toml_keys.iter().collect();
+        keys.sort_unstable();
         log(format!(
-            "TOML sections {sections:?} take priority over corresponding game config settings"
+            "Explicit TOML settings {keys:?} take priority over corresponding game config settings"
         ));
     }
     let sharing = game_settings.sharing.clone();
@@ -2094,6 +2222,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut token_key = None;
     let mut key_updates = None;
+    let (refresh_key, refresh_request) = mpsc::sync_channel(1);
     if config.network.online {
         let master = schema
             .central_master_key_pem
@@ -2107,15 +2236,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                 ));
                 token_key = Some(key.key);
             }
-            None => {
-                log("no cached Central Server key; players can authenticate once it is downloaded")
-            }
+            None => log("no cached Central Server key for online authentication"),
         }
-        key_updates = Some(spawn_key_refresh(
-            master,
-            config.world.data.clone(),
-            shutdown.clone(),
-        ));
+        if config.central_server.refresh_keys {
+            key_updates = Some(spawn_key_refresh(
+                master,
+                config.world.data.clone(),
+                shutdown.clone(),
+                refresh_request,
+            ));
+        }
     } else {
         log("offline mode: players are not authenticated");
     }
@@ -2130,15 +2260,33 @@ fn run() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     let mut driver = NetDriver::bind(bind, TransportConfig::default(), server_config)?;
-    let mut slforge = slforge::Runtime::start(&config.slforge, &mut driver.mirror);
+    let mut slforge = match sl_config::slforge::Installation::prepare(
+        &config.admin.app_folder,
+        config.network.port,
+        &config.slforge,
+        &game_settings.toml_keys,
+    ) {
+        Ok(installation) => slforge::Runtime::start(
+            &installation.settings,
+            installation.scopes,
+            &mut driver.mirror,
+        ),
+        Err(error) => {
+            log(format!("SLForge initialization failed: {error}"));
+            None
+        }
+    };
     for id in schema.game_message_ids() {
         driver.mirror.register(id);
     }
 
     // Local performance measurement and metrics export (off by default).
     let metrics = Arc::new(Metrics::default());
+    metrics
+        .network_transport_thread
+        .set(u64::from(cfg!(feature = "network-thread-experiment")));
     metrics.set_enabled(config.metrics.enabled);
-    driver.udp.host.set_metrics(metrics.clone());
+    driver.set_transport_metrics(metrics.clone())?;
     driver.mirror.set_metrics(metrics.clone());
     let mut metrics_endpoint = None;
     if !config.metrics.prometheus_bind.is_empty() {
@@ -2153,9 +2301,73 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     let _ = metrics_endpoint;
     let mut last_metrics_report = Instant::now();
+    let mut replication_tick = sl_net::server::SendTickStats::default().tick;
 
     let mapgen = MapGenData::load(config.world.data.join("world/mapgen.json"))?;
     let mut world = World::new();
+    let runtime_owner = sl_dependencies::OwnerToken::new();
+    #[allow(unused_mut)]
+    let mut capacity = sl_scheduler::CpuCapacity::detect_with_limitations();
+    #[cfg(feature = "network-thread-experiment")]
+    {
+        capacity.capacity = capacity
+            .capacity
+            .after_reserving(0, 1)
+            .ok_or("network thread requires one reserved CPU slot")?;
+        log("experimental network thread reserves one CPU slot");
+    }
+    let (physics_executor, rapier_reserved_cores) =
+        tick_runtime::start_rapier(config.runtime, capacity.capacity)?;
+    let adaptive_physics = physics_executor.as_ref().is_some_and(|executor| {
+        matches!(
+            executor.mode(),
+            sl_physics::dynamics::PhysicsMode::Parallel { .. }
+        )
+    });
+    if let Some(executor) = &physics_executor {
+        log(format!(
+            "Rapier requested {} workers, executor {:?}, {rapier_reserved_cores} permanently reserved CPU slots, phase sharing {}",
+            config.runtime.rapier_workers,
+            executor.mode(),
+            config.runtime.phase_aware_cpu,
+        ));
+    }
+    let mut tick_runtime = match tick_runtime::TickRuntime::start(
+        config.runtime,
+        config.network.tickrate,
+        rapier_reserved_cores,
+        capacity,
+        slforge::command_graph_accesses,
+    ) {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            log(format!(
+                "worker runtime unavailable, using sequential preparation: {err}"
+            ));
+            None
+        }
+    };
+    if let Some(runtime) = &mut tick_runtime {
+        runtime.set_compute_phase(
+            physics_executor
+                .as_ref()
+                .and_then(PhysicsExecutor::compute_phase)
+                .cloned(),
+        );
+        log(runtime.report());
+    }
+    let rapier_executor_workers = physics_executor
+        .as_ref()
+        .map_or(1, |executor| executor.mode().workers());
+    let mut monitor_telemetry = monitor_telemetry::MonitorTelemetry::start(
+        &config,
+        rapier_reserved_cores,
+        rapier_executor_workers,
+        physics_executor
+            .as_ref()
+            .and_then(PhysicsExecutor::compute_phase)
+            .cloned(),
+    );
     let mut assets = RoundAssets::load(&config.world.data)?;
     let now = driver.now();
     let RoundScene {
@@ -2174,6 +2386,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         &mut driver.mirror,
         seed,
         now,
+        physics_executor.as_ref(),
     )?;
     let monotonic_now = Instant::now();
     let mut idle = IdleMode::new(
@@ -2236,7 +2449,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut server_info = admin::ServerInfo {
         started: Instant::now(),
         tickrate: config.network.tickrate,
-        tps: f64::from(config.network.tickrate),
+        tps: 0.0,
         port: config.network.port,
         seed,
         online: config.network.online,
@@ -2250,6 +2463,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         crypto_debug: config.authentication.enable_crypto_debug,
         bans: admin::BanSettings {
             ip_banning: config.admin.ip_banning,
+            gban_ban_ip: config.admin.gban_ban_ip,
             broadcast_kicks: config.admin.broadcast_kicks,
             broadcast_kick_text: config.admin.broadcast_kick_text.clone(),
             broadcast_kick_duration: config.admin.broadcast_kick_duration,
@@ -2283,12 +2497,20 @@ fn run() -> Result<(), Box<dyn Error>> {
         online_mode: config.network.online,
         timeout: config.authentication.timeout,
         use_global_bans: config.authentication.use_global_bans,
+        global_mutes_voicechat: config.authentication.global_mutes_voicechat,
+        global_mutes_intercom: config.authentication.global_mutes_intercom,
+        hide_patreon_badges_by_default: config.authentication.hide_patreon_badges_by_default,
+        hide_staff_badges_by_default: config.authentication.hide_staff_badges_by_default,
+        hide_management_badges_by_default: config.authentication.hide_management_badges_by_default,
         enforce_same_ip: config.authentication.enforce_same_ip,
         skip_enforcement_for_local: config.authentication.skip_enforcement_for_local,
         allow_same_account: config.authentication.same_account_joining,
         ..Default::default()
     };
     let mut auth = Authentication::new(auth_settings, token_key.clone());
+    let mut listing = central_listing::Registration::start(&config)?;
+    let mut listing_failed = false;
+    auth.report_to_central = listing.is_some();
     auth.metrics = Some(metrics.clone());
     let mut preauth = Preauth::new(
         preauth_config(&config, game_settings.settings.preauth()),
@@ -2310,7 +2532,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut config_watcher = sl_config::reload::Watcher::new(sl_config::reload::DEBOUNCE);
     let mut config_poll =
         sl_config::reload::PollGate::after_initial_poll(CONFIG_POLL_INTERVAL, Instant::now());
-    let mut config_mtimes = sl_config::reload::mtimes(&watched_paths);
+    let mut config_stamps = sl_config::reload::stamps(&watched_paths);
     let mut pending_reload: Option<sl_config::reload::Candidate> = None;
 
     // Names for the log: what clients send that is not handled yet.
@@ -2336,6 +2558,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut restart_at = None;
     let mut fixed_time = now;
     let mut last_tick = Instant::now();
+    let mut measured_tps = tps::TickRate::default();
     let mut last_gameplay_simulation_time = 0.0;
     log(format!(
         "listening on UDP {} ({} slots, tickrate {})",
@@ -2385,6 +2608,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     loop {
         let frame_start = Instant::now();
+        server_info.tps = measured_tps.rate(frame_start);
         #[cfg(feature = "profiling")]
         let _profile_frame = sl_profiling::begin(frame_scope);
         if let Some(rx) = &key_updates {
@@ -2392,6 +2616,101 @@ fn run() -> Result<(), Box<dyn Error>> {
                 preauth.central_key = Some(key.key.clone());
                 auth.token_key = Some(key.key);
             }
+        }
+        if let Some(listing) = listing.as_mut() {
+            if let Some(reply) = listing.poll() {
+                let effects = match reply {
+                    Ok(reply) => reply.effects,
+                    Err(error) => sl_auth::authenticator::ResponseEffects {
+                        error: Some(error.to_string()),
+                        ..Default::default()
+                    },
+                };
+                let failed = effects.error.is_some();
+                if failed && !listing_failed {
+                    log("Central Server listing update rejected or unavailable");
+                }
+                listing_failed = failed;
+                if let Some(challenge) = effects.verification {
+                    preauth.verification = Some(challenge);
+                }
+                if auth.settings.verified != effects.verified {
+                    auth.settings.verified = effects.verified;
+                    preauth.config.verified = effects.verified;
+                    admin_data.permissions.set_verified(effects.verified);
+                    players.override_password_enabled = admin_data.permissions.override_enabled();
+                    let now = driver.now();
+                    let mut ctx = admin_ctx!(now);
+                    for &conn in &join_order {
+                        admin::roles::refresh_permissions(&mut ctx, conn, false);
+                    }
+                }
+                for message in effects.messages {
+                    log(format!("Central Server: {message}"));
+                }
+                let now = driver.now();
+                for conn in players.connections() {
+                    if let Some(rejected) = effects
+                        .auth_rejected
+                        .iter()
+                        .find(|rejected| auth.user_id(conn) == Some(rejected.id.as_str()))
+                    {
+                        let reason = rejected.reason.as_deref().unwrap_or("<ERROR>");
+                        auth.console(&mut driver.mirror, conn, reason, "red", now);
+                        auth.kick(&players, &world, &mut driver.mirror, conn, reason, now);
+                    }
+                }
+                for action in effects.actions {
+                    match action.as_str() {
+                        "Restart" => {
+                            requests.next_round = Some(NextRoundAction::Restart);
+                            requests.restart_round = true;
+                        }
+                        "RoundRestart" => requests.restart_round = true,
+                        "RefreshKey" => {
+                            let _ = refresh_key.try_send(());
+                        }
+                        _ => (),
+                    }
+                }
+            }
+            listing.tick(frame_start, config.network.slots, || {
+                use sl_auth::{
+                    authenticator::{ListingInfo, PlayersList},
+                    preauth::Geoblocking,
+                };
+                const GEO_NONE: u8 = 0;
+                const GEO_WHITELIST: u8 = 1;
+                const GEO_BLACKLIST: u8 = 2;
+                let players_list = PlayersList {
+                    objects: players
+                        .connections()
+                        .into_iter()
+                        .filter(|&conn| conn > 0)
+                        .filter_map(|conn| auth.user_id(conn).map(str::to_owned))
+                        .collect(),
+                };
+                let info = ListingInfo {
+                    game_version: schema.game_version.clone().unwrap_or_default(),
+                    title: server_info.server_name.clone(),
+                    pastebin: config.central_server.pastebin.clone(),
+                    private_beta: false,
+                    staff_ra: admin_data.permissions.staff_access(),
+                    friendly_fire: config.gameplay.friendly_fire,
+                    geoblocking: match &preauth.config.geoblocking {
+                        Geoblocking::None => GEO_NONE,
+                        Geoblocking::Whitelist(_) => GEO_WHITELIST,
+                        Geoblocking::Blacklist(_) => GEO_BLACKLIST,
+                    },
+                    modded: true,
+                    transparently_modded: false,
+                    whitelist: admin_data.whitelist.enabled,
+                    access_restriction: false,
+                    contact_address: central_listing::contact_address(&config).to_owned(),
+                    enforce_same_ip: config.authentication.enforce_same_ip,
+                };
+                (players_list, info)
+            });
         }
 
         server_info.idle = idle.active();
@@ -2403,17 +2722,29 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let trimmed = line.trim();
                 let handled = if trimmed.starts_with("slforge") {
                     if let Some(sf) = slforge.as_mut() {
+                        let _owner_scope = match tick_runtime
+                            .as_ref()
+                            .map(|runtime| runtime.plugin_command_scope(&runtime_owner))
+                            .transpose()
+                        {
+                            Ok(scope) => scope,
+                            Err(err) => {
+                                log(format!("SLForge command refused by the owner scope: {err}"));
+                                continue;
+                            }
+                        };
+                        #[cfg(feature = "profiling")]
+                        let _plugin_span =
+                            sl_profiling::begin(sl_profiling::scopes::PLUGIN_DISPATCH);
                         let now = driver.now();
-                        sf.enter_game_api(
+                        sf.command_with_game_api(
+                            trimmed,
                             &mut session,
                             &mut world,
                             &mut driver.mirror,
                             &players,
                             now,
-                        );
-                        let handled = sf.command(trimmed);
-                        sf.exit_game_api();
-                        handled
+                        )
                     } else {
                         false
                     }
@@ -2433,6 +2764,29 @@ fn run() -> Result<(), Box<dyn Error>> {
                         for l in metrics_report(&metrics) {
                             log(l);
                         }
+                        if let Some(runtime) = &tick_runtime {
+                            log(runtime.report());
+                        }
+                    }
+                    continue;
+                }
+                if let Some((command, mode)) = trimmed.split_once(' ')
+                    && command.eq_ignore_ascii_case("!verify")
+                    && let Some(listing) = &listing
+                {
+                    use sl_auth::authenticator::VerificationMode;
+                    let mode = match mode.trim().to_ascii_lowercase().as_str() {
+                        "static" => Some(VerificationMode::Static),
+                        "dynamic" => Some(VerificationMode::Dynamic),
+                        _ => None,
+                    };
+                    match mode {
+                        Some(mode) => {
+                            if let Err(error) = listing.request_verification(mode) {
+                                log(error);
+                            }
+                        }
+                        None => log("Usage: !verify static or !verify dynamic"),
                     }
                     continue;
                 }
@@ -2443,6 +2797,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         if console.local_admin_lost().is_some() {
             // ServerStatic.OnConsoleExited.
             log("LocalAdmin closed the console connection; shutting down.");
+            session.note_shutdown();
             shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
             if let Ok(lines) = admin_data.logs.flush() {
                 forward_query_logs(query_server.as_ref(), &lines);
@@ -2486,25 +2841,28 @@ fn run() -> Result<(), Box<dyn Error>> {
 
         // Config hot reload: notice file changes, debounce, then load and validate a full
         // candidate before anything is applied. A bad update keeps the running settings.
-        // Only the mtime poll is throttled; `due` still checks every tick once a change is
-        // pending, and `pending_reload` is applied every tick.
+        // Only the stamp poll is throttled; `due` still checks every tick once a change is
+        // pending, and `pending_reload` is applied every tick. If a file changed while it was
+        // being read, the stamps are refreshed and the debounce starts over.
         let config_now = Instant::now();
         if config_poll.due(config_now) {
-            let mtimes = sl_config::reload::mtimes(&watched_paths);
-            if mtimes != config_mtimes {
-                config_mtimes = mtimes;
+            let current = sl_config::reload::stamps(&watched_paths);
+            if current != config_stamps {
+                config_stamps = current;
                 config_watcher.note(config_now);
             }
         }
         if pending_reload.is_none() && config_watcher.due(config_now, &watched_paths) {
-            match sl_config::reload::load_candidate(
+            match sl_config::reload::load_candidate_if_stable(
                 &config_sources,
                 &config.admin.app_folder,
                 config.network.port,
                 config_folder.as_deref(),
                 validate_configs,
+                &config_stamps,
             ) {
-                Ok(mut candidate) => {
+                Ok(sl_config::reload::StableLoad::Loaded(candidate)) => {
+                    let mut candidate = *candidate;
                     report_config_diagnostics(
                         &candidate.settings,
                         config_sources.gameplay.as_deref(),
@@ -2527,6 +2885,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                         candidate.settings.config.admin.app_folder = PathBuf::from(path);
                     }
                     pending_reload = Some(candidate);
+                }
+                Ok(sl_config::reload::StableLoad::Changed(new_stamps)) => {
+                    config_stamps = new_stamps;
+                    config_watcher.note(config_now);
                 }
                 Err(e) => log_color(
                     format!("config reload failed, keeping the current settings: {e}"),
@@ -2626,8 +2988,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                         send_seed(&mut driver.mirror, conn, seed, now);
                     }
                 }
-                ServerEvent::Ready(conn) => world.on_ready(&mut driver.mirror, conn, now),
+                ServerEvent::Ready(conn) => {
+                    session.prepare_locker_late_join(&mut world);
+                    world.on_ready(&mut driver.mirror, conn, now);
+                }
                 ServerEvent::AddPlayer(conn) => {
+                    session.prepare_locker_late_join(&mut world);
+                    if config.network.online && players.get(conn).is_none() {
+                        session.defer_locker_late_join(conn, &mut world);
+                    }
                     match players.on_add_player(&mut world, &mut driver.mirror, conn, now)? {
                         Some(handle) => {
                             if let Some(transition) = idle.player_added(Instant::now()) {
@@ -2641,13 +3010,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                             join_order.push(conn);
                             if let Some(sf) = slforge.as_mut() {
                                 sf.note_player_added(conn);
-                                sf.enter_game_api(
-                                    &mut session,
-                                    &mut world,
-                                    &mut driver.mirror,
-                                    &players,
-                                    now,
-                                );
                             }
                             driver.mirror.plugin_events().dispatch(
                                 &mut sl_plugin_api::PlayerAdded {
@@ -2656,9 +3018,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                                     player_id: handle.player_id,
                                 },
                             );
-                            if let Some(sf) = slforge.as_mut() {
-                                sf.exit_game_api();
-                            }
                             if !config.network.online {
                                 // PlayerAuthenticationManager.Start: offline players are ready clients.
                                 if let Some(l) = session.on_ready_client(
@@ -2670,15 +3029,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 ) {
                                     log(l);
                                 }
-                                if let Some(sf) = slforge.as_mut() {
-                                    sf.enter_game_api(
-                                        &mut session,
-                                        &mut world,
-                                        &mut driver.mirror,
-                                        &players,
-                                        now,
-                                    );
-                                }
                                 driver.mirror.plugin_events().dispatch(
                                     &mut sl_plugin_api::PlayerJoined {
                                         connection_id: conn,
@@ -2686,16 +3036,16 @@ fn run() -> Result<(), Box<dyn Error>> {
                                         player_id: handle.player_id,
                                     },
                                 );
-                                if let Some(sf) = slforge.as_mut() {
-                                    sf.exit_game_api();
-                                }
                             }
                             log(format!(
                                 "player {} joined on connection {conn} (net id {})",
                                 handle.player_id, handle.net_id
                             ));
                         }
-                        None => log(format!("connection {conn} asked for a second player")),
+                        None => {
+                            world.set_next_spawn_list_overrides(Vec::new());
+                            log(format!("connection {conn} asked for a second player"));
+                        }
                     }
                 }
                 ServerEvent::Message { conn, id, payload }
@@ -2800,13 +3150,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                         &mut driver.mirror,
                         now,
                     ) {
+                        log(format!(
+                            "connection {conn}: invalid SelectScp330Message (id {id}, {} bytes), disconnecting during selection decoding",
+                            payload.len()
+                        ));
                         driver.mirror.disconnect(conn);
                     }
                 }
                 ServerEvent::Message { conn, id, payload }
                     if id == message_id(sl_game::medicines::STATUS) =>
                 {
-                    if !session.on_usable(conn, &payload, &mut driver.mirror, now) {
+                    if !session.on_usable_with_simulation(
+                        conn,
+                        &payload,
+                        &mut driver.mirror,
+                        now,
+                        idle.simulation_time(Instant::now()),
+                    ) {
                         driver.mirror.disconnect(conn);
                     }
                 }
@@ -2820,6 +3180,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 ServerEvent::Message { conn, id, payload } if id == session.preferences_id() => {
                     if !session.on_preferences(conn, &payload) {
+                        driver.mirror.disconnect(conn);
+                    }
+                }
+                ServerEvent::Message { conn, id, payload }
+                    if id == session.canvas_constructed_id() =>
+                {
+                    if !session.on_canvas_constructed(conn, &payload) {
                         driver.mirror.disconnect(conn);
                     }
                 }
@@ -2879,7 +3246,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 {
                     let permissions: HashMap<ConnectionId, u64> = join_order
                         .iter()
-                        .map(|c| (*c, roles.get(*c).map_or(0, |p| p.permissions)))
+                        .map(|c| (*c, roles.get(*c).map_or(0, |p| p.effective_permissions())))
                         .collect();
                     let logged_names: HashMap<ConnectionId, String> = join_order
                         .iter()
@@ -2925,7 +3292,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 ServerEvent::Message { conn, id, payload }
                     if id == session.fpc_from_client_id() =>
                 {
-                    if !session.on_fpc_from_client(conn, &payload) {
+                    if !session.on_fpc_from_client_at(conn, &payload, Some(now)) {
                         // A message that does not deserialize disconnects the client in Mirror.
                         driver.mirror.disconnect(conn);
                     }
@@ -2959,6 +3326,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                         admin::on_channel_message(&mut admin_ctx!(now), from, channel, &content);
                     }
                     if let Some(j) = joined {
+                        if let Some(listing) = listing.as_mut()
+                            && let Some(player) = auth.take_central_player(j.conn)
+                        {
+                            listing.add_player(player);
+                        }
                         log(format!(
                             "{} authenticated as {:?} (connection {})",
                             j.user_id, j.nickname, j.conn
@@ -2997,16 +3369,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                         ) {
                             log(l);
                         }
+                        session.prepare_locker_late_join(&mut world);
+                        world.release_authenticated_pickups(&mut driver.mirror, j.conn, now);
                         if let Some(handle) = players.get(j.conn) {
-                            if let Some(sf) = slforge.as_mut() {
-                                sf.enter_game_api(
-                                    &mut session,
-                                    &mut world,
-                                    &mut driver.mirror,
-                                    &players,
-                                    now,
-                                );
-                            }
                             driver.mirror.plugin_events().dispatch(
                                 &mut sl_plugin_api::PlayerJoined {
                                     connection_id: j.conn,
@@ -3014,9 +3379,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                                     player_id: handle.player_id,
                                 },
                             );
-                            if let Some(sf) = slforge.as_mut() {
-                                sf.exit_game_api();
-                            }
                         }
                     }
                 }
@@ -3030,10 +3392,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                     let own = players.get(conn).is_some_and(|h| h.net_id == call.net_id);
                     let target = u32::from_le_bytes(call.payload[..4].try_into().unwrap());
                     if own {
-                        let moved = session.elevator_interact(conn, target, &mut world, &doors);
+                        let Some(collider_id) = elevator_collider(&call.payload) else {
+                            driver.mirror.disconnect(conn);
+                            continue;
+                        };
+                        let moved = session.elevator_interact_with_collider(
+                            conn,
+                            target,
+                            Some(collider_id),
+                            Some(now),
+                            &mut world,
+                            &doors,
+                        );
                         log(format!(
                             "connection {conn}: elevator {}",
-                            if moved { "called" } else { "not ready" }
+                            if moved { "called" } else { "rejected" }
                         ));
                     }
                 }
@@ -3098,7 +3471,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         if session.admin_toy_handles(target) {
                             let permitted = roles.get(conn).is_some_and(|r| {
                                 sl_admin::PermissionsHandler::is_permitted(
-                                    r.permissions,
+                                    r.effective_permissions(),
                                     sl_admin::permissions::perm::FACILITY_MANAGEMENT,
                                 )
                             });
@@ -3149,7 +3522,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                             continue;
                         }
                         if session.workstation_handles(target) {
-                            if !session.on_workstation_interact(conn, &mut world, &call.payload) {
+                            if !session.on_workstation_interact(
+                                conn,
+                                &mut world,
+                                &call.payload,
+                                now,
+                            ) {
                                 driver.mirror.disconnect(conn);
                             }
                             continue;
@@ -3334,15 +3712,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                 ServerEvent::Disconnected(conn) => {
                     metrics.disconnections.inc();
                     if let Some(handle) = players.get(conn) {
-                        if let Some(sf) = slforge.as_mut() {
-                            sf.enter_game_api(
-                                &mut session,
-                                &mut world,
-                                &mut driver.mirror,
-                                &players,
-                                now,
-                            );
-                        }
                         driver
                             .mirror
                             .plugin_events()
@@ -3352,7 +3721,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 player_id: handle.player_id,
                             });
                         if let Some(sf) = slforge.as_mut() {
-                            sf.exit_game_api();
                             sf.note_player_removed(conn);
                         }
                     }
@@ -3398,10 +3766,21 @@ fn run() -> Result<(), Box<dyn Error>> {
         let phase_start = Instant::now();
         #[cfg(feature = "profiling")]
         let _profile_net_send = sl_profiling::begin(sl_profiling::scopes::NET_SEND);
-        driver.poll_send(&mut SendFrame { world: &mut world })?;
+        if let Some(runtime) = &mut tick_runtime {
+            runtime.observe_clocks(now, last_gameplay_simulation_time);
+        }
+        driver.poll_send(&mut SendFrame {
+            world: &mut world,
+            runtime: tick_runtime
+                .as_mut()
+                .filter(|runtime| runtime.allow_publish(&runtime_owner)),
+        })?;
         metrics.record(Probe::NetSend, phase_start.elapsed());
         #[cfg(feature = "profiling")]
         drop(_profile_net_send);
+        if metrics.enabled() {
+            refresh_replication_metrics(&metrics, &driver.mirror, &world, &mut replication_tick);
+        }
 
         if std::mem::take(&mut requests.dummy_hub_added)
             && let Some(transition) = idle.player_added(Instant::now())
@@ -3423,6 +3802,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             log_idle_transition(transition);
         }
         let simulation_now = idle.simulation_time(Instant::now());
+        if let Some(runtime) = &mut tick_runtime {
+            runtime.observe_clocks(now, simulation_now);
+        }
 
         if let Some(at) = restart_at {
             if now >= at {
@@ -3436,15 +3818,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
                 for &conn in &join_order {
                     if let Some(handle) = players.get(conn) {
-                        if let Some(sf) = slforge.as_mut() {
-                            sf.enter_game_api(
-                                &mut session,
-                                &mut world,
-                                &mut driver.mirror,
-                                &players,
-                                now,
-                            );
-                        }
                         driver
                             .mirror
                             .plugin_events()
@@ -3454,7 +3827,6 @@ fn run() -> Result<(), Box<dyn Error>> {
                                 player_id: handle.player_id,
                             });
                         if let Some(sf) = slforge.as_mut() {
-                            sf.exit_game_api();
                             sf.note_player_removed(conn);
                         }
                     }
@@ -3467,8 +3839,11 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let build_start = Instant::now();
                 #[cfg(feature = "profiling")]
                 let _profile_round_build = sl_profiling::begin(sl_profiling::scopes::ROUND_BUILD);
-                assets.ensure(&config.world.data)?;
-                let mut next = build_round(
+                if let Err(e) = assets.ensure(&config.world.data) {
+                    session.note_shutdown();
+                    return Err(e);
+                }
+                let mut next = match build_round(
                     &config,
                     &schema,
                     &templates,
@@ -3478,12 +3853,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                     &mut driver.mirror,
                     seed,
                     now,
-                )?;
+                    physics_executor.as_ref(),
+                ) {
+                    Ok(scene) => scene,
+                    Err(e) => {
+                        // A failed rebuild leaves the old scene authoritative;
+                        // close its ledger before returning.
+                        session.note_shutdown();
+                        return Err(e);
+                    }
+                };
                 metrics.record(Probe::RoundBuild, build_start.elapsed());
                 #[cfg(feature = "profiling")]
                 drop(_profile_round_build);
                 metrics.round_restarts.inc();
                 next.session.carry_role_history(&mut session);
+                next.session.carry_resource_lifecycle(&session);
+                next.session.note_round_restarted();
                 // RoundSummary.RoundLock and RoundStart.LobbyLock are static: they outlive
                 // the round.
                 next.session.set_round_locked(session.round_locked());
@@ -3551,9 +3937,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "profiling")]
         let _profile_game_tick = sl_profiling::begin(sl_profiling::scopes::GAME_TICK);
         if gameplay_due {
-            // Time.smoothDeltaTime, roughly: an average over the last few frames.
-            if simulation_dt > 0.0 {
-                server_info.tps += (1.0 / simulation_dt - server_info.tps) * 0.1;
+            if adaptive_physics {
+                let period = Duration::from_secs_f64(1.0 / f64::from(config.network.tickrate));
+                session.set_pickup_physics_deadline(frame_start + period);
             }
             last_gameplay_simulation_time = simulation_now;
             players.update(&mut world, now)?;
@@ -3654,15 +4040,20 @@ fn run() -> Result<(), Box<dyn Error>> {
                     session.set_sss_permissions(
                         join_order
                             .iter()
-                            .map(|c| (*c, roles.get(*c).map_or(0, |p| p.permissions)))
+                            .map(|c| (*c, roles.get(*c).map_or(0, |p| p.effective_permissions())))
                             .collect(),
                     );
-                    for l in session.update_with_doors(
+                    let mut los = tick_runtime
+                        .as_mut()
+                        .and_then(|runtime| runtime.query_executor(&runtime_owner));
+                    for l in session.update_with_doors_and_los(
                         &players,
                         &mut world,
                         &mut driver.mirror,
                         &ready_clients,
                         Some(&doors),
+                        los.as_mut()
+                            .map(|worker| worker as &mut dyn sl_game::session::LineOfSightBatch),
                         now,
                         simulation_now,
                         simulation_dt,
@@ -3680,7 +4071,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }
         if gameplay_due {
+            measured_tps.record(Instant::now());
             metrics.record(Probe::GameTick, game_start.elapsed());
+            if let Some(telemetry) = monitor_telemetry.as_mut() {
+                telemetry.note_game_tick(game_start.elapsed(), server_info.idle);
+            }
         }
         #[cfg(feature = "profiling")]
         drop(_profile_game_tick);
@@ -3730,6 +4125,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         if std::mem::take(&mut requests.reload_game_config) {
             // ConfigCommand.ReloadCommand: the gameplay config too, not just the RA files.
+            // Re-stamp first so a same-size rewrite is not lost by the throttled poll.
+            config_stamps = sl_config::reload::stamps(&watched_paths);
             config_watcher.note(Instant::now());
         }
         if std::mem::take(&mut requests.query_kick_all)
@@ -3764,18 +4161,33 @@ fn run() -> Result<(), Box<dyn Error>> {
                 NextRoundAction::Shutdown => OutputCode::ExitActionShutdown,
             });
         }
+        #[cfg(unix)]
+        {
+            requests.shutdown |= shutdown_signal.load(std::sync::atomic::Ordering::Relaxed);
+        }
         if std::mem::take(&mut requests.shutdown) {
             // ServerShutdown: players are told the server is going down (a full restart
             // without reconnecting).
             send_code(OutputCode::ExitActionShutdown);
-            let mut payload = vec![FULL_RESTART, 0];
-            payload.extend_from_slice(&0f32.to_le_bytes());
+            let payload = vec![REGULAR_RESTART];
             let msg = pack(message_id(ROUND_RESTART_MESSAGE), &payload);
             let connections: Vec<_> = driver.mirror.connections().collect();
             for conn in connections {
                 driver.mirror.send_packed(conn, &msg, RELIABLE, now);
             }
+            #[cfg(not(feature = "network-thread-experiment"))]
             let _ = driver.flush();
+            #[cfg(feature = "network-thread-experiment")]
+            match driver.shutdown(Duration::from_secs(2)) {
+                Ok(report) => log(format!(
+                    "network shutdown: {} reliable bytes outstanding, {} discarded bytes, {} rejected reliable commands, deadline expired: {}",
+                    report.outstanding_reliable_bytes,
+                    report.discarded_reliable_bytes,
+                    report.rejected_reliable_commands,
+                    report.deadline_expired
+                )),
+                Err(error) => log(format!("network shutdown failed: {error}")),
+            }
             if let Ok(lines) = admin_data.logs.flush() {
                 forward_query_logs(query_server.as_ref(), &lines);
             }
@@ -3784,10 +4196,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 query.stop();
             }
             log("Shutting down the server...");
+            session.note_shutdown();
             return Ok(());
         }
         if std::mem::take(&mut requests.restart_round) && restart_at.is_none() {
             restart_by_admin = true;
+            session.note_round_restart_requested();
         }
         if last_logs_flush.elapsed() >= SERVER_LOGS_FLUSH_INTERVAL {
             last_logs_flush = Instant::now();
@@ -3818,28 +4232,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                     send_code(OutputCode::ExitActionShutdown);
                     log("Shutting down the server (StopNextRound command was used)...");
                 }
-                // FullRestart with reconnect when restarting; RedirectRestart to another port or
-                // a plain shutdown otherwise.
+                // ServerRebootRestart (with the rejoin delay byte) when restarting;
+                // RedirectRestart to another port or a plain shutdown otherwise.
                 let port = server_info.redirect_port;
-                let mut payload = if restart {
-                    vec![FULL_RESTART, 1, 1]
+                let payload = if restart {
+                    vec![
+                        SERVER_REBOOT_RESTART,
+                        restart_delay_byte(FULL_RESTART_REJOIN_TIME),
+                    ]
                 } else if port != 0 {
                     log(format!("Redirecting players to port {port}..."));
                     let mut p = vec![REDIRECT_RESTART];
                     p.extend_from_slice(&port.to_le_bytes());
-                    p.push(0);
+                    p.push(restart_delay_byte(0.0));
                     p
                 } else {
-                    vec![FULL_RESTART, 0]
+                    vec![REGULAR_RESTART]
                 };
-                let offset = if restart {
-                    FULL_RESTART_REJOIN_TIME
-                } else if port != 0 {
-                    REDIRECT_DELAY
-                } else {
-                    0.0
-                };
-                payload.extend_from_slice(&offset.to_le_bytes());
                 let msg = pack(message_id(ROUND_RESTART_MESSAGE), &payload);
                 let connections: Vec<_> = driver.mirror.connections().collect();
                 for conn in connections {
@@ -3849,13 +4258,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 if let Ok(lines) = admin_data.logs.flush() {
                     forward_query_logs(query_server.as_ref(), &lines);
                 }
+                session.note_shutdown();
                 shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Some(query) = query_server.take() {
                     query.stop();
                 }
                 return Ok(());
             }
-            let msg = pack(message_id(ROUND_RESTART_MESSAGE), &[FAST_RESTART]);
+            let msg = pack(message_id(ROUND_RESTART_MESSAGE), &[REGULAR_RESTART]);
             let connections: Vec<_> = driver.mirror.connections().collect();
             for &conn in &connections {
                 driver.mirror.send_packed(conn, &msg, RELIABLE, now);
@@ -3868,6 +4278,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             driver.mirror.begin_scene_reload(now);
+            if let Some(runtime) = &mut tick_runtime {
+                runtime.reset_round();
+            }
             preauth.delay_connections = true;
             restart_at = Some(now + FAST_RESTART_DELAY);
         }
@@ -3880,10 +4293,29 @@ fn run() -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "profiling")]
         drop(_profile_preauth);
         last_tick = tick;
-        metrics.record(Probe::Frame, frame_start.elapsed());
+        let frame_elapsed = frame_start.elapsed();
+        if let Some(runtime) = &mut tick_runtime {
+            runtime.observe_frame(frame_elapsed, config.network.tickrate);
+        }
+        metrics.record(Probe::Frame, frame_elapsed);
+        if let Some(telemetry) = monitor_telemetry.as_mut() {
+            telemetry.note_frame(frame_elapsed);
+        }
         #[cfg(feature = "profiling")]
         drop(_profile_frame);
         refresh_gauges(&metrics, &driver, &world, &session, join_order.len() + 1);
+        if let Some(telemetry) = monitor_telemetry.as_mut() {
+            telemetry.maybe_publish(
+                &config,
+                &server_info,
+                &players,
+                &session,
+                &world,
+                &driver,
+                &metrics,
+                tick_runtime.as_ref(),
+            );
+        }
         if config.metrics.enabled
             && config.metrics.report_interval > 0
             && last_metrics_report.elapsed()
@@ -3893,6 +4325,19 @@ fn run() -> Result<(), Box<dyn Error>> {
             for l in metrics_report(&metrics) {
                 log(l);
             }
+            if let Some(runtime) = &tick_runtime {
+                log(runtime.report());
+            }
+            if adaptive_physics
+                && let Some(dynamics) = session.physics().and_then(|world| world.dynamics())
+            {
+                log(format!(
+                    "Rapier {:?}; steps {:?}; costs {:?}",
+                    dynamics.physics_decision(),
+                    dynamics.step_counts(),
+                    dynamics.physics_costs()
+                ));
+            }
         }
         std::thread::sleep(if idle.active() {
             IDLE_POLL_INTERVAL
@@ -3900,6 +4345,66 @@ fn run() -> Result<(), Box<dyn Error>> {
             POLL_INTERVAL
         });
     }
+}
+
+/// Extract the collider byte only from a complete CmdServerInteract payload.
+fn elevator_collider(payload: &[u8]) -> Option<u8> {
+    let [_, _, _, _, collider] = payload else {
+        return None;
+    };
+    Some(*collider)
+}
+
+/// Publishes replication volume once per Mirror send tick. The counters are deltas of the
+/// per-tick values, so a frame without a send tick must not add them again: `SendTickStats::tick`
+/// is the monotonic serial that tells them apart.
+fn refresh_replication_metrics(
+    metrics: &Metrics,
+    mirror: &sl_net::MirrorServer,
+    world: &World,
+    last_tick: &mut u64,
+) {
+    let send = mirror.last_send_stats();
+    if send.tick == *last_tick {
+        return;
+    }
+    *last_tick = send.tick;
+    let stats = world.replication_stats();
+    metrics.replication_ticks.inc();
+    metrics.replication_states.add(stats.states as u64);
+    metrics.replication_entity_states.add(send.entity_states);
+    metrics
+        .replication_payload_bytes
+        .add(stats.payload_bytes as u64);
+    metrics
+        .replication_packed_bytes
+        .add(stats.packed_bytes as u64);
+    metrics
+        .replication_shared_states
+        .add(stats.shared_states as u64);
+    metrics
+        .replication_uncached_states
+        .add(stats.uncached_states as u64);
+    metrics.replication_batches.add(send.batches);
+    metrics.replication_batch_bytes.add(send.batch_bytes);
+    metrics.replication_last_states.set(stats.states as u64);
+    metrics
+        .replication_last_entity_states
+        .set(send.entity_states);
+    metrics
+        .replication_last_payload_bytes
+        .set(stats.payload_bytes as u64);
+    metrics
+        .replication_last_packed_bytes
+        .set(stats.packed_bytes as u64);
+    metrics
+        .replication_last_shared_states
+        .set(stats.shared_states as u64);
+    metrics
+        .replication_last_uncached_states
+        .set(stats.uncached_states as u64);
+    metrics.replication_last_batches.set(send.batches);
+    metrics.replication_last_batch_bytes.set(send.batch_bytes);
 }
 
 /// Refreshes the point-in-time gauges from the live server state. Cheap: a few len() reads.
@@ -3918,12 +4423,21 @@ fn refresh_gauges(
     metrics
         .physics_bodies
         .set(session.physics().map_or(0, |p| p.instances().len()) as u64);
-    let (datagrams, bytes) = driver.udp.host.transmit_queue();
+    let snapshot = driver.transport_snapshot();
+    let (datagrams, bytes) = (snapshot.datagrams, snapshot.bytes);
     metrics.send_queue_datagrams.set(datagrams as u64);
     metrics.send_queue_bytes.set(bytes as u64);
     metrics
+        .reliable_queue_bytes
+        .set(snapshot.reliable_bytes as u64);
+    // A single slow peer is what fills a reliable backlog first; the total can look healthy while
+    // one connection is already near the per-peer budget.
+    metrics
+        .reliable_peer_peak_bytes
+        .set(snapshot.max_peer_reliable_bytes as u64);
+    metrics
         .pending_requests
-        .set(driver.udp.host.pending_requests() as u64);
+        .set(snapshot.pending_requests as u64);
     metrics
         .resident_bytes
         .set(process_resident_bytes().unwrap_or(0));
@@ -4042,4 +4556,16 @@ fn metrics_report(metrics: &Metrics) -> Vec<String> {
         metrics.resident_bytes.get() as f64 / (1024.0 * 1024.0)
     ));
     out
+}
+
+#[cfg(test)]
+mod elevator_command_tests {
+    use super::elevator_collider;
+
+    #[test]
+    fn collider_requires_an_exact_interaction_payload() {
+        assert_eq!(elevator_collider(&[1, 0, 0, 0, 7]), Some(7));
+        assert_eq!(elevator_collider(&[1, 0, 0, 0]), None);
+        assert_eq!(elevator_collider(&[1, 0, 0, 0, 7, 0]), None);
+    }
 }

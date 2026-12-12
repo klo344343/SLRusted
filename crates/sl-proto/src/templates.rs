@@ -115,8 +115,58 @@ pub struct DoorAnimation {
     #[serde(default)]
     pub close_reverse: bool,
     pub panels: Vec<DoorPanel>,
+    /// Optional exact streamed transform keys. Older extracted data has no curves.
+    #[serde(default)]
+    pub compiled_curves: Option<DoorCompiledCurves>,
     #[serde(default)]
     pub state: Option<DoorStateTransforms>,
+}
+
+/// Native Animator clip data; private game-derived values are extracted locally.
+#[derive(Clone, Debug, Deserialize)]
+pub struct DoorCompiledCurves {
+    pub open: DoorCompiledClip,
+    pub close: DoorCompiledClip,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DoorCompiledClip {
+    pub clip_duration: f32,
+    pub speed: f32,
+    pub transition_duration: f32,
+    pub bindings: Vec<DoorCurveBinding>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DoorCurveBinding {
+    pub path: String,
+    pub attribute: u32,
+    pub custom_type: u32,
+    pub parent_matrix: [[f32; 4]; 4],
+    /// Each streamed key is `[time, cubic, quadratic, linear, value]`.
+    pub curves: Vec<Vec<[f32; 5]>>,
+    /// The GameObject's authored local pose (locker data only).
+    #[serde(default)]
+    pub local: Option<TransformLocal>,
+    /// The authored local poses from the identity root to this GameObject (locker data only).
+    #[serde(default)]
+    pub chain: Option<Vec<TransformChainNode>>,
+}
+
+/// A `Transform`'s authored local pose.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TransformLocal {
+    pub local_position: [f32; 3],
+    pub local_rotation: [f32; 4],
+    pub local_scale: [f32; 3],
+}
+
+/// One node of the authored hierarchy chain from an identity root to a clip binding.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TransformChainNode {
+    pub path: String,
+    #[serde(flatten)]
+    pub local: TransformLocal,
 }
 
 /// `BlastDoor`'s Animator: the networked `IsOpen` bool picks between the clip that holds the
@@ -172,6 +222,12 @@ pub struct DoorData {
     /// `BreakableDoor._restrict106WhileLocked`: passable only while unlocked or open.
     #[serde(default)]
     pub scp106_restrict_locked: bool,
+    /// `PryableDoor._blockPryingMask`: lock reasons that stop SCP-096 prying the door.
+    #[serde(default)]
+    pub pry_block_mask: u16,
+    /// `PryableDoor._pryAnimDuration`: the pry animation and door cooldown length.
+    #[serde(default)]
+    pub pry_anim_duration: f32,
 }
 
 /// The interactable an `InteractableCollider` belongs to.
@@ -192,6 +248,15 @@ pub struct ColliderData {
     /// (a locker flap carries its own button).
     #[serde(default)]
     pub path: String,
+    /// `ElevatorPanel`: the target and external collider id are assigned at runtime.
+    #[serde(default)]
+    pub elevator_panel: Option<ElevatorPanelData>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ElevatorPanelData {
+    pub internal: bool,
+    pub position: [f32; 3],
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -232,6 +297,8 @@ struct RawIdentities {
 struct RawNested {
     root: String,
     path: String,
+    #[serde(default)]
+    source_key: Option<String>,
     #[serde(flatten)]
     identity: RawIdentity,
 }
@@ -330,6 +397,8 @@ pub struct Templates {
     /// Identities inside other prefabs (the networked objects of rooms), by root prefab name and
     /// hierarchy path from the root (root name included), as the map generator reports them.
     pub nested: HashMap<(String, String), ObjectTemplate>,
+    /// Serialized Unity component identity, distinguishing same-name siblings.
+    pub nested_by_source: HashMap<String, ObjectTemplate>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -363,15 +432,20 @@ impl Templates {
             .iter()
             .map(|i| build(schema, i).map(|t| (t.asset_id, t)))
             .collect::<Result<_, _>>()?;
-        let nested = raw
-            .nested
-            .iter()
-            .map(|n| build(schema, &n.identity).map(|t| ((n.root.clone(), n.path.clone()), t)))
-            .collect::<Result<_, _>>()?;
+        let mut nested = HashMap::new();
+        let mut nested_by_source = HashMap::new();
+        for n in &raw.nested {
+            let template = build(schema, &n.identity)?;
+            if let Some(key) = &n.source_key {
+                nested_by_source.insert(key.clone(), template.clone());
+            }
+            nested.insert((n.root.clone(), n.path.clone()), template);
+        }
         Ok(Self {
             scene,
             prefabs,
             nested,
+            nested_by_source,
         })
     }
 }

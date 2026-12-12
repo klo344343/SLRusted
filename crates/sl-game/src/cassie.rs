@@ -205,7 +205,8 @@ impl Announcement {
     }
 
     /// `new CassieScpTerminationAnnouncement(victim, announcement, subtitleParts)`: priority -1,
-    /// the default glitch scale 1, no background and a one-second wait before playback.
+    /// the default glitch scale 1 and a one-second wait before playback. The background is
+    /// enabled when OnStartedPlaying constructs the translated payload.
     pub fn scp_termination(victim: i8, announcement: &str, subtitles: Vec<Part>) -> Self {
         Self {
             payload: Payload::tts(String::new(), false, false),

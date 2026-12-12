@@ -12,7 +12,9 @@ use mirror_proto::{NetworkReader, NetworkWriter, RemoteCall, function_hash, mess
 use serde_json::json;
 use sha2::{Digest, Sha512};
 use sl_auth::auth::{AuthContext, AuthError, AuthResponse, authenticate, random_string};
+use sl_auth::badge::{BadgeError, BadgeToken, verify_badge_token};
 use sl_auth::channel::{Channel, EncryptedChannel, decode_outside, encode_outside};
+use sl_auth::token::SignedToken;
 use sl_crypto::{EcdhKeys, PublicKey};
 use sl_net::world::World;
 use sl_net::{ConnectionId, MirrorServer, server::RELIABLE};
@@ -25,7 +27,6 @@ pub const ENCRYPTED_MESSAGE: &str = "EncryptedChannelManager+EncryptedMessageOut
 /// `PlayerAuthenticationManager.DummyId`.
 pub const DUMMY_USER_ID: &str = "ID_Dummy";
 const RPC_REQUEST_AUTHENTICATION: &str = "System.Void CentralAuth.PlayerAuthenticationManager::RpcRequestAuthentication(System.String,System.String)";
-const TARGET_SET_DISCONNECT_ERROR: &str = "System.Void CharacterClassManager::TargetSetDisconnectError(Mirror.NetworkConnection,System.String)";
 const TARGET_SET_REAL_ID: &str = "System.Void CentralAuth.PlayerAuthenticationManager::TargetSetRealId(Mirror.NetworkConnection,System.String)";
 const RPC_FINISH_EXCHANGE: &str = "System.Void CentralAuth.PlayerAuthenticationManager::RpcFinishExchange(System.String,System.Byte[])";
 const RPC_ANIMATE_INVALID_PASSWORD: &str =
@@ -36,7 +37,6 @@ const AUTH_MANAGER: &str = "CentralAuth.PlayerAuthenticationManager";
 const MAX_PASSWORD_ATTEMPTS: u32 = 2;
 /// `_passwordCooldown` after each attempt.
 const PASSWORD_COOLDOWN: f32 = 1.8;
-const CLASS_MANAGER: &str = "CharacterClassManager";
 const NICKNAME: &str = "NicknameSync";
 
 /// `Time.fixedDeltaTime`.
@@ -55,6 +55,11 @@ pub struct AuthSettings {
     /// `CustomNetworkManager.IsVerified`: always false for this server.
     pub verified: bool,
     pub use_global_bans: bool,
+    pub global_mutes_voicechat: bool,
+    pub global_mutes_intercom: bool,
+    pub hide_patreon_badges_by_default: bool,
+    pub hide_staff_badges_by_default: bool,
+    pub hide_management_badges_by_default: bool,
     pub enforce_same_ip: bool,
     pub skip_enforcement_for_local: bool,
     /// `same_account_joining`.
@@ -66,10 +71,15 @@ impl Default for AuthSettings {
         Self {
             online_mode: true,
             timeout: 45,
-            server_version: (14, 2, 9),
+            server_version: (15, 0, 0),
             test_server: false,
             verified: false,
             use_global_bans: true,
+            global_mutes_voicechat: true,
+            global_mutes_intercom: true,
+            hide_patreon_badges_by_default: false,
+            hide_staff_badges_by_default: false,
+            hide_management_badges_by_default: false,
             enforce_same_ip: true,
             skip_enforcement_for_local: true,
             allow_same_account: false,
@@ -103,13 +113,24 @@ struct PlayerAuth {
     do_not_track: bool,
     /// `GetAuthToken`: the signed token as JSON.
     auth_token: Option<String>,
+    badge: Option<VerifiedBadge>,
     /// `SyncedUserId`.
     synced_user_id: Option<String>,
+    central_player: Option<sl_auth::authenticator::PlayerObject>,
     /// `_passwordAttempts`.
     password_attempts: u32,
     /// `_passwordCooldown`, seconds.
     password_cooldown: f32,
     disconnect_in: Option<u32>,
+    /// Kick reason delivered with the transport disconnect (15.0 `KickedResponse`).
+    disconnect_message: Option<String>,
+}
+
+/// Available only after the badge and its association with the account were verified.
+pub(crate) struct VerifiedBadge {
+    pub(crate) claims: BadgeToken,
+    pub(crate) signed: SignedToken,
+    pub(crate) hidden_by_player: bool,
 }
 
 /// An authenticated player, for logs and the game.
@@ -135,9 +156,14 @@ pub struct Authentication {
     encrypted_id: u16,
     /// Decrypted Remote Admin and admin chat messages waiting for their handlers.
     inbox: Vec<(ConnectionId, Channel, String)>,
+    pub report_to_central: bool,
 }
 
 impl Authentication {
+    pub(crate) fn badge(&self, conn: ConnectionId) -> Option<&VerifiedBadge> {
+        self.players.get(&conn)?.badge.as_ref()
+    }
+
     pub fn new(settings: AuthSettings, token_key: Option<PublicKey>) -> Self {
         Self {
             settings,
@@ -147,6 +173,7 @@ impl Authentication {
             response_id: message_id(AUTHENTICATION_RESPONSE),
             encrypted_id: message_id(ENCRYPTED_MESSAGE),
             inbox: Vec::new(),
+            report_to_central: false,
         }
     }
 
@@ -222,6 +249,13 @@ impl Authentication {
             .and_then(|p| p.auth_token.as_deref())
     }
 
+    pub fn take_central_player(
+        &mut self,
+        conn: ConnectionId,
+    ) -> Option<sl_auth::authenticator::PlayerObject> {
+        self.players.get_mut(&conn)?.central_player.take()
+    }
+
     /// Encrypted channel messages received since the last call: (sender, channel, text).
     pub fn take_inbox(&mut self) -> Vec<(ConnectionId, Channel, String)> {
         std::mem::take(&mut self.inbox)
@@ -237,6 +271,20 @@ impl Authentication {
     ) {
         let conns: Vec<ConnectionId> = self.players.keys().copied().collect();
         for conn in conns {
+            if self
+                .players
+                .get(&conn)
+                .is_some_and(|p| p.channel.exhausted() && p.disconnect_in.is_none())
+            {
+                self.kick(
+                    players,
+                    world,
+                    server,
+                    conn,
+                    "Encrypted channel exhausted. Please reconnect.",
+                    now,
+                );
+            }
             let p = self.players.get_mut(&conn).unwrap();
             if p.password_cooldown > 0.0 {
                 p.password_cooldown -= FIXED_DELTA_TIME;
@@ -245,7 +293,12 @@ impl Authentication {
                 *frames = frames.saturating_sub(1);
                 if *frames == 0 {
                     p.disconnect_in = None;
-                    server.disconnect(conn);
+                    match p.disconnect_message.take() {
+                        Some(message) => {
+                            server.disconnect_with_data(conn, kicked_payload(&message))
+                        }
+                        None => server.disconnect(conn),
+                    }
                 }
             }
             if p.user_id.is_some() || !self.settings.online_mode || p.timer < 0.0 {
@@ -410,6 +463,8 @@ impl Authentication {
             test_server: self.settings.test_server,
             verified: self.settings.verified,
             use_global_bans: self.settings.use_global_bans,
+            global_mutes_voicechat: self.settings.global_mutes_voicechat,
+            global_mutes_intercom: self.settings.global_mutes_intercom,
             client_address: &p.info.address,
             enforce_same_ip: self.settings.enforce_same_ip,
             skip_enforcement_for_local: self.settings.skip_enforcement_for_local,
@@ -442,6 +497,27 @@ impl Authentication {
                 return None;
             }
         };
+        let nickname = update_nickname(Some(&auth.nickname));
+        let (badge, badge_error) = match response.signed_badge_token.as_ref().map(|signed| {
+            let claims = verify_badge_token(signed, token_key, utc, self.settings.test_server)
+                .map_err(|error| (false, error.to_string()))?;
+            claims
+                .check_against_auth(&auth.token.serial, &auth.token.user_id, &nickname.synced())
+                .map_err(|error| (error == BadgeError::Serial, error.to_string()))?;
+            Ok(VerifiedBadge {
+                claims,
+                signed: signed.clone(),
+                hidden_by_player: response.hide_badge,
+            })
+        }) {
+            Some(Ok(badge)) => (Some(badge), None),
+            Some(Err((true, reason))) => {
+                self.reject(players, world, server, conn, &reason, now);
+                return None;
+            }
+            Some(Err((false, reason))) => (None, Some(reason)),
+            None => (None, None),
+        };
         let p = self.players.get_mut(&conn).unwrap();
         if let Some(key) = auth.encryption_key {
             p.channel.set_key(key);
@@ -455,6 +531,7 @@ impl Authentication {
             .signed_auth_token
             .as_ref()
             .map(|t| json!({ "token": t.token, "signature": t.signature }).to_string());
+        p.badge = badge;
         let synced = if raw_id.ends_with("@steam") && !auth.do_not_track && !auth.token.sync_hashed
         {
             raw_id.clone()
@@ -464,7 +541,6 @@ impl Authentication {
                 .map(|b| format!("{b:02X}"))
                 .collect()
         };
-        let nickname = update_nickname(Some(&auth.nickname));
         let object = world.get_mut(handle.net_id)?;
         let factory = &players.factory;
         // The setters only fail on a malformed template, which PlayerFactory::new rules out.
@@ -492,6 +568,15 @@ impl Authentication {
             "green",
             now,
         );
+        if let Some(reason) = badge_error {
+            self.console(
+                server,
+                conn,
+                &format!("Your global badge token is invalid. Reason: {reason}"),
+                "red",
+                now,
+            );
+        }
         if !self.settings.allow_same_account {
             let others: Vec<ConnectionId> = self
                 .players
@@ -514,6 +599,18 @@ impl Authentication {
         }
         if let Some(m) = &self.metrics {
             m.auth_ok.inc();
+        }
+        if self.report_to_central
+            && let Some(p) = self.players.get_mut(&conn)
+        {
+            p.central_player = Some(sl_auth::authenticator::PlayerObject {
+                id: auth.token.user_id.clone(),
+                ip: p.info.address.clone(),
+                request_ip: auth.token.request_ip,
+                asn: auth.token.asn.to_string(),
+                auth_serial: auth.token.serial,
+                vac_session: auth.token.vac_session,
+            });
         }
         Some(Joined {
             conn,
@@ -554,31 +651,22 @@ impl Authentication {
         );
     }
 
-    /// `ServerConsole.Disconnect` → `CharacterClassManager.DisconnectClient`: the reason, then
-    /// the transport disconnect a few frames later.
+    /// `ServerConsole.Disconnect` → `CustomNetworkManager.DisconnectConnection`:
+    /// in 15.0 the reason rides the transport disconnect as a `KickedResponse`
+    /// (id 10 + LiteNetLib string) a few frames later; there is no RPC anymore.
     pub fn kick(
         &mut self,
-        players: &Players,
-        world: &World,
-        server: &mut MirrorServer,
+        _players: &Players,
+        _world: &World,
+        _server: &mut MirrorServer,
         conn: ConnectionId,
         message: &str,
-        now: f64,
+        _now: f64,
     ) {
-        let mut w = NetworkWriter::new();
-        w.write_string(Some(message));
-        target_rpc(
-            players,
-            world,
-            server,
-            conn,
-            CLASS_MANAGER,
-            TARGET_SET_DISCONNECT_ERROR,
-            w.into_bytes(),
-            now,
-        );
         if let Some(p) = self.players.get_mut(&conn) {
             p.disconnect_in.get_or_insert(DISCONNECT_DELAY_FRAMES);
+            p.disconnect_message
+                .get_or_insert_with(|| message.to_owned());
         }
     }
 
@@ -785,6 +873,20 @@ impl Authentication {
 }
 
 /// A TargetRpc on a component of `conn`'s player.
+#[allow(clippy::too_many_arguments)]
+/// `KickedResponse.Write` (15.0): response id 10, then the LiteNetLib
+/// `NetDataWriter.Put(string)` encoding (u16 byte count + 1, 0 for empty).
+fn kicked_payload(message: &str) -> Vec<u8> {
+    let mut out = vec![10u8];
+    if message.is_empty() {
+        out.extend_from_slice(&0u16.to_le_bytes());
+    } else {
+        out.extend_from_slice(&((message.len() + 1) as u16).to_le_bytes());
+        out.extend_from_slice(message.as_bytes());
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn target_rpc(
     players: &Players,

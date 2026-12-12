@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use mirror_proto::{NetworkWriter, message_id, unbatch, unpack};
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use serde::Deserialize;
 use sl_game::collision::build_collisions;
 use sl_game::fpc::SyncData;
 use sl_game::geometry::{Vec3, length, sub};
@@ -31,6 +32,115 @@ use sl_physics::Filter;
 use sl_physics::data::ColliderFile;
 
 const OVERRIDE: &str = "PlayerRoles.FirstPersonControl.NetworkMessages.FpcPositionOverrideMessage";
+
+#[test]
+fn movement_events_describe_the_committed_motor_step_and_expire_on_the_next_tick() {
+    let Some(data) = load() else { return };
+    let mut h = Harness::new(&data, 12345);
+    let start = h.position();
+    let target = [
+        start[0] + h.heading[0] * 0.1,
+        start[1],
+        start[2] + h.heading[2] * 0.1,
+    ];
+    h.send(state::WALKING, target);
+    h.tick_scaled(1.0 / 60.0, 1.0 / 60.0);
+    let batch = h.session.physics_events();
+    let event = batch
+        .movement()
+        .iter()
+        .find(|event| event.connection == 1)
+        .unwrap();
+    assert_eq!(event.role, role::CLASS_D);
+    assert_eq!(event.from, start);
+    assert_eq!(event.to, h.position());
+    assert_ne!(event.from, event.to);
+    assert!(!event.noclip);
+    h.tick_scaled(1.0 / 60.0, 0.0);
+    assert!(h.session.physics_events().movement().is_empty());
+}
+
+#[derive(Deserialize)]
+struct UnityMotorTrace {
+    format: String,
+    seed: i32,
+    cases: Vec<UnityMotorCase>,
+}
+
+#[derive(Deserialize)]
+struct UnityMotorCase {
+    target_tps: u16,
+    start: Vec3,
+    samples: Vec<UnityMotorSample>,
+}
+
+#[derive(Deserialize)]
+struct UnityMotorSample {
+    phase: String,
+    dt: f64,
+    target: Vec3,
+    position: Vec3,
+    movement_state: String,
+    grounded: bool,
+}
+
+#[test]
+fn replay_native_dummy_motor_inputs_on_the_same_facility() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/research/round52-reference/fpc-dummy-v1.json");
+    if !path.exists() {
+        eprintln!("skipped: native FPC reference missing");
+        return;
+    }
+    let Some(data) = load() else { return };
+    let trace: UnityMotorTrace = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(trace.format, "sloracle-fpc-dummy-v1");
+    assert_eq!(trace.cases.len(), 3);
+    for case in trace.cases {
+        let mut h = Harness::new(&data, trace.seed);
+        assert!(h.session.teleport(1, case.start, &mut h.server, h.now));
+        h.take_overrides();
+        let mut errors = [0.0_f32; 5];
+        let mut grounded_differences = [0; 5];
+        let mut overrides = [0; 5];
+        let mut entered_fall = false;
+        for sample in case.samples {
+            let phase = match sample.phase.as_str() {
+                "walking" => 0,
+                "sprint" => 1,
+                "crouch" => 2,
+                "stop" => 3,
+                "fall" => 4,
+                other => panic!("unknown native scenario {other}"),
+            };
+            let movement = match sample.movement_state.as_str() {
+                "Sprinting" => state::SPRINTING,
+                "Crouching" => state::CROUCHING,
+                "Walking" => state::WALKING,
+                other => panic!("unexpected native state {other}"),
+            };
+            if phase == 4 && !entered_fall {
+                assert!(h.session.teleport(1, sample.target, &mut h.server, h.now));
+                h.take_overrides();
+                entered_fall = true;
+            }
+            assert!(sample.dt.is_finite() && sample.dt > 0.0);
+            h.send(movement, sample.target);
+            overrides[phase] += h.tick_scaled(sample.dt, sample.dt);
+            let error = length(sub(h.position(), sample.position));
+            assert!(error.is_finite());
+            errors[phase] = errors[phase].max(error);
+            let grounded = h.session.fpc_state(1).unwrap().grounded;
+            grounded_differences[phase] += usize::from(sample.grounded != grounded);
+        }
+        assert!(entered_fall && h.session.fpc_state(1).unwrap().grounded);
+        assert_eq!(&overrides[..4], &[0; 4], "legal horizontal inputs");
+        eprintln!(
+            "Unity motor target={} max_error_m={errors:?} grounded_disagreement_frames={grounded_differences:?} Rust overrides={overrides:?}",
+            case.target_tps
+        );
+    }
+}
 
 /// The extracted data the harness builds a Facility from.
 struct Data {
@@ -208,8 +318,8 @@ impl Harness {
         )
         .unwrap();
         let layer_mask = physics
-            .layers
-            .colliding_with(physics.layers.index("Player").unwrap());
+            .layers()
+            .colliding_with(physics.layers().index("Player").unwrap());
         let solid = Filter::solid(layer_mask);
         let waypoints = Waypoints::from_net_ids(
             objects
@@ -838,6 +948,145 @@ fn idle_scaled_time_keeps_the_motor_in_sync() {
 
 /// A teleport or a speed hack must still be rejected: timing tolerance is `speed + 0.5` m,
 /// never a free pass for an impossible jump.
+#[test]
+fn recent_authorized_noclip_rebases_but_revocation_restores_position_checks() {
+    let Some(data) = load() else {
+        return;
+    };
+    let mut h = Harness::new(&data, 12345);
+    h.session.set_noclip_permitted(1, true);
+    assert!(h.session.fpc_state(1).unwrap().grounded);
+    h.session.set_admin_flag(
+        1,
+        sl_game::session::admin::admin_flag::NOCLIP,
+        true,
+        &h.players,
+        &mut h.server,
+        h.now,
+    );
+    h.tick();
+    h.session.set_admin_flag(
+        1,
+        sl_game::session::admin::admin_flag::NOCLIP,
+        false,
+        &h.players,
+        &mut h.server,
+        h.now,
+    );
+    let target = [h.start[0] + 10.0, h.start[1] + 4.0, h.start[2]];
+    h.send(state::WALKING, target);
+    assert_eq!(h.tick(), 0);
+    assert!(
+        horizontal(h.position(), target) < 0.02,
+        "recent Noclip did not rebase: {:?}",
+        h.position()
+    );
+    // The native motor enters UpdateGrounded with the retained ground contact. One
+    // stick-to-ground step is applied at the rebased airborne pose, then velocity clears.
+    let decoded_target = h.waypoints.world(&h.waypoints.relative(target));
+    let drop = decoded_target[1] - h.position()[1];
+    assert!((drop - 10.0 / 60.0).abs() < 0.002, "first drop: {drop}");
+    assert!(!h.session.fpc_state(1).unwrap().grounded);
+    let next = h.position();
+    h.send(state::WALKING, next);
+    h.tick();
+    let next_drop = h.waypoints.world(&h.waypoints.relative(next))[1] - h.position()[1];
+    assert!((0.0..0.02).contains(&next_drop), "second drop: {next_drop}");
+    h.session.set_noclip_permitted(1, false);
+    let before = h.position();
+    let forged = [before[0] + 10.0, before[1], before[2]];
+    h.send(state::WALKING, forged);
+    assert_eq!(h.tick(), 1, "revoked privilege must restore validation");
+    assert!(horizontal(h.position(), before) < 0.2);
+}
+
+#[test]
+fn changing_the_fpc_role_disables_noclip_but_keeps_permission() {
+    let Some(data) = load() else {
+        return;
+    };
+    let mut h = Harness::new(&data, 12345);
+    h.session.set_noclip_permitted(1, true);
+    h.session.set_admin_flag(
+        1,
+        sl_game::session::admin::admin_flag::NOCLIP,
+        true,
+        &h.players,
+        &mut h.server,
+        h.now,
+    );
+    let mut rng = StdRng::seed_from_u64(42);
+    h.session.set_role(
+        1,
+        role::CLASS_D,
+        &h.players,
+        &mut h.world,
+        &mut h.server,
+        h.now,
+        &mut rng,
+    );
+    assert!(h.session.noclip_permitted(1));
+    assert!(
+        !h.session
+            .has_admin_flag(1, sl_game::session::admin::admin_flag::NOCLIP)
+    );
+}
+
+#[test]
+fn noclip_clears_the_fall_velocity_before_normal_movement_resumes() {
+    let Some(data) = load() else {
+        return;
+    };
+    let mut h = Harness::new(&data, 12345);
+    let airborne = [h.start[0], h.start[1] + 10.0, h.start[2]];
+    assert!(h.session.teleport(1, airborne, &mut h.server, h.now));
+    for _ in 0..20 {
+        h.tick();
+    }
+    h.session.set_admin_flag(
+        1,
+        sl_game::session::admin::admin_flag::NOCLIP,
+        true,
+        &h.players,
+        &mut h.server,
+        h.now,
+    );
+    h.tick();
+    h.session.set_admin_flag(
+        1,
+        sl_game::session::admin::admin_flag::NOCLIP,
+        false,
+        &h.players,
+        &mut h.server,
+        h.now,
+    );
+    let before = h.position();
+    h.tick();
+    let drop = before[1] - h.position()[1];
+    assert!(
+        (0.0..0.02).contains(&drop),
+        "stale fall velocity produced a {drop} m drop"
+    );
+}
+
+#[test]
+fn correction_rebases_a_stale_claim_but_rejects_a_new_illegal_claim() {
+    let Some(data) = load() else {
+        return;
+    };
+    let mut h = Harness::new(&data, 12345);
+    let far = [h.start[0] + 10.0, h.start[1], h.start[2]];
+    h.send(state::WALKING, far);
+    assert_eq!(h.tick(), 1);
+    let corrections: usize = (0..60).map(|_| h.tick()).sum();
+    assert_eq!(
+        corrections, 0,
+        "an already corrected stale claim was retried"
+    );
+    h.send(state::WALKING, far);
+    assert_eq!(h.tick(), 1, "a new illegal claim must still be rejected");
+}
+
 #[test]
 fn teleports_and_speed_hacks_are_overridden() {
     let Some(data) = load() else {

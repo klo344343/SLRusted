@@ -11,11 +11,13 @@ param(
     [string]$ReloadPluginId,
     [string]$LoadPluginDirectory,
     [string]$ExpectedPluginLog,
-    [switch]$ExpectedStaleHandles
+    [switch]$ExpectedStaleHandles,
+    [switch]$Reconnect
 )
 
 $ErrorActionPreference = 'Stop'
 if ($ExpectedStaleHandles -and -not $ExpectedPluginLog) { throw 'ExpectedPluginLog is required for stale handle checks' }
+if ($Reconnect -and (-not $BotBinary -or -not $ReloadPluginId -or -not $ExpectedPluginLog)) { throw 'Reconnect requires a bot, reload ID and plugin log' }
 $binaryPath = (Resolve-Path -LiteralPath $Binary).Path
 $dataPath = (Resolve-Path -LiteralPath $Data).Path
 $botPath = if ($BotBinary) { (Resolve-Path -LiteralPath $BotBinary).Path } else { $null }
@@ -44,6 +46,7 @@ $stderr = $null
 $readyAt = $null
 $shutdownAt = $null
 $bot = $null
+$secondBot = $null
 $startAt = [DateTimeOffset]::Now
 $result = 'FAIL'
 try {
@@ -81,7 +84,8 @@ try {
     if ($BotBinary) {
         $botInfo = [Diagnostics.ProcessStartInfo]::new()
         $botInfo.FileName = $botPath
-        $botInfo.Arguments = '"{0}" 127.0.0.1:{1}' -f $dataPath, $port
+        $botSeconds = if ($Reconnect) { $LifecycleStartSeconds + 4 } else { [Math]::Max(1, $RunSeconds - 1) }
+        $botInfo.Arguments = 'join --data "{0}" --server 127.0.0.1:{1} --seconds {2}' -f $dataPath, $port, $botSeconds
         $botInfo.UseShellExecute = $false
         $botInfo.CreateNoWindow = $true
         $bot = [Diagnostics.Process]::Start($botInfo)
@@ -89,6 +93,7 @@ try {
     $reloadSent = $false
     $unloadSent = $false
     $loadSent = $false
+    $secondReloadAt = $null
     while ($uptime.Elapsed.TotalSeconds -lt $RunSeconds) {
         if ($process.HasExited) { throw "Server exited during smoke test: $($process.ExitCode)" }
         if ($ReloadPluginId -and -not $reloadSent -and $uptime.Elapsed.TotalSeconds -ge $LifecycleStartSeconds) {
@@ -96,12 +101,30 @@ try {
             $process.StandardInput.Flush()
             $reloadSent = $true
         }
-        if ($ReloadPluginId -and -not $unloadSent -and $uptime.Elapsed.TotalSeconds -ge ($LifecycleStartSeconds + 1)) {
+        if ($Reconnect -and $reloadSent -and $null -eq $secondBot -and $bot.HasExited) {
+            if ($bot.ExitCode -ne 0) { throw 'First bot failed' }
+            $events = Get-Content -Raw -LiteralPath $ExpectedPluginLog -ErrorAction SilentlyContinue
+            if ($events -and $events.Contains('leaving:')) {
+                $botInfo.Arguments = 'join --data "{0}" --server 127.0.0.1:{1} --seconds 6' -f $dataPath, $port
+                $secondBot = [Diagnostics.Process]::Start($botInfo)
+            }
+        }
+        if ($Reconnect -and $null -ne $secondBot -and $null -eq $secondReloadAt) {
+            $events = Get-Content -Raw -LiteralPath $ExpectedPluginLog -ErrorAction SilentlyContinue
+            if ($events -and [regex]::Matches($events, '(?m)^joined:').Count -ge 2) {
+                $process.StandardInput.WriteLine("slforge reload $ReloadPluginId")
+                $process.StandardInput.Flush()
+                $secondReloadAt = $uptime.Elapsed.TotalSeconds
+            }
+        }
+        $unloadAt = if ($Reconnect) { if ($null -ne $secondReloadAt) { $secondReloadAt + 1 } else { [double]::PositiveInfinity } } else { $LifecycleStartSeconds + 1 }
+        if ($ReloadPluginId -and -not $unloadSent -and $uptime.Elapsed.TotalSeconds -ge $unloadAt) {
             $process.StandardInput.WriteLine("slforge unload $ReloadPluginId")
             $process.StandardInput.Flush()
             $unloadSent = $true
         }
-        if ($LoadPluginDirectory -and -not $loadSent -and $uptime.Elapsed.TotalSeconds -ge ($LifecycleStartSeconds + 2)) {
+        $loadAt = if ($Reconnect) { if ($null -ne $secondReloadAt) { $secondReloadAt + 2 } else { [double]::PositiveInfinity } } else { $LifecycleStartSeconds + 2 }
+        if ($LoadPluginDirectory -and -not $loadSent -and $uptime.Elapsed.TotalSeconds -ge $loadAt) {
             $process.StandardInput.WriteLine("slforge load $LoadPluginDirectory")
             $process.StandardInput.Flush()
             $loadSent = $true
@@ -114,6 +137,7 @@ try {
     if (-not $process.WaitForExit(15000)) { throw 'Graceful shutdown timed out' }
     if ($process.ExitCode -ne 0) { throw "Server exit code: $($process.ExitCode)" }
     if ($null -ne $bot -and (-not $bot.WaitForExit(20000) -or $bot.ExitCode -ne 0)) { throw 'Bot did not exit successfully' }
+    if ($Reconnect -and ($null -eq $secondBot -or -not $secondBot.WaitForExit(20000) -or $secondBot.ExitCode -ne 0)) { throw 'Second bot did not exit successfully' }
     if ($ExpectedPluginLog) {
         $pluginLog = Get-Content -Raw -LiteralPath $ExpectedPluginLog
         foreach ($event in @('added:', 'joined:', 'leaving:')) {
@@ -125,6 +149,11 @@ try {
              $pluginLog.Contains('stale-player-fail') -or
              $pluginLog.Contains('stale-object-fail'))) {
             throw 'Stale player/object handle verification failed'
+        }
+        if ($Reconnect -and ([regex]::Matches($pluginLog, '(?m)^joined:').Count -lt 2 -or
+            [regex]::Matches($pluginLog, '(?m)^leaving:').Count -lt 2 -or
+            [regex]::Matches($pluginLog, '(?m)^handles-captured').Count -lt 2)) {
+            throw 'Reconnect did not complete both joins, departures and handle captures'
         }
         if ([regex]::Matches($pluginLog, '(?m)^enabled\r?$').Count -lt 3 -or
             [regex]::Matches($pluginLog, '(?m)^disabled\r?$').Count -lt 3) {

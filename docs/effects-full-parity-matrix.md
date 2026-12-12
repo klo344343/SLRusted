@@ -1,5 +1,9 @@
 # Status effects: full parity matrix (14.2.9)
 
+> Historical inventory and snapshot of evidence. Current open effects work is recorded
+> in [the consolidation matrix](gameplay-coverage-matrix.md); historical counts do not
+> establish current completeness.
+
 This matrix inventories all **73** status effects in the extracted 14.2.9 schema and records
 the server-side parity of each one. Facts come from the locally generated `data/schema/schema.json`,
 `data/world/identities.json` (the `Player` prefab's `PlayerEffectsController`), and the locally
@@ -22,7 +26,7 @@ list. Holiday effects are excluded from `AllEffects` for the active holiday, so 
 Stock 14.2.9 compiles `HolidayType.None`: 56 available effects; Christmas 62, Halloween 69,
 AprilFools 60.
 
-Counts: **45 IMPLEMENTED**, **15 PARTIAL**, **7 MISSING**, **6 CLIENT_QA_REQUIRED**.
+Counts: **45 IMPLEMENTED**, **17 PARTIAL**, **5 MISSING**, **6 CLIENT_QA_REQUIRED**.
 
 | # | Effect (Rust variant) | Script | ID (N/C/H/A) | Status | Evidence / gap |
 |---:|---|---|---|---|---|
@@ -31,7 +35,7 @@ Counts: **45 IMPLEMENTED**, **15 PARTIAL**, **7 MISSING**, **6 CLIENT_QA_REQUIRE
 | 3 | `AmnesiaItems` | `CustomPlayerEffects.AmnesiaItems` | 2 / 2 / 2 / 2 | PARTIAL | Lifecycle and sync are ported; `_blockedUsableItems`/`_blockDelay` are not in `identities.json`, so blocked-usable/reload pulses cannot be reproduced. |
 | 4 | `Asphyxiated` | `CustomPlayerEffects.Asphyxiated` | 3 / 3 / 3 / 3 | PARTIAL | 5% stamina per tick, the zero-stamina 2 damage hit, `RainbowTaste` scaling and stamina-regen gate are ported; no in-game drowning activation source is wired. |
 | 5 | `Scp1344` | `CustomPlayerEffects.Scp1344` | 4 / 4 / 4 / 4 | PARTIAL | Lifecycle and sync are ported; wearables, the X-ray provider and the invisibility bypass flag are client-side and not verified. |
-| 6 | `Scp1344Detected` | `CustomPlayerEffects.Scp1344Detected` | 5 / 5 / 5 / 5 | MISSING | No `Scp1344HumanXrayProvider` observer or `ServerRegisterObserver` path in Rust; the enum and SyncList byte exist. |
+| 6 | `Scp1344Detected` | `CustomPlayerEffects.Scp1344Detected` | 5 / 5 / 5 / 5 | PARTIAL | Active visors mark nearby enemy first-person players, including behind walls, and exclude stalking SCP-106. Client rendering and sound require verification. |
 | 7 | `Bleeding` | `CustomPlayerEffects.Bleeding` | 6 / 6 / 6 / 6 | IMPLEMENTED | Tick interval from prefab, damage halving/clamp, medkit heal, SCP-500 damage reset and pulses to the owner plus spectators. |
 | 8 | `Blurred` | `CustomPlayerEffects.Blurred` | 7 / 7 / 7 / 7 | CLIENT_QA_REQUIRED | Client post-process effect: availability, prefab order and SyncList byte are correct. |
 | 9 | `Burned` | `CustomPlayerEffects.Burned` | 8 / 8 / 8 / 8 | IMPLEMENTED | A7 cone and candy activation, additive duration, medkit/SCP-500 healing, the `1 + 0.25 * RainbowTaste.CurrentMultiplier` damage modifier and `Spicy` application are ported. |
@@ -74,7 +78,7 @@ Counts: **45 IMPLEMENTED**, **15 PARTIAL**, **7 MISSING**, **6 CLIENT_QA_REQUIRE
 | 46 | `BecomingFlamingo` | `CustomPlayerEffects.BecomingFlamingo` | - / 45 / - / 44 | IMPLEMENTED | Holiday availability and the SCP-1507 role-change keep/clear split are covered by a unit test. |
 | 47 | `Blindness` | `CustomPlayerEffects.Blindness` | 44 / 46 / 45 / 45 | IMPLEMENTED | Flashed conflict and SCP-500 intensity reduction to 15 are ported; visuals need the client. |
 | 48 | `SeveredEyes` | `CustomPlayerEffects.SeveredEyes` | 45 / 47 / 46 / 46 | PARTIAL | Tick damage and prefab damage value exist; the `Scp1344HumanXrayProvider` source and client X-ray are not wired. |
-| 49 | `PitDeath` | `CustomPlayerEffects.PitDeath` | 46 / 48 / 47 / 47 | MISSING | No `PitKiller` map volume activation; only `AllowEnabling` override and SyncList byte exist. |
+| 49 | `PitDeath` | `CustomPlayerEffects.PitDeath` | 46 / 48 / 47 / 47 | PARTIAL | Extracted room and Nuke/Cargo elevator volumes activate `PitDeath` on entry. Fall damage is suppressed until the player lands or the effect reaches its fallback delay. The elevator sends the squish sound RPC. The animated Chaos vehicle trigger and client sound verification are pending. |
 | 50 | `Scp559Effect` | `Scp559Effect` | - / 49 / - / 48 | PARTIAL | Holiday availability, ID 49 at Christmas, movement/stamina modifiers and the 0.8 reload / 0.7 draw / 1.1 recoil weapon parameters are ported; prefab visual/voice fields are not extracted. |
 | 51 | `Scp956Target` | `Scp956Target` | - / 50 / - / 49 | IMPLEMENTED | Holiday availability, 2.2 s/10 s delay by intensity, movement lock and item selection are ported. |
 | 52 | `Snowed` | `Snowed` | - / 51 / - / 50 | IMPLEMENTED | Snowball flight applies the effect with the prefab duration; visuals need the client. |
@@ -117,5 +121,5 @@ Counts: **45 IMPLEMENTED**, **15 PARTIAL**, **7 MISSING**, **6 CLIENT_QA_REQUIRE
 - Client-only presentation (volumes, post-process, audio, models, HUD strings) is never counted
   as server IMPLEMENTED: it is listed as CLIENT_QA_REQUIRED or named as a gap in the row.
 - Data-blocked rows stay PARTIAL/MISSING: `AmnesiaItems`, `Hypothermia`, `PocketCorroding`,
-  `Sinkhole`, `PitDeath`, `Scp1344Detected`, `SeveredEyes`, `Scp559Effect`, `Prismatic` cloud
+  `Sinkhole`, `SeveredEyes`, `Scp559Effect`, `Prismatic` cloud
   volume, `WhiteCandy` collision/item blocker and `InsufficientLighting`.

@@ -78,6 +78,7 @@ impl Workstations {
         payload: &[u8],
         player_position: [f32; 3],
         alive: bool,
+        now: f64,
     ) -> bool {
         let mut reader = NetworkReader::new(payload);
         let (Ok(net_id), Ok(collider_id)) = (reader.read_u32(), reader.read_u8()) else {
@@ -116,7 +117,7 @@ impl Workstations {
         }
         let changed = instance
             .state
-            .activate(collider_id == instance.activate_collider);
+            .activate(collider_id == instance.activate_collider, now);
         if changed {
             Self::write_status(world, instance, Status::PoweringUp);
         }
@@ -127,7 +128,7 @@ impl Workstations {
         &mut self,
         schema: &Schema,
         world: &mut World,
-        dt: f32,
+        now: f64,
         alive_positions: &[[f32; 3]],
     ) {
         for (net_id, instance) in &mut self.instances {
@@ -137,7 +138,7 @@ impl Workstations {
                     && (p[1] - pos[1]).abs() < STANDBY_DISTANCE
                     && (p[2] - pos[2]).abs() < STANDBY_DISTANCE
             });
-            if let Some(status) = instance.state.update(dt, nearby)
+            if let Some(status) = instance.state.update(now, nearby)
                 && let Some(object) = world.get_mut(*net_id)
             {
                 let _ = set_sync_var(
@@ -208,7 +209,7 @@ impl super::Session {
         self.workstations.add(net_id, template, position, rotation);
     }
 
-    pub fn update_workstations(&mut self, world: &mut World, dt: f32) {
+    pub fn update_workstations(&mut self, world: &mut World, now: f64) {
         let positions: Vec<_> = self
             .roles
             .values()
@@ -217,7 +218,7 @@ impl super::Session {
             .filter(|p| p.iter().all(|v| v.is_finite()))
             .collect();
         self.workstations
-            .update(&self.schema, world, dt, &positions);
+            .update(&self.schema, world, now, &positions);
     }
 
     pub fn on_workstation_interact(
@@ -225,15 +226,17 @@ impl super::Session {
         conn: ConnectionId,
         world: &mut World,
         payload: &[u8],
+        now: f64,
     ) -> bool {
         if payload.len() != 5 {
             return false;
         }
-        if !self.roles.get(&conn).is_some_and(|r| r.is_alive()) {
+        if !self.can_interact(conn) {
             return true;
         }
         let position = self.roles.get(&conn).map_or([f32::NAN; 3], |r| r.position);
-        self.workstations.interact(world, payload, position, true)
+        self.workstations
+            .interact(world, payload, position, true, now)
     }
 
     pub fn workstation_handles(&self, net_id: u32) -> bool {

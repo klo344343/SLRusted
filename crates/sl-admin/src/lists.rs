@@ -50,8 +50,8 @@ impl UserIdFile {
 
     fn reload(&mut self) -> io::Result<()> {
         self.users.clear();
-        if !self.store.exists() {
-            return self.store.write_string(USER_ID_LIST_HEADER);
+        if let Some(path) = self.store.path() {
+            crate::fileio::create_file(path, USER_ID_LIST_HEADER.as_bytes())?;
         }
         self.users = parse_user_ids(&self.store.read()?);
         Ok(())

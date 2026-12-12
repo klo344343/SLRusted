@@ -19,6 +19,7 @@ pub(crate) struct ChannelIo<'a> {
     /// Received packets: for reliable channels they go through `AddReliablePacket` (fragment
     /// reassembly), for sequenced channels straight to the user.
     pub received: &'a mut Vec<Received>,
+    pub retransmits: &'a mut u64,
 }
 
 pub(crate) enum Received {
@@ -49,8 +50,23 @@ impl Channel {
 
     pub fn add_to_queue(&mut self, packet: Packet) {
         match self {
-            Channel::Reliable(c) => c.outgoing.push_back(packet),
-            Channel::Sequenced(c) => c.outgoing.push_back(packet),
+            Channel::Reliable(c) => {
+                c.bytes += packet.len();
+                c.outgoing.push_back(packet);
+            }
+            Channel::Sequenced(c) => {
+                if c.reliable {
+                    c.bytes += packet.len();
+                }
+                c.outgoing.push_back(packet);
+            }
+        }
+    }
+
+    pub fn reliable_bytes(&self) -> usize {
+        match self {
+            Channel::Reliable(c) => c.bytes,
+            Channel::Sequenced(c) => c.bytes,
         }
     }
 
@@ -76,6 +92,7 @@ struct PendingPacket {
     packet: Option<Packet>,
     timestamp: i64,
     sent: bool,
+    charge: usize,
 }
 
 impl PendingPacket {
@@ -89,6 +106,7 @@ impl PendingPacket {
             return true;
         }
         self.timestamp = io.now_ticks;
+        *io.retransmits += u64::from(self.sent);
         self.sent = true;
         io.send.push(packet.clone());
         true
@@ -100,6 +118,7 @@ pub(crate) struct ReliableChannel {
     ordered: bool,
     delivery: DeliveryMethod,
     outgoing: VecDeque<Packet>,
+    bytes: usize,
     outgoing_acks: Packet,
     pending: Vec<PendingPacket>,
     received_packets: Vec<Option<Packet>>,
@@ -127,12 +146,14 @@ impl ReliableChannel {
                 DeliveryMethod::ReliableUnordered
             },
             outgoing: VecDeque::new(),
+            bytes: 0,
             outgoing_acks,
             pending: vec![
                 PendingPacket {
                     packet: None,
                     timestamp: 0,
-                    sent: false
+                    sent: false,
+                    charge: 0,
                 };
                 WINDOW_SIZE
             ],
@@ -147,10 +168,11 @@ impl ReliableChannel {
     }
 
     /// `GetNextOutgoingPacket`: packs as many small queued packets as fit into a ReliableMerged.
-    fn next_outgoing_packet(&mut self, mtu: usize) -> Packet {
+    fn next_outgoing_packet(&mut self, mtu: usize) -> (Packet, usize) {
         let capacity = mtu - CHANNELED_HEADER_SIZE;
         let mut merged: Option<Packet> = None;
         let mut used = 0usize;
+        let mut charge = 0usize;
         while let Some(next) = self.outgoing.front() {
             if next.is_fragmented() {
                 break;
@@ -169,17 +191,22 @@ impl ReliableChannel {
             write_u16(&mut m.0, at, payload as u16);
             m.0[at + 2..at + 2 + payload].copy_from_slice(&next.0[CHANNELED_HEADER_SIZE..]);
             used += payload + 2;
+            charge += next.len();
             self.outgoing.pop_front();
         }
         match merged {
             Some(mut m) => {
                 m.0.truncate(CHANNELED_HEADER_SIZE + used);
-                m
+                (m, charge)
             }
-            None => self
-                .outgoing
-                .pop_front()
-                .expect("called with a non-empty queue"),
+            None => {
+                let packet = self
+                    .outgoing
+                    .pop_front()
+                    .expect("called with a non-empty queue");
+                let charge = packet.len();
+                (packet, charge)
+            }
         }
     }
 
@@ -191,11 +218,12 @@ impl ReliableChannel {
         while !self.outgoing.is_empty()
             && relative_sequence(self.local_sequence, self.local_window_start) < WINDOW_SIZE as i32
         {
-            let mut packet = self.next_outgoing_packet(io.mtu);
+            let (mut packet, charge) = self.next_outgoing_packet(io.mtu);
             packet.set_sequence(self.local_sequence as u16);
             packet.set_channel_id(self.id);
             let slot = &mut self.pending[self.local_sequence as usize % WINDOW_SIZE];
             slot.packet = Some(packet);
+            slot.charge = charge;
             slot.sent = false;
             self.local_sequence = (self.local_sequence + 1) % MAX_SEQUENCE;
         }
@@ -228,7 +256,10 @@ impl ReliableChannel {
                 if seq == self.local_window_start {
                     self.local_window_start = (self.local_window_start + 1) % MAX_SEQUENCE;
                 }
-                self.pending[idx].packet = None;
+                if self.pending[idx].packet.take().is_some() {
+                    self.bytes -= self.pending[idx].charge;
+                    self.pending[idx].charge = 0;
+                }
             }
             seq = (seq + 1) % MAX_SEQUENCE;
         }
@@ -318,6 +349,7 @@ impl ReliableChannel {
 pub(crate) struct SequencedChannel {
     id: u8,
     reliable: bool,
+    bytes: usize,
     outgoing: VecDeque<Packet>,
     local_sequence: i32,
     remote_sequence: u16,
@@ -337,6 +369,7 @@ impl SequencedChannel {
         Self {
             id,
             reliable,
+            bytes: 0,
             outgoing: VecDeque::new(),
             local_sequence: 0,
             remote_sequence: 0,
@@ -354,6 +387,7 @@ impl SequencedChannel {
                 && let Some(last) = &self.last_packet
             {
                 self.last_packet_send_time = io.now_ticks;
+                *io.retransmits += 1;
                 io.send.push(last.clone());
             }
         } else {
@@ -363,8 +397,12 @@ impl SequencedChannel {
                 packet.set_channel_id(self.id);
                 io.send.push(packet.clone());
                 if self.reliable && self.outgoing.is_empty() {
+                    if let Some(old) = self.last_packet.replace(packet) {
+                        self.bytes -= old.len();
+                    }
                     self.last_packet_send_time = io.now_ticks;
-                    self.last_packet = Some(packet);
+                } else if self.reliable {
+                    self.bytes -= packet.len();
                 }
             }
         }
@@ -390,8 +428,9 @@ impl SequencedChannel {
                     .last_packet
                     .as_ref()
                     .is_some_and(|l| l.sequence() == packet.sequence())
+                && let Some(last) = self.last_packet.take()
             {
-                self.last_packet = None;
+                self.bytes -= last.len();
             }
             return false;
         }

@@ -757,14 +757,28 @@ fn abilities_example_boosts_and_drains_health() {
         .lists[0]
         .items()[index][0];
     assert_eq!(intensity, 60);
-    // Moving drains 5 HP/s: two teleports 0.1 s apart give the player a velocity. An earlier
-    // update starts the frame clock so the drain step has a non-zero delta time.
+    // SSAbilitiesExample.OnUpdate checks the FpcMotor's current horizontal velocity.
+    // ServerOverridePosition gets the player to a destination without a movement step.
     f.session
         .update(&f.players, &mut f.world, &mut f.server, &[], 2.9);
     assert!(f.session.teleport(1, [0.0, 0.0, 0.0], &mut f.server, 3.0));
     assert!(f.session.teleport(1, [0.2, 0.0, 0.0], &mut f.server, 3.1));
     f.session
         .update(&f.players, &mut f.world, &mut f.server, &[], 3.2);
+    assert_eq!(f.session.health(1).unwrap().health, health_before);
+    let mut movement = NetworkWriter::new();
+    sl_game::fpc::SyncData {
+        movement_state: sl_game::motor::state::WALKING,
+        position: Some(f.session.waypoints.relative([0.4, 0.0, 0.0])),
+        rotation: None,
+        custom: false,
+    }
+    .write(&mut movement);
+    assert!(f.session.on_fpc_from_client(1, movement.as_bytes()));
+    for now in [3.3, 3.4] {
+        f.session
+            .update(&f.players, &mut f.world, &mut f.server, &[], now);
+    }
     let health_after = f.session.health(1).unwrap().health;
     assert!(
         health_after < health_before,

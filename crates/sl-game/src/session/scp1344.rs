@@ -107,7 +107,13 @@ impl Session {
         };
         if status == status::IDLE && serial == 0 && self.scp1344_synced.insert(handle.net_id) {
             for (&owner, visor) in &self.scp1344.active {
-                if visor.phase != Phase::Using && self.visor_held(owner, visor.serial) {
+                let can_replay = match visor.phase {
+                    Phase::Using => false,
+                    // A worn visor deselects itself but remains in the owner's inventory.
+                    Phase::Worn => self.visor_owned(owner, visor.serial),
+                    _ => self.visor_held(owner, visor.serial),
+                };
+                if can_replay {
                     server.send_packed(
                         conn,
                         &packet(visor.serial, visor.phase.status()),
@@ -236,6 +242,13 @@ impl Session {
         self.inventories.as_ref().and_then(|inv| inv.current(conn)) == Some((serial, item::SCP1344))
     }
 
+    fn visor_owned(&self, conn: ConnectionId, serial: u16) -> bool {
+        self.inventories
+            .as_ref()
+            .and_then(|inv| inv.item_by_serial(conn, serial))
+            == Some(item::SCP1344)
+    }
+
     fn visor_blindness(
         &mut self,
         conn: ConnectionId,
@@ -290,11 +303,7 @@ impl Session {
             .collect();
         for (conn, mut visor) in active {
             let held = self.visor_held(conn, visor.serial);
-            let owned = self
-                .inventories
-                .as_ref()
-                .and_then(|inv| inv.item_by_serial(conn, visor.serial))
-                == Some(item::SCP1344);
+            let owned = self.visor_owned(conn, visor.serial);
             if !owned
                 || (!held
                     && matches!(
@@ -385,6 +394,51 @@ impl Session {
             visor.since = now;
             self.scp1344.active.insert(conn, visor);
             self.send_to_authenticated(server, &packet(visor.serial, next.status()), now);
+        }
+        self.update_visor_detection(players, world);
+    }
+
+    /// `Scp1344HumanXrayProvider` tracks enemies within range even behind walls.
+    fn update_visor_detection(&mut self, players: &Players, world: &mut World) {
+        let now = self.simulation_now;
+        let observers = self.effects.owners(Effect::Scp1344, now);
+        let targets = self.order.clone();
+        for target in targets {
+            let detected = self.roles.get(&target).is_some_and(|role| {
+                if !crate::roles::is_fpc(role.role)
+                    || self.scp106.get(&target).is_some_and(|scp| scp.stalk_active)
+                {
+                    return false;
+                }
+                let range = if self.rooms.last_known_zone(target) == crate::zones::zone::SURFACE {
+                    48.0
+                } else {
+                    26.0
+                };
+                observers.iter().any(|&owner| {
+                    owner != target
+                        && crate::roles::is_enemy(self.team_of(owner), self.team_of(target))
+                        && self.roles.get(&owner).is_some_and(|observer| {
+                            crate::geometry::sqr_distance(
+                                self.camera(owner, observer).position,
+                                role.position,
+                            ) < range * range
+                        })
+                })
+            });
+            let active = self.effects.active(target, Effect::Scp1344Detected, now);
+            if detected && !active {
+                self.effects.enable_until_disabled(
+                    target,
+                    Effect::Scp1344Detected,
+                    now,
+                    players,
+                    world,
+                );
+            } else if !detected && active {
+                self.effects
+                    .disable(target, Effect::Scp1344Detected, players, world);
+            }
         }
     }
 

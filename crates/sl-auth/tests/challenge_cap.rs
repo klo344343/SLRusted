@@ -48,10 +48,10 @@ impl ServerView for Server {
     }
 }
 
-/// A 14.2.9 offline request with no challenge answer (asks for a challenge).
+/// A 15.0.0 offline request with no challenge answer (asks for a challenge).
 fn request() -> Vec<u8> {
     let mut w = DataWriter::new();
-    w.put_u8(0).put_u8(14).put_u8(2).put_u8(9).put_bool(false);
+    w.put_u8(0).put_u8(15).put_u8(0).put_u8(0).put_bool(false);
     w.put_i32(0);
     w.into_bytes()
 }

@@ -64,14 +64,17 @@ fn generator_native_collider_sequence_unlocks_opens_and_engages() {
             .unwrap()
             .point
     };
-    let required_permission = template
+    let gen_settings = &template
         .behaviours
         .iter()
         .find(|b| b.script == "MapGeneration.Distributors.Scp079Generator")
         .unwrap()
-        .settings["_requiredPermission"]
-        .as_u64()
-        .unwrap() as u16;
+        .settings;
+    let required_permission = gen_settings["_requiredPermission"].as_u64().unwrap() as u16;
+    // Prefab timings (15.0: door toggle cooldown 3 s, lever delay 0.4 s); the
+    // timeline below is anchored to them instead of the 14.2.9 values.
+    let door_cooldown = gen_settings["_doorToggleCooldownTime"].as_f64().unwrap();
+    let lever_delay = gen_settings["_leverDelay"].as_f64().unwrap();
     let interactor = |id: u8| Interactor {
         position: point(id),
         alive: true,
@@ -141,6 +144,8 @@ fn generator_native_collider_sequence_unlocks_opens_and_engages() {
         ),
         Interaction::Changed(net_id),
     );
+    // The switch is gated by the door-toggle cooldown from the toggle at 1.2.
+    let t_switch = 1.2 + door_cooldown + 0.1;
     assert_eq!(
         generators.interact(
             net_id,
@@ -149,18 +154,20 @@ fn generator_native_collider_sequence_unlocks_opens_and_engages() {
             false,
             4,
             HubFootprint::new("D-9341", role::CLASS_D),
-            2.2,
+            t_switch,
             &mut world,
             &mut server,
         ),
         Interaction::Changed(net_id),
     );
-    assert!(generators.update(&mut world, 5.0).is_empty());
+    let t_update = t_switch + 2.8;
+    assert!(generators.update(&mut world, t_update).is_empty());
     assert_eq!(
         generator_sync_time(&world, template, net_id),
         125,
         "SyncTime is published before progress advances"
     );
+    let t_off = (t_update + 0.1).max(t_switch + door_cooldown + 0.1);
     assert_eq!(
         generators.interact(
             net_id,
@@ -169,18 +176,19 @@ fn generator_native_collider_sequence_unlocks_opens_and_engages() {
             false,
             4,
             HubFootprint::new("D-9341", role::CLASS_D),
-            5.1,
+            t_off,
             &mut world,
             &mut server,
         ),
         Interaction::Changed(net_id),
     );
-    assert!(generators.update(&mut world, 6.1).is_empty());
+    assert!(generators.update(&mut world, t_off + 1.0).is_empty());
     assert_eq!(
         generator_sync_time(&world, template, net_id),
         122,
         "deactivation decays partial progress"
     );
+    let t_on = t_off + door_cooldown + 0.1;
     assert_eq!(
         generators.interact(
             net_id,
@@ -189,25 +197,57 @@ fn generator_native_collider_sequence_unlocks_opens_and_engages() {
             false,
             4,
             HubFootprint::new("D-9341", role::CLASS_D),
-            6.2,
+            t_on,
             &mut world,
             &mut server,
         ),
         Interaction::Changed(net_id),
     );
-    assert!(generators.update(&mut world, 6.6).is_empty());
+    assert!(
+        generators
+            .update(&mut world, t_on + lever_delay - 0.1)
+            .is_empty()
+    );
     assert_eq!(
         generator_sync_time(&world, template, net_id),
         123,
         "partial progress decays during the lever delay"
     );
-    assert!(generators.update(&mut world, 6.8).is_empty());
-    assert!(generators.update(&mut world, 131.6).is_empty());
-    let engaged = generators.update(&mut world, 131.8);
+    assert!(
+        generators
+            .update(&mut world, t_on + lever_delay + 0.1)
+            .is_empty()
+    );
+    assert!(
+        generators
+            .update(&mut world, t_on + lever_delay + 125.2)
+            .is_empty()
+    );
+    let t_engaged = t_on + lever_delay + 125.4;
+    let engaged = generators.update(&mut world, t_engaged);
     assert_eq!(engaged.len(), 1);
     assert_eq!(engaged[0].net_id, net_id);
     assert_eq!(
         engaged[0].actor,
         Some((4, HubFootprint::new("D-9341", role::CLASS_D)))
     );
+
+    let admin_case = world.spawn(&mut server, instantiate(template), None, t_engaged + 0.2);
+    assert!(generators.add(admin_case, template, position, rotation, t_engaged + 0.2));
+    let (result, feedback) = generators.interact_with_feedback(
+        admin_case,
+        sl_game::generators::collider::DOOR,
+        Interactor {
+            bypass: true,
+            ..denied
+        },
+        false,
+        4,
+        HubFootprint::new("D-9341", role::CLASS_D),
+        t_engaged + 0.3,
+        &mut world,
+        &mut server,
+    );
+    assert_eq!(result, Interaction::Changed(admin_case));
+    assert!(feedback.is_none(), "admin bypass uses no keycard callback");
 }

@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use mirror_proto::NetworkWriter;
 use mirror_proto::component::serialize_component;
+use mirror_proto::{NetworkReader, NetworkWriter};
 use sl_game::player::{PlayerConfig, PlayerFactory};
 use sl_net::world::NetObject;
 use sl_proto::{Schema, Templates};
@@ -51,7 +51,7 @@ fn fresh_player_matches() {
 
 #[test]
 fn host_player_matches() {
-    let Some((factory, oracle)) = data() else {
+    let Some((mut factory, oracle)) = data() else {
         return;
     };
     let host = oracle["spawned"]
@@ -60,24 +60,39 @@ fn host_player_matches() {
         .iter()
         .find(|o| o["object"].as_str().unwrap().starts_with("Player"))
         .unwrap();
-    // The random salt is the oracle's; it is a plain string after the safety byte.
-    let ecm = host["behaviours"]
-        .as_array()
+    let payload = |script: &str| -> Vec<u8> {
+        let component = host["behaviours"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["script"] == script)
+            .unwrap();
+        let hex = component["initial"].as_str().unwrap();
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    // The leading byte is Mirror's component safety byte. Use the reference server's
+    // configuration and clock as inputs before comparing all replicated component bytes.
+    let settings = payload("CharacterClassManager");
+    let mut settings = NetworkReader::new(&settings[1..]);
+    factory.config.pastebin = settings.read_string().unwrap().unwrap_or_default();
+    factory.config.slots = settings.read_u16().unwrap();
+    let encryption = payload("EncryptedChannelManager");
+    let salt = NetworkReader::new(&encryption[1..])
+        .read_string()
         .unwrap()
-        .iter()
-        .find(|b| b["script"] == "EncryptedChannelManager")
         .unwrap();
-    let hex = ecm["initial"].as_str().unwrap();
-    let bytes: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect();
-    let salt = std::str::from_utf8(&bytes[3..]).unwrap();
+    let time = payload("ServerTime");
+    let startup_seconds = NetworkReader::new(&time[1..]).read_i32().unwrap();
 
     let mut player = factory.instantiate(1).unwrap();
     // The oracle server has no override password (`OverridePasswordEnabled` false).
-    factory.start(&mut player, true, salt, false).unwrap();
-    factory.set_server_time(&mut player, 2).unwrap();
+    factory.start(&mut player, true, &salt, false).unwrap();
+    factory
+        .set_server_time(&mut player, startup_seconds)
+        .unwrap();
     assert_matches(&player, host);
 }
 

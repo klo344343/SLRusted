@@ -6,14 +6,15 @@
 //!
 //! The "every tick" lane stats all files every synthetic tick (the old behaviour). The
 //! "100 ms gate" lane uses the same `PollGate` interval as the server. Both lanes use the
-//! same `sl_config::reload::mtimes` helper and synthetic timestamps, so no sleeps or game
-//! data are needed and the only difference is the gate.
+//! same `sl_config::reload::stamps` helper and synthetic timestamps, so no sleeps or game
+//! data are needed and the only difference is the gate. It samples the mtime+size stamp, not
+//! the full reload (which reads and validates files only when the watcher fires).
 
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use sl_config::reload::{PollGate, mtimes};
+use sl_config::reload::{PollGate, stamps};
 
 fn main() {
     let checks: u64 = std::env::args()
@@ -33,9 +34,9 @@ fn main() {
     let mut found = 0usize;
     let started = Instant::now();
     for _ in 0..checks {
-        found += mtimes(black_box(&files))
+        found += stamps(black_box(&files))
             .iter()
-            .filter(|m| m.is_some())
+            .filter(|m| m.len.is_some())
             .count();
     }
     let every_tick = started.elapsed();
@@ -47,9 +48,9 @@ fn main() {
     for tick in 0..checks {
         if gate.due(base + Duration::from_millis(tick)) {
             polls += 1;
-            found_gated += mtimes(black_box(&files))
+            found_gated += stamps(black_box(&files))
                 .iter()
-                .filter(|m| m.is_some())
+                .filter(|m| m.len.is_some())
                 .count();
         }
     }
@@ -57,11 +58,11 @@ fn main() {
 
     println!("files={} synthetic ticks={checks}", files.len());
     println!(
-        "every tick: {:>9.3} ms ({checks} polls, {found} mtimes)",
+        "every tick: {:>9.3} ms ({checks} polls, {found} stamps)",
         every_tick.as_secs_f64() * 1000.0
     );
     println!(
-        "100 ms gate: {:>8.3} ms ({polls} polls, {found_gated} mtimes)",
+        "100 ms gate: {:>8.3} ms ({polls} polls, {found_gated} stamps)",
         gated.as_secs_f64() * 1000.0
     );
     println!(

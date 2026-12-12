@@ -1,5 +1,9 @@
 # SCP parity matrix — SCP:SL 14.2.9
 
+> Historical audit: later changes invalidate some rows, including SCP-096 PryGate
+> and SCP-106 dispatch. See [the consolidation matrix](gameplay-coverage-matrix.md)
+> for the current scoped findings and unresolved verification.
+
 **Source audit branch:** `fix/scp-full-parity-1429` (historical; integration corrections follow)
 **Integration base:** `1ba09620ebebd5ba641bd8b994e0e6e4887ea7ed`
 **Game build:** 14.2.9 Release (Unity 6000.0.43f1)

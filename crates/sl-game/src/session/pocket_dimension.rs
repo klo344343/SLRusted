@@ -1,3 +1,6 @@
+use mirror_proto::{NetworkWriter, message_id, pack};
+use rand::Rng;
+use sl_net::server::RELIABLE;
 use sl_net::world::World;
 use sl_net::{ConnectionId, MirrorServer};
 
@@ -5,7 +8,7 @@ use crate::damage::{DamageHandler, Outcome, translation};
 use crate::effects::Effect as Status;
 use crate::players::Players;
 use crate::session::Session;
-use crate::zones::room_name;
+use crate::zones::{room_name, zone};
 
 impl Session {
     /// Register a scene PocketDimensionTeleport after its identity has been instantiated.
@@ -40,6 +43,130 @@ impl Session {
         self.pocket_dimension.remove_item(net_id);
     }
 
+    /// `Scp106PocketItemManager.OnAdded` classifies each new pickup once. Update only visits
+    /// tracked Pocket items and drops tracks when the pickup leaves or is destroyed.
+    pub fn update_pocket_item_lifecycle(
+        &mut self,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        // Collision data is attached asynchronously. Hold new pickups until the fallback
+        // room raycast and the return position search both have the scene geometry.
+        let Some(physics) = self.physics.as_ref() else {
+            return;
+        };
+        let in_pocket = |position| {
+            self.rooms
+                .room_at(position, Some(physics))
+                .and_then(|room| self.rooms.room_name(room))
+                == Some(room_name::POCKET)
+        };
+        self.pocket_dimension.retain_items(|id| {
+            self.searches
+                .pickup_place(world, id)
+                .is_some_and(|(_, position)| in_pocket(position))
+        });
+        while let Some(net_id) = self.searches.take_new_pickup() {
+            let Some((item_type, position)) = self.searches.pickup_place(world, net_id) else {
+                continue;
+            };
+            if !in_pocket(position) || self.pocket_dimension.tracks(net_id) {
+                continue;
+            }
+            // 15.0 `Scp106PocketItemManager.GetRarity`: +1 for the
+            // MilitaryEquipment flag, +1 Rare / +2 Unique from ItemRarity.
+            let (flags, rarity_value) = self.inventories.as_ref().map_or((0, 0), |items| {
+                (items.tier_flags(item_type), items.rarity(item_type))
+            });
+            if let Some(return_position) = self.pocket_item_return_position() {
+                let military = self
+                    .schema
+                    .enum_value("ItemFlags", "MilitaryEquipment")
+                    .is_some_and(|mask| i64::from(flags) & mask != 0);
+                let rarity = (military as i32
+                    + match rarity_value {
+                        1 => 1,
+                        2 => 2,
+                        _ => 0,
+                    })
+                .max(0) as usize;
+                self.pocket_dimension
+                    .add_item(net_id, rarity, return_position, now);
+            }
+        }
+        self.update_pocket_items(world, server, now);
+    }
+
+    /// `Scp106PocketItemManager.GetRandomValidSpawnPosition`: a roof point above a player
+    /// outside Pocket, else above a Heavy Containment or Entrance room. Random among the first
+    /// 64 valid points, like the original's `ValidPositionsNonAlloc` cap.
+    fn pocket_item_return_position(&self) -> Option<[f32; 3]> {
+        const RAYCAST_RANGE: f32 = 30.0;
+        const SPAWN_OFFSET: f32 = 0.3;
+        const MAX_POSITIONS: usize = 64;
+        let physics = self.physics.as_ref()?;
+        let layers = physics.layers();
+        let mask = layers.index("Player").map_or_else(
+            || layers.mask(&["Default"]),
+            |player| layers.colliding_with(player),
+        );
+        let mut candidates = [[0.0; 3]; MAX_POSITIONS];
+        let mut count = 0;
+        for state in self.order.iter().filter_map(|conn| self.roles.get(conn)) {
+            if !state.is_alive()
+                || !crate::roles::is_fpc(state.role)
+                || self
+                    .rooms
+                    .room_at(state.position, Some(physics))
+                    .and_then(|room| self.rooms.room_name(room))
+                    == Some(room_name::POCKET)
+            {
+                continue;
+            }
+            if let Some(hit) = physics.raycast(state.position, [0.0, 1.0, 0.0], RAYCAST_RANGE, mask)
+            {
+                candidates[count] = [hit.point[0], hit.point[1] - SPAWN_OFFSET, hit.point[2]];
+                count += 1;
+                if count == MAX_POSITIONS {
+                    break;
+                }
+            }
+        }
+        if count == 0 {
+            for room in 0..self.rooms.count() {
+                if !matches!(
+                    self.rooms.room_zone(room),
+                    zone::HEAVY_CONTAINMENT | zone::ENTRANCE
+                ) {
+                    continue;
+                }
+                let Some(origin) = self.rooms.room_position(room) else {
+                    continue;
+                };
+                let Some(hit) = physics.raycast(origin, [0.0, 1.0, 0.0], RAYCAST_RANGE, mask)
+                else {
+                    continue;
+                };
+                let roof = [hit.point[0], hit.point[1] - SPAWN_OFFSET, hit.point[2]];
+                if self
+                    .rooms
+                    .room_at(roof, Some(physics))
+                    .and_then(|room| self.rooms.room_name(room))
+                    == Some(room_name::POCKET)
+                {
+                    continue;
+                }
+                candidates[count] = roof;
+                count += 1;
+                if count == MAX_POSITIONS {
+                    break;
+                }
+            }
+        }
+        (count != 0).then(|| candidates[rand::thread_rng().gen_range(0..count)])
+    }
+
     /// Process `Scp106PocketItemManager.Update` recycle/return actions. The pickup position is
     /// changed on the authoritative object; subsequent spawn snapshots carry the returned pose.
     pub fn update_pocket_items(
@@ -51,11 +178,33 @@ impl Session {
         let actions = self.pocket_dimension.take_item_actions(now);
         for action in &actions {
             match *action {
-                crate::pocket_dimension::ItemAction::Warn { .. } => {}
+                crate::pocket_dimension::ItemAction::Warn { position, .. } => {
+                    const WARNING: &str =
+                        "PlayerRoles.PlayableScps.Scp106.Scp106PocketItemManager+WarningMessage";
+                    let mut writer = NetworkWriter::new();
+                    self.waypoints.relative(position).write(&mut writer);
+                    let packed = pack(message_id(WARNING), writer.as_bytes());
+                    for conn in server
+                        .connections()
+                        .filter(|&conn| server.is_ready(conn))
+                        .collect::<Vec<_>>()
+                    {
+                        server.send_packed(conn, &packed, RELIABLE, now);
+                    }
+                }
                 crate::pocket_dimension::ItemAction::Destroy { net_id } => {
-                    self.searches.forget_pickup(net_id);
+                    if let Some(serial) = self.searches.forget_pickup(net_id) {
+                        Self::retire_pickup_state(
+                            &mut self.inventories,
+                            &mut self.lockers,
+                            &mut self.pocket_dimension,
+                            net_id,
+                            serial,
+                        );
+                    } else {
+                        self.pocket_dimension.remove_item(net_id);
+                    }
                     world.destroy(server, net_id, now);
-                    self.pocket_dimension.remove_item(net_id);
                 }
                 crate::pocket_dimension::ItemAction::Return { net_id, position } => {
                     if let Some(object) = world.get_mut(net_id) {
@@ -73,6 +222,54 @@ impl Session {
             }
         }
         actions
+    }
+
+    /// ServerSetState for PocketCorroding: capture on the zero-to-nonzero transition.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn set_pocket_effect(
+        &mut self,
+        victim: ConnectionId,
+        intensity: u8,
+        duration: f32,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        let clock = self.simulation_now;
+        if intensity == 0 {
+            self.pocket_dimension.forget(victim);
+        } else if duration.is_finite()
+            && !self.effects.active(victim, Status::PocketCorroding, clock)
+            && players
+                .factory
+                .effect_available(Status::PocketCorroding.script())
+            && let Some(position) = self
+                .roles
+                .get(&victim)
+                .filter(|r| r.is_alive() && crate::roles::is_fpc(r.role))
+                .map(|r| r.position)
+            && let Some(mut entrance) = self
+                .rooms_named(room_name::POCKET)
+                .first()
+                .and_then(|&room| self.room_position(room))
+        {
+            entrance[1] += 1.5;
+            if intensity >= 106 || self.teleport(victim, entrance, server, now) {
+                self.pocket_dimension.capture(victim, position, clock);
+                let current = if intensity >= 106 { position } else { entrance };
+                self.rooms.track(victim, current, self.physics.as_ref());
+            }
+        }
+        self.effects.set_state(
+            victim,
+            Status::PocketCorroding,
+            intensity,
+            duration,
+            clock,
+            players,
+            world,
+        );
     }
 
     /// Called by SCP-106's validated attack subroutine after the target receives its initial hit.
@@ -97,9 +294,17 @@ impl Session {
         if !self.teleport(victim, pocket_position, server, now) {
             return false;
         }
-        self.pocket_dimension.capture(victim, position, now);
-        self.effects
-            .enable_until_disabled(victim, Status::PocketCorroding, now, players, world);
+        self.pocket_dimension
+            .capture(victim, position, self.simulation_now);
+        self.rooms
+            .track(victim, pocket_position, self.physics.as_ref());
+        self.effects.enable_until_disabled(
+            victim,
+            Status::PocketCorroding,
+            self.simulation_now,
+            players,
+            world,
+        );
         true
     }
 
@@ -272,13 +477,24 @@ impl Session {
         // `PocketCorroding.OnTick` only damages while the victim's last known room is Pocket;
         // outside it the effect disables itself (and the captive is released).
         let pocket_rooms = self.rooms_named(room_name::POCKET);
-        for (victim, amount) in self.pocket_dimension.take_damage_ticks(now) {
+        for (victim, amount) in self.pocket_dimension.take_damage_ticks(self.simulation_now) {
+            if !self.pocket_dimension.is_captive(victim) {
+                continue;
+            }
+            if !self
+                .effects
+                .active(victim, Status::PocketCorroding, self.simulation_now)
+            {
+                self.pocket_dimension.forget(victim);
+                continue;
+            }
             let in_pocket = self.roles.get(&victim).is_some_and(|r| r.is_alive())
                 && self
                     .current_room(victim)
+                    .or_else(|| self.rooms.last_known_room(victim))
                     .is_some_and(|room| pocket_rooms.contains(&room));
             if !in_pocket {
-                self.pocket_dimension.decayed(victim);
+                self.pocket_dimension.forget(victim);
                 self.effects
                     .disable(victim, Status::PocketCorroding, players, world);
                 continue;

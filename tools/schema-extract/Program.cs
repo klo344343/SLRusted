@@ -25,7 +25,12 @@ var resolver = new DefaultAssemblyResolver();
 resolver.AddSearchDirectory(managedDir);
 var readerParams = new ReaderParameters { AssemblyResolver = resolver };
 
-string[] scannedAssemblies = ["Assembly-CSharp", "Mirror", "Mirror.Components"];
+// 15.0 moved the game code from Assembly-CSharp into Northwood.SCPSL (and
+// central/versioning types into their own assemblies). Scan every layout
+// that is present so one extractor serves both versions.
+string[] scannedAssemblies = new string[] { "Assembly-CSharp", "Northwood.SCPSL", "Northwood.Centrals", "Northwood.Versioning", "Mirror", "Mirror.Components" }
+    .Where(name => File.Exists(Path.Combine(managedDir, name + ".dll")))
+    .ToArray();
 var modules = scannedAssemblies
     .Select(name => ModuleDefinition.ReadModule(Path.Combine(managedDir, name + ".dll"), readerParams))
     .ToList();
@@ -235,7 +240,8 @@ foreach (var (_, type) in allTypes)
 
 // ---- Central Server master key (verifies the token signing key from publickey.php) -------------
 
-var keyCache = allTypes.FirstOrDefault(t => t.Type.FullName == "CentralServerKeyCache").Type;
+var keyCache = allTypes.FirstOrDefault(t => t.Type.FullName == "CentralServerKeyCache"
+    || t.Type.FullName.EndsWith(".CentralServerKeyCache")).Type;
 schema.CentralMasterKeyPem = keyCache?.Methods.Where(m => m.IsConstructor && m.IsStatic && m.HasBody)
     .SelectMany(m => m.Body.Instructions)
     .Where(i => i.OpCode == OpCodes.Ldstr)
@@ -457,7 +463,12 @@ static List<long>? ParseIntArray(Instruction end)
 
 static string ExtractGameVersion(IEnumerable<TypeDefinition> types)
 {
-    var version = types.FirstOrDefault(t => t.FullName == "GameCore.Version");
+    // 15.0 moved the version type into Northwood.Versioning; accept any
+    // scanned type named Version that carries Major/Minor/Revision fields.
+    var version = types.FirstOrDefault(t => t.FullName == "GameCore.Version")
+                ?? types.FirstOrDefault(t => t.Name == "Version"
+                    && t.Fields.Any(f => f.Name == "Major")
+                    && t.Fields.Any(f => f.Name == "Minor"));
     var cctor = version?.Methods.FirstOrDefault(m => m.IsConstructor && m.IsStatic);
     if (cctor == null) return "?";
     var parts = new Dictionary<string, int>();

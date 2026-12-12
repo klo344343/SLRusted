@@ -330,8 +330,8 @@ impl Session {
                 self.set_role_with_flags_and_context(
                     target,
                     role_id,
-                    false,
-                    true,
+                    crate::roles::spawn_flags::ASSIGN_INVENTORY
+                        | crate::roles::spawn_flags::SHOW_INTRO_SCREEN,
                     players,
                     world,
                     server,
@@ -498,8 +498,11 @@ impl Session {
         self.set_role_with_flags_and_context(
             alpha,
             role::ALPHA_FLAMINGO,
-            !detonated,
-            true,
+            if detonated {
+                crate::roles::spawn_flags::ALL & !crate::roles::spawn_flags::USE_SPAWNPOINT
+            } else {
+                crate::roles::spawn_flags::ALL
+            },
             players,
             world,
             server,
@@ -527,8 +530,11 @@ impl Session {
             self.set_role_with_flags_and_context(
                 conn,
                 role::FLAMINGO,
-                !detonated,
-                true,
+                if detonated {
+                    crate::roles::spawn_flags::ALL & !crate::roles::spawn_flags::USE_SPAWNPOINT
+                } else {
+                    crate::roles::spawn_flags::ALL
+                },
                 players,
                 world,
                 server,

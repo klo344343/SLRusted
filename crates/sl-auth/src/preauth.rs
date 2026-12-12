@@ -143,9 +143,9 @@ impl Default for PreauthConfig {
     fn default() -> Self {
         Self {
             version: GameVersion {
-                major: 14,
-                minor: 2,
-                revision: 9,
+                major: 15,
+                minor: 0,
+                revision: 0,
             },
             online_mode: true,
             verified: false,

@@ -101,7 +101,7 @@ impl ItemDatabase {
         let type_names: HashMap<i64, String> = schema
             .enums
             .iter()
-            .find(|e| e.name == "ItemType")
+            .find(|e| e.name == "ItemType" || e.name.ends_with(".ItemType"))
             .map(|e| e.values.iter().map(|v| (v.value, v.name.clone())).collect())
             .unwrap_or_default();
 

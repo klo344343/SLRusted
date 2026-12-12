@@ -209,9 +209,9 @@ impl Session {
         };
         let stats = self.spawnpoints.stats(i32::from(role::SCP_106));
         let (radius, height) = stats.map_or((0.36, 1.8), |s| (s.radius, s.height));
-        let mask = physics.layers.mask(&["Door", "Glass"]);
+        let mask = physics.layers().mask(&["Door", "Glass"]);
         let overlaps = physics.overlap_sphere(me.position, radius.max(height / 2.0), mask);
-        let glass = physics.layers.index("Glass");
+        let glass = physics.layers().index("Glass");
         let mut target = 0.0f32;
         for overlap in overlaps {
             if glass == Some(overlap.layer) {
@@ -297,7 +297,7 @@ impl Session {
             Action::Hitmarker => {
                 let mut w = mirror_proto::NetworkWriter::new();
                 crate::damage::write_hitmarker(&mut w, 1.0);
-                let packed = mirror_proto::pack(self.hitmarker_id, w.as_bytes());
+                let packed = mirror_proto::pack(self.network.hitmarker_id, w.as_bytes());
                 server.send_packed(owner, &packed, sl_net::server::RELIABLE, now);
                 if let Some(target) = players.get(owner) {
                     for &spec in &self.order {
@@ -331,6 +331,26 @@ impl Session {
                 )]
             }
         }
+    }
+
+    /// `VigorBoost.ServerGrant` for SCP-106: `VigorStat.CurValue = MaxValue`.
+    pub fn scp106_boost_vigor(
+        &mut self,
+        conn: ConnectionId,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) -> bool {
+        let Some(state) = self.scp106.get_mut(&conn) else {
+            return false;
+        };
+        let mut out = Vec::new();
+        state.boost_vigor_to_max(&mut out);
+        for a in out {
+            self.run_scp106_action(conn, a, players, world, server, now);
+        }
+        true
     }
 
     /// `Scp106HumeShieldController.HsRegeneration`: only while stalking and hidden.

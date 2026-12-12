@@ -4,8 +4,7 @@
 //!
 //! Line of sight, the teleport destination and what a snap hits are checked against the
 //! collision world (`sl-physics`); without one (no colliders.json) walls do not hide SCP-173 and
-//! a teleport lands on the floor height it stands on. Player hitboxes are upright capsules. The
-//! tantrum needs the `Stained` effect, so it is not ported.
+//! a teleport lands on the floor height it stands on. Player hitboxes are upright capsules.
 
 use std::collections::HashSet;
 
@@ -54,6 +53,8 @@ const SUSTAIN_TIME: f64 = 2.0;
 /// `Scp173TeleportAbility`.
 const BLINK_DISTANCE: f32 = 8.0;
 const BREAKNECK_DISTANCE_MULTIPLIER: f32 = 1.8;
+/// `Scp173TeleportAbility.GlassDestroyRadius`.
+const GLASS_DESTROY_RADIUS: f32 = 0.8;
 const KILL_RADIUS_SQR: f32 = 1.66;
 const KILL_HEIGHT: f32 = 2.2;
 const CLIENT_DISTANCE_ADDITION: f32 = 0.1;
@@ -100,7 +101,7 @@ pub struct Collisions<'a> {
 
 impl<'a> Collisions<'a> {
     pub fn new(world: &'a PhysicsWorld) -> Self {
-        let l = &world.layers;
+        let l = &world.layers();
         let teleport = l
             .index("Player")
             .map_or(l.mask(&["Default"]), |p| l.colliding_with(p));
@@ -264,6 +265,9 @@ pub enum Action {
     Kill(ConnectionId),
     /// `Hitmarker.SendHitmarkerDirectly(owner, 1)`.
     Hitmarker,
+    /// `Scp173TeleportAbility`: `BreakableWindow.Damage(component.health, ...)` on every window
+    /// within `GlassDestroyRadius` of the landing position.
+    BreakWindowsNear { position: Vec3, radius: f32 },
     /// `Scp173TantrumAbility`: spawn a TantrumEnvironmentalHazard at the ground point + 1.25.
     Tantrum(Vec3),
 }
@@ -310,10 +314,23 @@ impl Scp173 {
         }
     }
 
-    /// `AbilityCooldownReset` for SCP-173: `Scp173BreakneckSpeedsAbility.Cooldown.Clear()`.
-    /// The tantrum cooldown is not ported yet (its `Stained` effect is missing).
+    /// `AbilityCooldownReset` for SCP-173: `Scp173BreakneckSpeedsAbility.Cooldown.Clear()`
+    /// and `Scp173TantrumAbility.Cooldown.Clear()`.
     pub fn clear_cooldowns(&mut self, now: f64) {
         self.breakneck_cooldown.clear_remaining(now);
+        self.tantrum_cooldown.clear_remaining(now);
+    }
+
+    /// `AbilityCooldownReset.CanBeGranted` for SCP-173: either cooldown still running.
+    pub fn breakneck_or_tantrum_on_cooldown(&self, now: f64) -> bool {
+        !self.breakneck_cooldown.is_ready(now) || !self.tantrum_cooldown.is_ready(now)
+    }
+
+    /// `AbilityCooldownReset` for SCP-173: clear both cooldowns and send each
+    /// subroutine's confirmation (`ServerWriteRpc` payloads, as in `UpdateCooldown`).
+    pub fn cooldown_reset_actions(&mut self, p: &Scp173Params, now: f64) -> Vec<Action> {
+        self.clear_cooldowns(now);
+        vec![self.breakneck_rpc(p), self.tantrum_rpc(p)]
     }
 
     pub fn is_observed(&self) -> bool {
@@ -388,6 +405,16 @@ impl Scp173 {
         }
         Action::Rpc {
             index: p.breakneck,
+            payload: w.into_bytes(),
+            to: Recipients::All,
+        }
+    }
+
+    fn tantrum_rpc(&self, p: &Scp173Params) -> Action {
+        let mut w = NetworkWriter::new();
+        self.tantrum_cooldown.write(&mut w);
+        Action::Rpc {
+            index: p.tantrum,
             payload: w.into_bytes(),
             to: Recipients::All,
         }
@@ -652,13 +679,7 @@ impl Scp173 {
             return;
         };
         self.tantrum_cooldown.trigger(TANTRUM_COOLDOWN, now);
-        let mut w = NetworkWriter::new();
-        self.tantrum_cooldown.write(&mut w);
-        out.push(Action::Rpc {
-            index: p.tantrum,
-            payload: w.into_bytes(),
-            to: Recipients::All,
-        });
+        out.push(self.tantrum_rpc(p));
         out.push(Action::Tantrum(add(ground, [0.0, TANTRUM_HEIGHT, 0.0])));
     }
 
@@ -732,6 +753,10 @@ impl Scp173 {
         if self.breakneck_active() {
             return Ok(());
         }
+        out.push(Action::BreakWindowsNear {
+            position,
+            radius: GLASS_DESTROY_RADIUS,
+        });
         let target = read_player_id(r)?;
         let Some(victim) = viewers
             .iter()
@@ -1044,6 +1069,72 @@ mod tests {
         assert!(out.contains(&Action::Kill(5)));
     }
 
+    /// A blink with no snap target. The command still ends with a player id: the original reads
+    /// it after breaking glass.
+    fn blink_actions(breakneck: bool) -> Vec<Action> {
+        let p = params();
+        let mut s = Scp173::spawn(0.0);
+        let start = [0.0, 0.9, 0.0];
+        let me = Me {
+            player_id: 1,
+            position: start,
+            recent: Bounds::point(start),
+        };
+        let observer = viewer(5, [0.0, 0.9, 5.0], 180.0);
+        s.update(&p, &ctx(&W, 1.0), &me, std::slice::from_ref(&observer));
+        if breakneck {
+            s.breakneck_since = Some(4.5);
+        }
+        let mut cmd = NetworkWriter::new();
+        cmd.write_u8(WANTS_TO_TELEPORT)
+            .write_f32(0.0)
+            .write_f32(0.0)
+            .write_f32(0.0)
+            .write_f32(1.0)
+            .write_f32(4.6);
+        crate::fpc::write_player_id(&mut cmd, 0);
+        s.on_command(
+            &p,
+            &ctx(&W, 4.5),
+            p.teleport,
+            cmd.as_bytes(),
+            &me,
+            std::slice::from_ref(&observer),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn blink_breaks_nearby_glass_but_breakneck_does_not() {
+        let out = blink_actions(false);
+        let (position, radius) = out
+            .iter()
+            .find_map(|a| match a {
+                Action::BreakWindowsNear { position, radius } => Some((*position, *radius)),
+                _ => None,
+            })
+            .expect("the blink breaks glass near the landing");
+        let landing = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Teleport(position) => Some(*position),
+                _ => None,
+            })
+            .expect("the blink teleports");
+        assert_eq!(
+            position, landing,
+            "the glass check follows the landing position"
+        );
+        assert_eq!(radius, 0.8, "GlassDestroyRadius");
+
+        let out = blink_actions(true);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::BreakWindowsNear { .. })),
+            "breakneck speeds skip the glass break"
+        );
+    }
+
     #[test]
     fn snap_hits_the_body_in_front() {
         let p = params();
@@ -1103,5 +1194,18 @@ mod tests {
         s.on_command(&p, &ctx(&W, 41.5), p.breakneck, &[], &me, &[])
             .unwrap();
         assert!(!s.breakneck_active());
+    }
+
+    #[test]
+    fn cooldown_reset_clears_breakneck_and_tantrum() {
+        let p = params();
+        let mut s = Scp173::spawn(10.0);
+        s.tantrum_cooldown.trigger(30.0, 10.0);
+        assert!(s.breakneck_or_tantrum_on_cooldown(11.0));
+        let actions = s.cooldown_reset_actions(&p, 11.0);
+        assert!(s.breakneck_cooldown.is_ready(11.0));
+        assert!(s.tantrum_cooldown.is_ready(11.0));
+        assert!(!s.breakneck_or_tantrum_on_cooldown(11.0));
+        assert_eq!(actions, vec![s.breakneck_rpc(&p), s.tantrum_rpc(&p)]);
     }
 }

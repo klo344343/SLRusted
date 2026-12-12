@@ -6,6 +6,9 @@
    runtime start and shutdown, validate buffers, and test nested managed callbacks
    with real CLR fixtures. Fix immediate object-handle invalidation on destruction
    and same-ID recreation. Test service retries for duplicated mutations.
+   **Status (29.11.2026, `opt/round15-01-slforge`): implemented and locally verified**
+   in the SLForge safety branch; see [the report](../../round-1-5/01-slforge.md).
+   Real-client QA and an end-to-end reconnect fixture remain open.
 2. Add invalidation for external door and Tesla state mutations, then restore
    dirty tracking only with regressions for every mutation path and timer semantics.
 3. Differentially test TickPlan invalidation and wire bytes across lifecycle,

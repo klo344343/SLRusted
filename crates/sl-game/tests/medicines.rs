@@ -41,6 +41,7 @@ fn hurt(
             player_id: 0,
             nickname: "test".into(),
             role: 0,
+            unit_name_id: 0,
         }),
         damage,
         kind: Kind::Scp { translation: 16 },

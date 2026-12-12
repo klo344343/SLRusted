@@ -221,9 +221,9 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 /// `FpcStateProcessor.Mask`: every layer that collides with `Player`.
 fn movement_mask(physics: &PhysicsWorld) -> u32 {
     physics
-        .layers
+        .layers()
         .index("Player")
-        .map_or(0, |player| physics.layers.colliding_with(player))
+        .map_or(0, |player| physics.layers().colliding_with(player))
 }
 
 impl Session {

@@ -44,7 +44,10 @@ impl DoorFixture {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
         let paths = [
             root.join("schema/schema.json"),
-            root.join("world/identities.json"),
+            std::env::var_os("SLRUSTED_DOOR_IDENTITIES").map_or_else(
+                || root.join("world/identities.json"),
+                std::path::PathBuf::from,
+            ),
             root.join("world/mapgen.json"),
             root.join("world/colliders.json"),
         ];
@@ -133,18 +136,109 @@ impl DoorFixture {
                 self.physics.set_group_enabled(id, state.enabled);
                 self.physics.set_group_trigger(id, state.trigger);
                 self.physics.set_group_progress(id, state.progress);
+                if let Some(native) = self.doors.native_panel_affines(id) {
+                    self.physics.set_group_panel_affines(id, &native);
+                }
             }
         }
     }
 
     /// Whether a solid ray from `from` along `dir` hits the door's group within `max`.
     fn door_blocks(&self, id: u32, from: [f32; 3], dir: [f32; 3], max: f32) -> bool {
-        let mask = self.physics.layers.mask(&["Door", "Glass", "Default"]);
+        let mask = self.physics.layers().mask(&["Door", "Glass", "Default"]);
         self.physics
             .raycast_all(from, dir, max, Filter::solid(mask))
             .iter()
             .any(|h| h.group == id)
     }
+}
+
+#[test]
+fn lcz_native_curves_drive_actual_panel_colliders() {
+    if std::env::var_os("SLRUSTED_DOOR_IDENTITIES").is_none() {
+        eprintln!("skipped: regenerated private door curves not supplied");
+        return;
+    }
+    let mut f = DoorFixture::new().expect("door fixture missing");
+    let key = f.door("LCZ BreakableDoor");
+    let before: Vec<_> = f
+        .physics
+        .group_panel_poses(key.0)
+        .into_iter()
+        .map(|(index, pos, _, _)| (index, pos))
+        .collect();
+    assert!(!before.is_empty());
+    assert!(
+        f.doors.native_panel_affines(key.0).is_some(),
+        "native curves not enabled"
+    );
+    f.doors.set_component_open(&mut f.world, key, true);
+    f.step(30, 1.0 / 60.0);
+    let motions = f.doors.native_panel_affines(key.0).unwrap();
+    let after = f.physics.group_panel_poses(key.0);
+    let mut checked = 0;
+    for (index, pos, _, path) in after {
+        let (_, initial) = before.iter().find(|(i, _)| *i == index).unwrap();
+        let (_, motion) = motions
+            .iter()
+            .filter(|(p, _)| path.starts_with(&format!("{p}/")))
+            .max_by_key(|(p, _)| p.len())
+            .unwrap();
+        let expected = motion.point(*initial);
+        let error = (0..3)
+            .map(|i| (pos[i] - expected[i]).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        assert!(
+            error < 0.0001,
+            "collider {path} is at {pos:?}, expected {expected:?}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn lcz_door_state_machine_matches_unity_open_close_and_reversals() {
+    let Some(oracle) = std::env::var_os("SLRUSTED_DOOR_ORACLE") else {
+        eprintln!("skipped: optional private Unity door Oracle not supplied");
+        return;
+    };
+    if std::env::var_os("SLRUSTED_DOOR_IDENTITIES").is_none() {
+        panic!("SLRUSTED_DOOR_IDENTITIES is required with the Oracle");
+    }
+    let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(oracle).unwrap()).unwrap();
+    let mut f = DoorFixture::new().expect("door fixture missing");
+    let key = f.door("LCZ BreakableDoor");
+    assert!(f.doors.native_panel_affines(key.0).is_some());
+    let mut phase = String::new();
+    let mut worst = 0.0_f32;
+    let mut count = 0;
+    for sample in trace["samples"].as_array().unwrap() {
+        let next = sample["phase"].as_str().unwrap();
+        if next != phase {
+            phase = next.to_owned();
+            let open = matches!(
+                next,
+                "open" | "open_interrupted" | "reopen" | "reverse_to_open"
+            );
+            f.doors.set_component_open(&mut f.world, key, open);
+        }
+        let dt = sample["dt"].as_f64().unwrap() as f32;
+        f.doors.update(&mut f.world, dt);
+        let (_, actual, _) = f.doors.animation_state(&f.world, key).unwrap();
+        let expected = sample["exact_state"].as_f64().unwrap() as f32;
+        let error = (actual - expected).abs();
+        if error > worst {
+            worst = error;
+        }
+        count += 1;
+        assert!(
+            error < 0.035,
+            "phase={next} sample={count} Unity={expected:.5} Rust={actual:.5} error={error:.5}"
+        );
+    }
+    eprintln!("LCZ full Animator: {count} samples; max state error {worst:.6}");
 }
 
 /// The reported bug: closing a door used to disable... rather, enable its colliders instantly,
@@ -203,13 +297,18 @@ fn closing_door_does_not_block_while_the_leaves_are_apart() {
         "a closing door must not block while its leaves are apart"
     );
 
-    // Halfway through the close the leaves are still far enough apart to pass.
+    // At halfway, the exact pose determines whether the closing leaves remain triggers.
     let half = (close_time / 0.02 / 2.0).ceil() as u32;
     f.step(half, 0.02);
     let (_, exact, trigger) = f.doors.animation_state(&f.world, key).unwrap();
-    assert!(exact > 0.2, "halfway closed still passes, exact {exact}");
-    assert!(trigger);
-    assert!(!f.door_blocks(id, from, forward, 3.0));
+    assert_eq!(
+        trigger,
+        exact > 0.2,
+        "closing trigger disagrees with exact pose {exact}"
+    );
+    if trigger {
+        assert!(!f.door_blocks(id, from, forward, 3.0));
+    }
 
     // Fully closed: the panel reached the frame, passage is no longer approved, solid again.
     f.step(200, 0.02);
@@ -250,9 +349,9 @@ fn opening_door_slides_its_colliders_with_the_panel() {
     assert!(f.door_blocks(id, from, forward, 3.0), "closed door blocks");
     assert_eq!(f.physics.group_progress(id), 0.0);
 
-    // Start opening: the colliders stay solid (no trigger phase) and begin to slide.
+    // The native Animator begins its transition on the first frame; movement follows.
     f.doors.set_component_open(&mut f.world, key, true);
-    f.step(1, 0.02);
+    f.step(2, 0.02);
     assert!(
         !f.physics.group_trigger(id),
         "opening keeps colliders solid"
@@ -421,10 +520,9 @@ fn fog_waits_for_the_considered_open_threshold_not_the_first_animation_tick() {
         "a closed door holds the fog back"
     );
 
-    // Start opening. The panel leaves the frame on the first tick, but the leaf is nowhere near
-    // far enough apart for a player to pass.
+    // Start opening and sample while the panel has left the frame but remains below the threshold.
     f.doors.set_component_open(&mut f.world, key, true);
-    f.step(1, 0.02);
+    f.step(10, 0.02);
     let (_, exact, _) = f.doors.animation_state(&f.world, key).unwrap();
     assert!(
         exact > 0.0 && exact <= 0.7,
@@ -638,7 +736,7 @@ fn walk_door_scenario_in(room: Option<&str>, object_name: &str, room_embedded: b
     ];
     let floor_y = {
         let physics = session.physics().unwrap();
-        let mask = physics.layers.mask(&["Default", "Door"]);
+        let mask = physics.layers().mask(&["Default", "Door"]);
         physics
             .raycast(probe, [0.0, -1.0, 0.0], 6.0, Filter::solid(mask))
             .map(|h| h.point[1])

@@ -89,6 +89,18 @@ impl Session {
         if new == old {
             return;
         }
+        if flag == admin_flag::NOCLIP
+            && super::movement::motor_trace_player(conn)
+            && std::env::var("SLRUSTED_MOTOR_TRACE").as_deref() == Ok("1")
+        {
+            let state = self
+                .motors
+                .get(&conn)
+                .map(|motor| motor.trace_noclip_state());
+            eprintln!(
+                "motor trace conn={conn} now={now:.3} noclip_toggle active={status} before=(vertical_velocity,grounded,wants_jump,immunity_since,received)={state:?}"
+            );
+        }
         self.admin_flags.insert(conn, new);
         let Some(target) = players.get(conn) else {
             return;
@@ -101,7 +113,7 @@ impl Session {
         };
         let mut w = NetworkWriter::new();
         write_stat(&mut w, target.net_id, &stat, false);
-        let packed = pack(self.stat_id, w.as_bytes());
+        let packed = pack(self.network.stat_id, w.as_bytes());
         for &receiver in self.order.iter().filter(|c| **c != HOST_CONNECTION) {
             server.send_packed(receiver, &packed, RELIABLE, now);
         }
@@ -214,7 +226,7 @@ impl Session {
         let mut w = NetworkWriter::new();
         write_player_id(&mut w, handle.player_id);
         w.write_bool(hidden);
-        let packed = pack(self.spectatable_visibility_id, w.as_bytes());
+        let packed = pack(self.network.spectatable_visibility_id, w.as_bytes());
         for &conn in &self.order {
             if conn != HOST_CONNECTION && server.is_ready(conn) {
                 server.send_packed(conn, &packed, RELIABLE, now);
@@ -239,7 +251,7 @@ impl Session {
             w.write_bool(true);
             server.send_packed(
                 conn,
-                &pack(self.spectatable_visibility_id, w.as_bytes()),
+                &pack(self.network.spectatable_visibility_id, w.as_bytes()),
                 RELIABLE,
                 now,
             );
@@ -269,6 +281,11 @@ impl Session {
             self.mute_flags.remove(&conn);
         } else {
             self.mute_flags.insert(conn, flags);
+        }
+        if self.is_muted(conn) {
+            for state in self.scp939.values_mut() {
+                state.mimicry.queue_revocation(conn);
+            }
         }
         server.send_packed(
             conn,
@@ -376,9 +393,14 @@ impl Session {
         {
             self.holster_scp1576(conn, serial, players, world, server, now);
         }
-        self.inventories
-            .as_mut()
-            .is_some_and(|inv| inv.remove_item(conn, item_type, players, world))
+        let Some(inv) = self.inventories.as_mut() else {
+            return false;
+        };
+        let removed = inv.remove_item(conn, item_type, players, world);
+        if removed {
+            inv.send(conn, players, world, server, now);
+        }
+        removed
     }
 
     /// `StatusEffectBase.ServerSetState` for the `effect` command.
@@ -392,7 +414,12 @@ impl Session {
         now: f64,
         players: &Players,
         world: &mut World,
+        server: &mut MirrorServer,
     ) {
+        if effect == crate::effects::Effect::PocketCorroding {
+            self.set_pocket_effect(conn, intensity, duration, players, world, server, now);
+            return;
+        }
         if effect == crate::effects::Effect::Hypothermia {
             self.force_cold(conn, intensity, duration);
             return;
@@ -404,6 +431,7 @@ impl Session {
     /// `ClearEffectsCommand`: every effect's intensity set to 0.
     pub fn clear_effects(&mut self, conn: ConnectionId, players: &Players, world: &mut World) {
         self.clear_forced_cold(conn);
+        self.pocket_dimension.forget(conn);
         self.effects.reset(conn, players, world, None);
     }
 

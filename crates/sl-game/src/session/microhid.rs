@@ -221,8 +221,8 @@ impl Session {
         // `IDestructible` on that mask; doors are handled separately by
         // `HandlePotentialDoor`, and hitboxes by the player loop below.
         let destructibles: Vec<u32> = if let Some(p) = &self.physics {
-            let detection = p.layers.mask(&["Glass"]);
-            let attack = p.layers.mask(&["Default", "Door", "Glass"]);
+            let detection = p.layers().mask(&["Glass"]);
+            let attack = p.layers().mask(&["Default", "Door", "Glass"]);
             p.sphere_cast_all(
                 cam.position,
                 params.thickness,
@@ -264,14 +264,14 @@ impl Session {
                 world,
                 self.physics.as_mut(),
             ) {
-                send_hitmarker(server, owner, self.hitmarker_id, now);
+                send_hitmarker(server, owner, self.network.hitmarker_id, now);
             }
         }
         // The beam: a sphere cast along the camera; the nearest player hit takes the damage.
         let walls = self
             .physics
             .as_ref()
-            .map(|p| p.layers.mask(&["Default", "Glass", "CCTV", "Door"]));
+            .map(|p| p.layers().mask(&["Default", "Glass", "CCTV", "Door"]));
         let wall = match (&self.physics, walls) {
             (Some(p), Some(mask)) => p
                 .sphere_cast(
@@ -322,7 +322,7 @@ impl Session {
             if outcome != crate::damage::Outcome::Nothing {
                 // `HitregUtils.ServerDealDamage`: `SendHitmarkerConditionally(1f, ...)` for a
                 // `HitboxIdentity` (the player hit here).
-                send_hitmarker(server, owner, self.hitmarker_id, now);
+                send_hitmarker(server, owner, self.network.hitmarker_id, now);
                 logs.push(format!(
                     "connection {owner} fried connection {victim} with the Micro-HID ({applied:.1} damage)"
                 ));
@@ -332,7 +332,7 @@ impl Session {
         if firing_mode == mode::CHARGE_FIRE
             && let Some(p) = &self.physics
         {
-            let mask = p.layers.mask(&["Door"]);
+            let mask = p.layers().mask(&["Door"]);
             let hits = p.sphere_cast_all(
                 cam.position,
                 params.thickness,
@@ -382,7 +382,7 @@ impl Session {
         let attack_mask = self
             .physics
             .as_ref()
-            .map(|p| p.layers.mask(&["Default", "Glass", "CCTV", "Door"]));
+            .map(|p| p.layers().mask(&["Default", "Glass", "CCTV", "Door"]));
         let doors: Vec<u32> = self
             .door_targets
             .iter()

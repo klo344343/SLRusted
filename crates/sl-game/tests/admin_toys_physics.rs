@@ -99,8 +99,8 @@ impl Fixture {
 
     /// What a player's capsule collides with (`FpcStateProcessor`'s mask).
     fn player_mask(&self) -> u32 {
-        let player = self.physics.layers.index("Player").unwrap();
-        self.physics.layers.colliding_with(player)
+        let player = self.physics.layers().index("Player").unwrap();
+        self.physics.layers().colliding_with(player)
     }
 
     fn hit(&self, toy: u32) -> Option<sl_physics::Hit> {

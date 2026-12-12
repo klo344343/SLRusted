@@ -8,21 +8,184 @@ use sl_net::{ConnectionId, MirrorServer};
 use super::{Log, Session};
 use crate::damage::{DamageHandler, Outcome};
 use crate::effects::Effect;
-use crate::geometry::{Vec3, add, normalized, rotate, scale, sqr_distance};
+use crate::geometry::{Vec3, add, dot, normalized, rotate, scale, sqr_distance};
 use crate::objects::instantiate;
+use crate::physics_events::MovementEvent;
 use crate::players::Players;
 use crate::roles::role;
-use crate::scp173::TARGET_BACKTRACKING;
+use crate::scp173::{Recipients, TARGET_BACKTRACKING};
 use crate::scp939::{self, Action, Collisions, Context, Destructible, Me, Target};
 use crate::subroutines::SubroutineMessage;
 use crate::waypoints::RelativePosition;
 
+/// Server estimate of `Scp1507Model.LateUpdate` relocation.
+#[derive(Clone, Debug)]
+pub(super) struct FlamingoRelocation {
+    position: Vec3,
+    yaw: f32,
+    progress: f32,
+}
+
+impl FlamingoRelocation {
+    fn step(
+        &mut self,
+        position: Vec3,
+        yaw: f32,
+        grounded: bool,
+        dt: f32,
+        data: &crate::spawnpoints::FlamingoRelocationData,
+    ) -> bool {
+        let angle = ((yaw - self.yaw + 180.0).rem_euclid(360.0) - 180.0).abs();
+        if grounded
+            && self.progress <= 0.0
+            && angle <= data.min_angle
+            && sqr_distance(self.position, position) <= data.min_position * data.min_position
+        {
+            return false;
+        }
+        self.progress = (self.progress + dt * data.speed).clamp(0.0, 1.0);
+        if self.progress < 1.0 || !grounded {
+            return false;
+        }
+        self.position = position;
+        self.yaw = yaw;
+        self.progress = 0.0;
+        true
+    }
+}
+
+/// `AnimatedCharacterModel.UpdateFootsteps` and `OnGrounded`, driven by accepted motor motion.
+fn footstep_played(
+    event: &MovementEvent,
+    profile: &crate::spawnpoints::FootstepData,
+    speeds: crate::motor::Speeds,
+    phase: &mut f64,
+) -> bool {
+    if event.noclip || !event.grounded {
+        return false;
+    }
+    if !event.was_grounded && event.network_time - event.role_started_at >= 0.3 {
+        // AnimatedCharacterModel.SpawnGroundedSuppression = 0.3.
+        return true;
+    }
+    let dx = event.to[0] - event.from[0];
+    let dz = event.to[2] - event.from[2];
+    let speed = dx.hypot(dz) / event.simulation_dt;
+    if speed <= 0.0 || !speed.is_finite() {
+        return false;
+    }
+    let normalized_speed = if speeds.walk == 0.0 {
+        1.0
+    } else {
+        speed / speeds.walk
+    };
+    let Some(seconds) = profile.cycle_seconds(normalized_speed) else {
+        return false;
+    };
+    let end = *phase + f64::from(event.simulation_dt) / seconds;
+    let crossed = profile
+        .phases
+        .iter()
+        .any(|marker| *marker + (*phase - *marker).floor() + 1.0 <= end);
+    *phase = end.fract();
+    // FootstepPlayable compares the un-crouched sneak speed to MaxMovementSpeed, and then
+    // checks the horizontal motor velocity against SilentVelocityMultiplier = 0.7.
+    crossed && event.max_horizontal_speed > speeds.sneak && speed >= speeds.sneak * 0.7
+}
+
 impl Session {
+    pub(super) fn publish_scp939_footstep_ripples(
+        &mut self,
+        players: &Players,
+        server: &mut MirrorServer,
+    ) {
+        for event in &self.runtime.physics_events.movement {
+            let source = event.connection;
+            if crate::roles::is_flamingo(event.role) {
+                let Some(profile) = self.spawnpoints.flamingo_relocation(event.role) else {
+                    continue;
+                };
+                let yaw = self.view_yaw(source, 0.0);
+                let Some(motor) = self.motors.get_mut(&source) else {
+                    continue;
+                };
+                let relocation = motor.flamingo_relocation.get_or_insert(FlamingoRelocation {
+                    position: event.from,
+                    yaw,
+                    progress: 0.0,
+                });
+                if relocation.step(event.to, yaw, event.grounded, event.simulation_dt, profile) {
+                    // Scp1507Model.FootstepRange = 30.
+                    self.on_player_footstep_sound(
+                        source,
+                        30.0,
+                        players,
+                        server,
+                        event.network_time,
+                    );
+                }
+                continue;
+            }
+            if self.scp939.is_empty() {
+                continue;
+            }
+            let (Some(profile), Some(stats), Some(motor)) = (
+                self.spawnpoints.footsteps(event.role),
+                self.spawnpoints.stats(i32::from(event.role)),
+                self.motors.get_mut(&source),
+            ) else {
+                continue;
+            };
+            if footstep_played(event, profile, stats.speeds, &mut motor.footstep_phase) {
+                // AnimatedCharacterModel.SprintingLoudnessMultiplier = 2.
+                let range = if event.movement_state == crate::motor::state::SPRINTING {
+                    profile.range * 2.0
+                } else {
+                    profile.range
+                };
+                self.on_player_footstep_sound(source, range, players, server, event.network_time);
+            }
+        }
+    }
+
+    pub(super) fn publish_scp939_pickup_ripples(
+        &mut self,
+        players: &Players,
+        server: &mut MirrorServer,
+    ) {
+        if self.scp939.is_empty() {
+            return;
+        }
+        for index in 0..self.runtime.physics_events.pickup_contacts.len() {
+            let event = self.runtime.physics_events.pickup_contacts[index];
+            let contact = event.contact;
+            let speed_squared = dot(contact.relative_velocity, contact.relative_velocity);
+            let (Some(range), Some(weight)) = (
+                self.inventories.as_ref().and_then(|inventory| {
+                    inventory.pickup_sound_range(event.item_type, speed_squared)
+                }),
+                self.searches.tracked_pickup_weight(contact.net_id),
+            ) else {
+                continue;
+            };
+            self.on_pickup_collision_sound(
+                contact.position,
+                speed_squared,
+                weight,
+                range,
+                players,
+                server,
+                event.network_time,
+            );
+        }
+    }
+
     fn scp939_context(&self, now: f64) -> Context<'_> {
         Context {
             waypoints: &self.waypoints,
             collisions: self.physics.as_ref().map(Collisions::new),
             now,
+            simulation_now: self.simulation_now,
         }
     }
 
@@ -127,7 +290,13 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) -> Result<Vec<Log>, ReadError> {
-        let (Some(p), Some(mut s)) = (self.scp939_params.clone(), self.scp939.remove(&conn)) else {
+        let Some(p) = self.scp939_params.clone() else {
+            return Ok(Vec::new());
+        };
+        if self.on_mimicry_command(conn, &p, msg, players, server, now)? {
+            return Ok(Vec::new());
+        }
+        let Some(mut s) = self.scp939.remove(&conn) else {
             return Ok(Vec::new());
         };
         let me = self.scp939_me(conn, players, now);
@@ -167,6 +336,7 @@ impl Session {
         let Some(p) = self.scp939_params.clone() else {
             return Vec::new();
         };
+        self.update_mimicry(players, server, now);
         let mut logs = Vec::new();
         let owners: Vec<ConnectionId> = self.scp939.keys().copied().collect();
         for conn in owners {
@@ -280,7 +450,7 @@ impl Session {
             Action::Hitmarker(size) => {
                 let mut w = mirror_proto::NetworkWriter::new();
                 crate::damage::write_hitmarker(&mut w, size);
-                let packed = mirror_proto::pack(self.hitmarker_id, w.as_bytes());
+                let packed = mirror_proto::pack(self.network.hitmarker_id, w.as_bytes());
                 server.send_packed(owner, &packed, sl_net::server::RELIABLE, now);
                 if let Some(target) = players.get(owner) {
                     for &spec in &self.order {
@@ -319,6 +489,12 @@ impl Session {
             }
             Action::DestroyCloud => {
                 self.destroy_scp939_cloud(owner, world, server, now);
+                Vec::new()
+            }
+            Action::RetireCloud(cloud) => {
+                if let Some(net_id) = self.scp939_cloud_ids.remove(&owner) {
+                    self.detached_scp939_clouds.push((net_id, *cloud));
+                }
                 Vec::new()
             }
         }
@@ -370,11 +546,78 @@ impl Session {
         }
     }
 
+    /// A pooled role invalidates a spawning cloud. A placed TemporaryHazard keeps its own
+    /// lifetime, and both states leave their network identity alive through the fade.
+    pub(super) fn detach_scp939_cloud(&mut self, owner: ConnectionId) {
+        let Some(state) = self.scp939.remove(&owner) else {
+            return;
+        };
+        let (Some(net_id), Some(mut cloud)) = (self.scp939_cloud_ids.remove(&owner), state.cloud)
+        else {
+            return;
+        };
+        if cloud.state == scp939::cloud_state::SPAWNING {
+            let duration = self
+                .scp939_params
+                .as_ref()
+                .map_or(0.0, |p| p.cloud_destroy_time);
+            cloud.begin_fade(self.simulation_now, duration);
+        }
+        self.detached_scp939_clouds.push((net_id, cloud));
+    }
+
+    pub(super) fn update_detached_scp939_clouds(
+        &mut self,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        if self.detached_scp939_clouds.is_empty() {
+            return;
+        }
+        let Some(params) = self.scp939_params.as_ref() else {
+            return;
+        };
+        let targets = if self
+            .detached_scp939_clouds
+            .iter()
+            .any(|(_, cloud)| cloud.state == scp939::cloud_state::CREATED)
+        {
+            self.scp939_targets(HOST_CONNECTION, players, now, None)
+        } else {
+            Vec::new()
+        };
+        let mut effects = Vec::new();
+        self.detached_scp939_clouds.retain_mut(|(id, cloud)| {
+            if world.get(*id).is_none() {
+                return false;
+            }
+            if cloud.advance(params, now, self.simulation_now, &targets, &mut effects) {
+                world.destroy(server, *id, now);
+                return false;
+            }
+            if let Some(object) = world.get_mut(*id)
+                && let Some(component) = object.components.first_mut()
+            {
+                let sync = &mut component.state_mut().sync_vars;
+                if sync.get(1) != [cloud.state] {
+                    sync.set(1, vec![cloud.state]);
+                }
+            }
+            true
+        });
+        for effect in effects {
+            self.run_scp939_action(HOST_CONNECTION, effect, players, world, server, now);
+        }
+    }
+
     /// `Scp939DamagedEffect.OnDamaged`: the damaged RPC.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn on_scp939_damaged(
         &mut self,
         victim: ConnectionId,
+        attacker: Option<ConnectionId>,
         total_damage: f32,
         health_dealt: f32,
         hume_dealt: f32,
@@ -396,6 +639,7 @@ impl Session {
         s.on_damaged(
             &p,
             now,
+            attacker,
             total_damage,
             health_dealt,
             hume_dealt,
@@ -461,4 +705,549 @@ fn claw_sphere(
         add(camera, scale(forward, p.detection_offset)),
         p.detection_radius,
     ))
+}
+
+impl Session {
+    fn mimicry_allowed(&self, victim: ConnectionId) -> bool {
+        crate::scp939_mimicry::consent(self.vc_privacy_flags(victim)) && !self.is_muted(victim)
+    }
+
+    pub(super) fn mimicry_on_damage(
+        &mut self,
+        victim: ConnectionId,
+        attacker: Option<ConnectionId>,
+        handler: &DamageHandler,
+        now: f64,
+    ) {
+        if !matches!(handler.kind, crate::damage::Kind::Scp939 { .. })
+            || !self
+                .roles
+                .get(&victim)
+                .is_some_and(|r| crate::roles::is_human(r.role))
+            || !self.mimicry_allowed(victim)
+        {
+            return;
+        }
+        if let Some(state) = attacker.and_then(|owner| self.scp939.get_mut(&owner)) {
+            state.mimicry.mark(victim, now);
+        }
+    }
+
+    pub(super) fn mimicry_on_death(
+        &mut self,
+        victim: ConnectionId,
+        handler: &DamageHandler,
+        players: &Players,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        let Some(index) = self.scp939_params.as_ref().and_then(|p| p.recorder) else {
+            return;
+        };
+        let Some(handle) = players.get(victim) else {
+            return;
+        };
+        if !self
+            .roles
+            .get(&victim)
+            .is_some_and(|r| crate::roles::is_human(r.role))
+            || !self.mimicry_allowed(victim)
+        {
+            return;
+        }
+        let teammate_kill = handler
+            .attacker_role()
+            .and_then(|r| self.spawnpoints.team(r as i32))
+            == Some(i32::from(crate::roles::team::SCPS));
+        let environmental_kill = match &handler.kind {
+            crate::damage::Kind::Universal { translation, .. } => {
+                *translation == crate::damage::translation::POCKET_DECAY
+                    || (*translation == crate::damage::translation::TESLA
+                        && self.current_room(victim).is_some_and(|room| {
+                            self.scp079.values().any(|scp| scp.room_marked(room, now))
+                        }))
+            }
+            _ => false,
+        };
+        if !teammate_kill && !environmental_kill {
+            return;
+        }
+        let recipients: Vec<_> = self
+            .scp939
+            .iter_mut()
+            .filter_map(|(&owner, state)| state.mimicry.grant(victim, now).then_some(owner))
+            .collect();
+        for owner in recipients {
+            self.send_subroutine(
+                owner,
+                index,
+                crate::scp939_mimicry::recording_rpc(handle.player_id, false),
+                &Recipients::Only(vec![owner]),
+                players,
+                server,
+                now,
+            );
+        }
+    }
+
+    /// Process native mimicry commands before the attack state machine. Return false for
+    /// an unrelated subroutine. All target identities are resolved on the server.
+    fn on_mimicry_command(
+        &mut self,
+        owner: ConnectionId,
+        p: &crate::scp939::Scp939Params,
+        msg: &SubroutineMessage,
+        players: &Players,
+        server: &mut MirrorServer,
+        now: f64,
+    ) -> Result<bool, ReadError> {
+        let mut reader = mirror_proto::NetworkReader::new(&msg.payload);
+        let index = Some(msg.index);
+        if index == p.recorder || index == p.surface_ripple {
+            let id = crate::fpc::read_player_id(&mut reader)?;
+            crate::scp939_mimicry::require_consumed(&reader)?;
+            let Some(victim) = self
+                .order
+                .iter()
+                .copied()
+                .find(|&c| players.get(c).is_some_and(|h| h.player_id == id))
+            else {
+                return Ok(true);
+            };
+            if index == p.recorder {
+                if self.mimicry_allowed(victim)
+                    && self
+                        .scp939
+                        .get_mut(&owner)
+                        .is_some_and(|s| s.mimicry.confirm(victim))
+                {
+                    self.send_subroutine(
+                        owner,
+                        msg.index,
+                        crate::scp939_mimicry::recording_rpc(id, false),
+                        &Recipients::Only(vec![victim]),
+                        players,
+                        server,
+                        now,
+                    );
+                }
+            } else if victim != owner
+                && self.fpc.contains_key(&victim)
+                && crate::scp173::is_enemy_of_scps(self.team_of(victim))
+                && let Some(s) = self.scp939.get_mut(&owner)
+            {
+                s.mimicry.natural_ripple(victim, now);
+            }
+        } else if index == p.transmitter {
+            crate::scp939_mimicry::require_consumed(&reader)?;
+            self.send_subroutine(
+                owner,
+                msg.index,
+                Vec::new(),
+                &Recipients::All,
+                players,
+                server,
+                now,
+            );
+        } else if index == p.mimic_point {
+            crate::scp939_mimicry::require_consumed(&reader)?;
+            if p.mimic_point_max_distance.is_none() {
+                return Ok(true);
+            }
+            let position = self.waypoints.relative(self.position_of(owner));
+            let Some(s) = self.scp939.get_mut(&owner) else {
+                return Ok(true);
+            };
+            let mut writer = mirror_proto::NetworkWriter::new();
+            if s.mimicry.point.take().is_some() {
+                // MimicPointController.RpcStateMsg.RemovedByUser
+                writer.write_u8(crate::scp939_mimicry::point_rpc::REMOVED_BY_USER);
+            } else if position.waypoint != 0 && !position.out_of_range {
+                s.mimicry.point = Some(position);
+                // MimicPointController.RpcStateMsg.PlacedByUser
+                writer.write_u8(crate::scp939_mimicry::point_rpc::PLACED_BY_USER);
+                position.write(&mut writer);
+            } else {
+                return Ok(true);
+            }
+            self.send_subroutine(
+                owner,
+                msg.index,
+                writer.into_bytes(),
+                &Recipients::All,
+                players,
+                server,
+                now,
+            );
+        } else if index == p.environmental {
+            let option = reader.read_u8()?;
+            crate::scp939_mimicry::require_consumed(&reader)?;
+            let Some(cooldown) = p.environmental_cooldown else {
+                return Ok(true);
+            };
+            if usize::from(option) >= p.environmental_sequences {
+                return Err(ReadError::InvalidData(
+                    "invalid environmental mimicry sequence",
+                ));
+            }
+            if !cooldown.is_finite() || cooldown < 0.0 {
+                return Ok(true);
+            }
+            let Some(s) = self.scp939.get_mut(&owner) else {
+                return Ok(true);
+            };
+            if s.mimicry.environmental.is_ready(now) {
+                s.mimicry.environmental.trigger(cooldown, now);
+                let mut writer = mirror_proto::NetworkWriter::new();
+                writer.write_u8(option);
+                s.mimicry.environmental.write(&mut writer);
+                writer.write_i32(rand::random::<i32>());
+                self.send_subroutine(
+                    owner,
+                    msg.index,
+                    writer.into_bytes(),
+                    &Recipients::All,
+                    players,
+                    server,
+                    now,
+                );
+            }
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Remove recordings immediately on the next owner tick after a mute or consent change.
+    /// Surface ripples are sent only to SCP-939 and its current observers.
+    fn update_mimicry(&mut self, players: &Players, server: &mut MirrorServer, now: f64) {
+        let Some(p) = self.scp939_params.clone() else {
+            return;
+        };
+        if self.scp939.is_empty() {
+            return;
+        }
+        let owners: Vec<_> = self.scp939.keys().copied().collect();
+        let surface_players: Vec<_> = if p.surface_ripple.is_some() {
+            self.order
+                .iter()
+                .copied()
+                .filter(|&conn| {
+                    self.fpc.contains_key(&conn)
+                        && crate::scp173::is_enemy_of_scps(self.team_of(conn))
+                        && !self
+                            .effects
+                            .active(conn, Effect::Invisible, self.simulation_now)
+                        && self
+                            .rooms
+                            .zone_at(self.position_of(conn), self.physics.as_ref())
+                            == crate::zones::zone::SURFACE
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for owner in owners {
+            if let Some(index) = p.recorder {
+                let revoked: Vec<_> = self.scp939[&owner]
+                    .mimicry
+                    .granted()
+                    .filter(|&c| !self.mimicry_allowed(c))
+                    .collect();
+                let Some(state) = self.scp939.get_mut(&owner) else {
+                    continue;
+                };
+                for victim in revoked {
+                    state.mimicry.queue_revocation(victim);
+                }
+                for victim in state.mimicry.take_revocations() {
+                    if let Some(handle) = players.get(victim) {
+                        self.send_subroutine(
+                            owner,
+                            index,
+                            crate::scp939_mimicry::recording_rpc(handle.player_id, true),
+                            &Recipients::Only(vec![owner]),
+                            players,
+                            server,
+                            now,
+                        );
+                    }
+                }
+            }
+            if let (Some(index), Some(max_distance), Some(point)) = (
+                p.mimic_point,
+                p.mimic_point_max_distance,
+                self.scp939[&owner].mimicry.point,
+            ) && sqr_distance(self.position_of(owner), self.waypoints.world(&point))
+                >= max_distance * max_distance
+            {
+                if let Some(s) = self.scp939.get_mut(&owner) {
+                    s.mimicry.point = None;
+                }
+                // MimicPointController.RpcStateMsg.DestroyedByDistance
+                self.send_subroutine(
+                    owner,
+                    index,
+                    vec![crate::scp939_mimicry::point_rpc::DESTROYED_BY_DISTANCE],
+                    &Recipients::All,
+                    players,
+                    server,
+                    now,
+                );
+            }
+            if let Some(index) = p.surface_ripple {
+                let Some(handle) = players.get(owner) else {
+                    continue;
+                };
+                let mut observers = self.spectating.observers_of(handle.net_id);
+                observers.push(owner);
+                let to = Recipients::Only(observers);
+                for &victim in &surface_players {
+                    if victim == owner {
+                        continue;
+                    }
+                    let Some(handle) = players.get(victim) else {
+                        continue;
+                    };
+                    if !self
+                        .scp939
+                        .get_mut(&owner)
+                        .is_some_and(|s| s.mimicry.surface_ripple(victim, now))
+                    {
+                        continue;
+                    }
+                    let mut writer = mirror_proto::NetworkWriter::new();
+                    crate::fpc::write_player_id(&mut writer, handle.player_id);
+                    self.waypoints
+                        .relative(self.position_of(victim))
+                        .write(&mut writer);
+                    self.send_subroutine(
+                        owner,
+                        index,
+                        writer.into_bytes(),
+                        &to,
+                        players,
+                        server,
+                        now,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Delivers an actual player footstep sound to interested listeners.
+    /// `range` is the sound's maximum audible distance, in metres.
+    pub fn on_player_footstep_sound(
+        &self,
+        source: ConnectionId,
+        range: f32,
+        players: &Players,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        let Some(index) = self.scp939_params.as_ref().and_then(|p| p.footstep_ripple) else {
+            return;
+        };
+        let Some(source_hub) = players.get(source) else {
+            return;
+        };
+        if !range.is_finite()
+            || range < 0.0
+            || !self.fpc.contains_key(&source)
+            || !crate::scp173::is_enemy_of_scps(self.team_of(source))
+            || self
+                .effects
+                .active(source, Effect::Invisible, self.simulation_now)
+        {
+            return;
+        }
+        let position = self.position_of(source);
+        for &owner in self.scp939.keys() {
+            if sqr_distance(self.position_of(owner), position) > range * range {
+                continue;
+            }
+            let Some(hub) = players.get(owner) else {
+                continue;
+            };
+            let mut writer = mirror_proto::NetworkWriter::new();
+            crate::fpc::write_player_id(&mut writer, source_hub.player_id);
+            self.waypoints.relative(position).write(&mut writer);
+            writer.write_u8(range.min(255.0) as u8);
+            let mut observers = self.spectating.observers_of(hub.net_id);
+            observers.push(owner);
+            self.send_subroutine(
+                owner,
+                index,
+                writer.into_bytes(),
+                &Recipients::Only(observers),
+                players,
+                server,
+                now,
+            );
+        }
+    }
+
+    /// Delivers a pickup collision with a contact point and the source's sound range.
+    /// The caller resolves the sound range for the squared relative velocity from item data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_pickup_collision_sound(
+        &mut self,
+        position: Vec3,
+        relative_velocity_squared: f32,
+        weight_kg: f32,
+        sound_range: f32,
+        players: &Players,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        let Some(index) = self.scp939_params.as_ref().and_then(|p| p.pickup_ripple) else {
+            return;
+        };
+        // PickupRippleTrigger.MinVelSqr, SoundRangeMin and SoundRangeKg.
+        if !position.iter().all(|v| v.is_finite())
+            || !relative_velocity_squared.is_finite()
+            || relative_velocity_squared < 8.5
+            || !weight_kg.is_finite()
+            || weight_kg < 0.0
+            || !sound_range.is_finite()
+            || sound_range < 0.0
+            || !now.is_finite()
+        {
+            return;
+        }
+        let range = 4.0_f32.max(weight_kg * 0.75).max(sound_range);
+        let owners: Vec<_> = self.scp939.keys().copied().collect();
+        for owner in owners {
+            if sqr_distance(self.position_of(owner), position) >= range * range {
+                continue;
+            }
+            let Some(hub) = players.get(owner) else {
+                continue;
+            };
+            if !self
+                .scp939
+                .get_mut(&owner)
+                .is_some_and(|s| s.mimicry.pickup_ripple(now))
+            {
+                continue;
+            }
+            let mut writer = mirror_proto::NetworkWriter::new();
+            self.waypoints.relative(position).write(&mut writer);
+            let mut observers = self.spectating.observers_of(hub.net_id);
+            observers.push(owner);
+            self.send_subroutine(
+                owner,
+                index,
+                writer.into_bytes(),
+                &Recipients::Only(observers),
+                players,
+                server,
+                now,
+            );
+        }
+    }
+
+    /// FirearmRippleTrigger: send the position and shooter to nearby SCP-939 observers.
+    pub(super) fn scp939_firearm_ripple(
+        &self,
+        shooter: ConnectionId,
+        range: f32,
+        players: &Players,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        let Some(index) = self.scp939_params.as_ref().and_then(|p| p.firearm_ripple) else {
+            return;
+        };
+        let (Some(state), Some(shooter_hub)) = (self.roles.get(&shooter), players.get(shooter))
+        else {
+            return;
+        };
+        if !crate::roles::is_human(state.role) || !range.is_finite() || range <= 0.0 {
+            return;
+        }
+        for (&owner, scp) in &self.scp939 {
+            if sqr_distance(self.position_of(owner), state.position) > range * range {
+                continue;
+            }
+            let Some(hub) = players.get(owner) else {
+                continue;
+            };
+            let mut writer = mirror_proto::NetworkWriter::new();
+            self.waypoints.relative(state.position).write(&mut writer);
+            crate::fpc::write_player_id(&mut writer, shooter_hub.player_id);
+            if scp.focus_state >= 1.0
+                || self
+                    .effects
+                    .active(owner, Effect::FocusedVision, self.simulation_now)
+            {
+                writer.write_u8(state.role as u8);
+            }
+            let mut observers = self.spectating.observers_of(hub.net_id);
+            observers.push(owner);
+            self.send_subroutine(
+                owner,
+                index,
+                writer.into_bytes(),
+                &Recipients::Only(observers),
+                players,
+                server,
+                now,
+            );
+        }
+    }
+
+    pub(super) fn send_mimic_points(
+        &self,
+        receiver: ConnectionId,
+        players: &Players,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        let Some(index) = self.scp939_params.as_ref().and_then(|p| p.mimic_point) else {
+            return;
+        };
+        for (&owner, state) in &self.scp939 {
+            if let Some(point) = state.mimicry.point {
+                let mut writer = mirror_proto::NetworkWriter::new();
+                writer.write_u8(25);
+                point.write(&mut writer);
+                self.send_subroutine(
+                    owner,
+                    index,
+                    writer.into_bytes(),
+                    &Recipients::Only(vec![receiver]),
+                    players,
+                    server,
+                    now,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod flamingo_step_tests {
+    use super::*;
+
+    #[test]
+    fn relocation_finishes_after_stopping_or_landing_and_restarts_on_rotation() {
+        let data = crate::spawnpoints::FlamingoRelocationData {
+            min_position: 0.5,
+            min_angle: 15.0,
+            speed: 5.0,
+        };
+        let mut model = FlamingoRelocation {
+            position: [0.0; 3],
+            yaw: 0.0,
+            progress: 0.0,
+        };
+        assert!(!model.step([0.5, 0.0, 0.0], 15.0, true, 0.1, &data));
+        assert!(!model.step([0.6, 0.0, 0.0], 0.0, true, 0.1, &data));
+        assert!(model.step([0.6, 0.0, 0.0], 0.0, true, 0.1, &data));
+        assert!(!model.step([0.6, 0.0, 0.0], 16.0, true, 0.1, &data));
+        assert!(!model.step([0.6, 0.0, 0.0], 16.0, false, 0.2, &data));
+        assert!(model.step([0.6, 0.0, 0.0], 16.0, true, 0.01, &data));
+        assert!(!model.step([0.6, 0.0, 0.0], 16.0, true, 0.2, &data));
+    }
 }

@@ -2,8 +2,7 @@
 //! `BanPlayer`), voice mutes (`CommandSystem.Commands.RemoteAdmin.MutingAndIntercom`) and
 //! groups (`SetGroupCommand`, `PermissionsManagementCommand`).
 //!
-//! Not ported: `GbanKickCommand` (Northwood global moderation) and `ExternalLookupCommand`
-//! (asks the Central Server).
+//! `ExternalLookupCommand` (Central Server player lookup) is not ported.
 
 use std::net::IpAddr;
 
@@ -25,6 +24,15 @@ pub fn commands() -> Vec<Entry> {
             "BanCommand",
             CommandDef::new("ban", "Bans a player.", ban)
                 .usage(&["%player%", "Duration", "Reason"]),
+        ),
+        Entry::new(
+            "GbanKickCommand",
+            CommandDef::new(
+                "gban-kick",
+                "Internal global banning use only.",
+                global_ban_kick,
+            )
+            .hidden(),
         ),
         Entry::new(
             "OfflineBanCommand",
@@ -138,6 +146,80 @@ fn kick_user(ctx: &mut Ctx, target: ConnectionId, reason: &str) {
         &format!("You have been kicked. Reason: {reason}"),
         ctx.now,
     );
+}
+
+/// `GbanKickCommand` and `BanPlayer.GlobalBanUser`.
+fn global_ban_kick(args: &[&str], sender: &Sender, ctx: &mut Ctx) -> Outcome {
+    if sender.conn().is_none() {
+        return (
+            false,
+            "This command can only be executed by players in-game.".to_owned(),
+        );
+    }
+    if !roles::may_globally_moderate(ctx, sender) {
+        return (
+            false,
+            "You do not have permission to run this command. Did you mean \"ban\"?".to_owned(),
+        );
+    }
+    let [id, encoded_message] = args else {
+        return (
+            false,
+            "To run this program, type exactly 2 argument!.".to_owned(),
+        );
+    };
+    let targets = targets::process(ctx, &[*id], 0, false).players;
+    let [target] = targets[..] else {
+        return (false, "This command only accepts one player ID.".to_owned());
+    };
+    let Some(message) = sl_auth::token::base64_utf8(encoded_message) else {
+        return (false, "Invalid global ban message.".to_owned());
+    };
+    let settings = &ctx.info.bans;
+    if settings.gban_ban_ip
+        && settings.ip_banning
+        && let Some(ip) = ctx
+            .auth
+            .address(target)
+            .filter(|ip| ip.parse::<IpAddr>().is_ok())
+    {
+        let name = validate_nick(
+            &ctx.player_nickname(target),
+            settings.nickname_max_length,
+            settings.nickname_trim_unicode,
+        );
+        let ban = BanDetails::new(
+            &name,
+            ip,
+            i64::from(u32::MAX),
+            "You have been Globally Banned.",
+            &ctx.log_name(sender),
+            ctx.utc,
+        );
+        if let Err(error) = ctx.data.bans.issue_ban(ban, BanType::Ip) {
+            ctx.log(format!(
+                "Failed to write the global moderation IP ban: {error}"
+            ));
+        }
+    }
+    ctx.auth.kick(
+        ctx.players,
+        ctx.world,
+        ctx.server,
+        target,
+        &message,
+        ctx.now,
+    );
+    ctx.server_log(
+        Module::Administrative,
+        &format!(
+            "{} globally banned and kicked {}.",
+            ctx.log_name(sender),
+            ctx.logged_name(target)
+        ),
+        LogType::RemoteAdminActivityGameChanging,
+    );
+    (true, format!("Done! Globally banned and kicked {id}."))
 }
 
 /// `BanPlayer.BanUser` for a connected player: a kick for 0 seconds; otherwise an IP ban

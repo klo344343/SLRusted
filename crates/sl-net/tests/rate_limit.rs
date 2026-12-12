@@ -30,8 +30,28 @@ fn server(limit: u32) -> MirrorServer {
     });
     s.register(0x4321);
     s.on_connected(1, 0.0);
+    s.set_ready(1);
     while s.poll_event().is_some() {}
     s
+}
+
+#[test]
+fn commands_resume_only_after_ready_in_the_new_scene() {
+    let mut s = server(64);
+    s.on_data(1, &batch(&[command()]), 0.5);
+    assert_eq!(count_commands(&mut s), 1);
+
+    s.begin_scene_reload(1.0);
+    s.on_data(1, &batch(&[Message::Ready.encode(), command()]), 1.1);
+    assert_eq!(count_commands(&mut s), 0);
+    s.finish_scene_reload(1.2);
+    s.on_data(1, &batch(&[command()]), 1.3);
+    assert_eq!(count_commands(&mut s), 0);
+    assert_eq!(s.poll_disconnect(), None);
+
+    s.on_data(1, &batch(&[Message::Ready.encode(), command()]), 1.4);
+    assert_eq!(s.poll_event(), Some(ServerEvent::Ready(1)));
+    assert_eq!(count_commands(&mut s), 1);
 }
 
 fn count_commands(s: &mut MirrorServer) -> usize {

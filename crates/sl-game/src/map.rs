@@ -32,6 +32,8 @@ pub struct MapObject {
     pub instance: usize,
     /// Hierarchy path of the object in its instance.
     pub path: String,
+    /// Serialized identity component key, when present in the local extracts.
+    pub source_key: Option<String>,
     pub template: ObjectTemplate,
 }
 
@@ -41,12 +43,38 @@ pub fn map_objects(facility: &Facility, templates: &Templates) -> (Vec<MapObject
     let mut objects = Vec::new();
     let mut missing = Vec::new();
     for (room_index, room) in facility.rooms.iter().enumerate() {
+        let mut path_counts = HashMap::new();
         for identity in &room.identities {
-            let Some(template) = templates
-                .nested
-                .get(&(room.prefab.clone(), identity.path.clone()))
+            *path_counts.entry(identity.path.as_str()).or_insert(0usize) += 1;
+        }
+        for identity in &room.identities {
+            // Older extracts have only paths. A duplicated path cannot select the correct
+            // sibling safely; require both extracts with source keys for those objects.
+            let ambiguous = path_counts[identity.path.as_str()] > 1;
+            let Some(template) = identity
+                .source_key
+                .as_ref()
+                .and_then(|key| templates.nested_by_source.get(key))
+                .or_else(|| {
+                    (!ambiguous)
+                        .then(|| {
+                            templates
+                                .nested
+                                .get(&(room.prefab.clone(), identity.path.clone()))
+                        })
+                        .flatten()
+                })
             else {
-                missing.push(format!("{} / {}", room.prefab, identity.path));
+                missing.push(format!(
+                    "{} / {}{}",
+                    room.prefab,
+                    identity.path,
+                    if ambiguous {
+                        " (ambiguous; regenerate identities.json and mapgen.json)"
+                    } else {
+                        ""
+                    }
+                ));
                 continue;
             };
             let mut object = instantiate(template);
@@ -70,6 +98,7 @@ pub fn map_objects(facility: &Facility, templates: &Templates) -> (Vec<MapObject
                 source: format!("{}/{}", room.prefab, identity.path),
                 instance: room_index,
                 path: identity.path.clone(),
+                source_key: identity.source_key.clone(),
                 template: template.clone(),
             });
         }
@@ -92,6 +121,7 @@ pub fn map_objects(facility: &Facility, templates: &Templates) -> (Vec<MapObject
             source: connector.prefab.clone(),
             instance: facility.rooms.len() + connector_index,
             path: template.object.clone(),
+            source_key: None,
             template: template.clone(),
         });
     }
@@ -226,6 +256,8 @@ pub fn apply_spawn_state(
 const STRUCTURE_POSITION_SYNC: &str = "MapGeneration.Distributors.StructurePositionSync";
 
 /// `StructurePositionSync.Start` on the server: the world pose, yaw in steps of 5.625°.
+/// 15.0 removed `StructurePositionSync`; structures take their spawn transform
+/// directly, so a missing behaviour is a no-op rather than an error.
 pub fn set_structure_pose(
     schema: &Schema,
     template: &ObjectTemplate,
@@ -233,6 +265,9 @@ pub fn set_structure_pose(
     position: [f32; 3],
     rotation: [f32; 4],
 ) -> Result<(), ObjectError> {
+    if template.behaviour_index(STRUCTURE_POSITION_SYNC).is_none() {
+        return Ok(());
+    }
     let [x, y, z] = position;
     let yaw = (euler_y(rotation) / 5.625).round_ties_even() as i32 as i8;
     set_sync_var(

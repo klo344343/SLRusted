@@ -1,7 +1,7 @@
 //! `ServerRoles`: a player's local group, badge and Remote Admin access.
 //!
-//! Global badges and Northwood staff flags come from the Central Server's badge token, which is
-//! not ported: `GlobalPerms` is always 0 and nobody has a global badge.
+//! Global badges and staff flags come from the authenticated badge token. The server's
+//! permissions settings decide which flags grant access.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,7 +15,7 @@ use sl_admin::permissions::perm;
 use sl_net::ConnectionId;
 use sl_net::server::RELIABLE;
 
-use super::Ctx;
+use super::{Ctx, Sender};
 
 const SERVER_ROLES: &str = "ServerRoles";
 const QUERY_PROCESSOR: &str = "RemoteAdmin.QueryProcessor";
@@ -88,6 +88,8 @@ pub struct AdminPlayer {
     pub group: Option<UserGroup>,
     /// `ServerRoles.Permissions`.
     pub permissions: u64,
+    global_perms: u64,
+    pub(crate) permission_mask: Option<u64>,
     /// `ServerRoles.RemoteAdmin`.
     pub remote_admin: bool,
     /// `ServerRoles.AdminChatPerms`.
@@ -116,10 +118,32 @@ pub struct AdminPlayer {
 }
 
 impl AdminPlayer {
+    pub fn effective_permissions(&self) -> u64 {
+        (self.permissions | self.global_perms) & self.permission_mask.unwrap_or(u64::MAX)
+    }
+
     /// `ServerRoles.KickPower`: the group's.
     pub fn kick_power(&self) -> u8 {
         self.group.as_ref().map_or(0, |g| g.kick_power)
     }
+}
+
+/// `PlayerAuthenticationManager.RemoteAdminGlobalAccess` via the validated badge.
+/// A temporary command mask can delegate permissions but does not delegate the signed identity.
+pub(crate) fn may_globally_moderate(ctx: &Ctx, sender: &Sender) -> bool {
+    let Some(conn) = sender.conn() else {
+        return false;
+    };
+    ctx.auth.settings.online_mode
+        && ctx.auth.has_encryption_key(conn)
+        && ctx
+            .auth
+            .badge(conn)
+            .is_some_and(|badge| badge.claims.management || badge.claims.global_banning)
+        && ctx
+            .roles
+            .get(conn)
+            .is_some_and(|player| player.permission_mask.is_none())
 }
 
 /// `ServerRoles` of every player.
@@ -323,6 +347,8 @@ pub fn refresh_permissions(ctx: &mut Ctx, conn: ConnectionId, disp: bool) {
     };
     if let Some(group) = ctx.data.permissions.user_group(&user_id).cloned() {
         set_group(ctx, conn, Some(group), false, disp);
+    } else if ctx.auth.badge(conn).is_some() {
+        finalize_set_group(ctx, conn);
     }
 }
 
@@ -402,6 +428,7 @@ pub fn set_group(
             p.badge_cover = p.badge_preferences == BadgePreferences::PreferLocal;
         }
         if p.text.as_deref().is_some_and(|t| !t.is_empty()) {
+            finalize_set_group(ctx, conn);
             return;
         }
         set_badge(ctx, conn, None, Some(DEFAULT_COLOR));
@@ -447,10 +474,11 @@ pub fn set_group(
 
 /// `ServerRoles.FinalizeSetGroup`.
 pub fn finalize_set_group(ctx: &mut Ctx, conn: ConnectionId) {
+    refresh_global_badge(ctx, conn);
     let Some(p) = ctx.roles.get(conn) else {
         return;
     };
-    let permissions = p.permissions;
+    let permissions = p.effective_permissions();
     let remote_admin = ctx.data.permissions.is_ra_permitted(permissions);
     let admin_chat = sl_admin::PermissionsHandler::is_permitted(permissions, perm::ADMIN_CHAT);
     let gameplay_data =
@@ -492,6 +520,96 @@ pub fn finalize_set_group(ctx: &mut Ctx, conn: ConnectionId) {
             },
             "gray",
         );
+    }
+}
+
+fn refresh_global_badge(ctx: &mut Ctx, conn: ConnectionId) {
+    use sl_auth::badge::{StaffAccess, global_perms};
+
+    let Some(badge) = ctx.auth.badge(conn) else {
+        return;
+    };
+    let Some(player) = ctx.roles.get_mut(conn) else {
+        return;
+    };
+    let settings = &ctx.auth.settings;
+    let handler = &ctx.data.permissions;
+    let access = StaffAccess {
+        northwood: handler.northwood_access(),
+        staff: handler.staff_access(),
+        managers: handler.managers_access(),
+        banning_team: handler.banning_team_access(),
+    };
+    player.global_perms = global_perms(
+        &badge.claims,
+        settings.verified,
+        access,
+        handler.full_perm(),
+    );
+
+    if !badge.claims.has_badge() {
+        return;
+    }
+    let default_hidden = match badge.claims.badge_type {
+        0 => settings.hide_patreon_badges_by_default && !settings.verified,
+        1 => settings.hide_staff_badges_by_default,
+        2 => settings.hide_management_badges_by_default,
+        3 => true,
+        _ => false,
+    };
+    let hidden = match player.global_visibility {
+        BadgeVisibility::Visible => false,
+        BadgeVisibility::Hidden => true,
+        BadgeVisibility::NoPreference => badge.hidden_by_player || default_hidden,
+    };
+    let covered = player.group.is_some()
+        && player.badge_cover
+        && player.badge_preferences != BadgePreferences::PreferGlobal;
+    let show = !hidden && !covered;
+    let update_hidden = if hidden && !covered {
+        let changed = !player.global_hidden
+            || player.hidden_badge.as_deref() != badge.claims.badge_text.as_deref();
+        player.global_hidden = true;
+        player.hidden_badge.clone_from(&badge.claims.badge_text);
+        changed
+    } else {
+        if player.global_hidden {
+            player.hidden_badge = None;
+        }
+        player.global_hidden = false;
+        false
+    };
+    let Some(handle) = ctx.players.get(conn) else {
+        return;
+    };
+    let mut changed_badge = false;
+    if let Some(object) = ctx.world.get_mut(handle.net_id) {
+        let token = if show {
+            badge.signed.token.as_str()
+        } else {
+            ""
+        };
+        let signature = if show {
+            badge.signed.signature.as_str()
+        } else {
+            ""
+        };
+        let factory = &ctx.players.factory;
+        let _ = factory.set(
+            object,
+            SERVER_ROLES,
+            "GlobalBadgeSignature",
+            json!(signature),
+        );
+        changed_badge = factory
+            .set(object, SERVER_ROLES, "GlobalBadge", json!(token))
+            .unwrap_or_default();
+    }
+    if changed_badge && show {
+        rpc_reset_fixed(ctx, conn);
+    }
+    if update_hidden {
+        refresh_hidden_tag(ctx, conn);
     }
 }
 
@@ -565,7 +683,7 @@ pub const REAL_ID_PERMISSIONS: u64 = perm::BANNING_UP_TO_DAY
 /// (`PlayerAuthenticationManager.TargetSetRealId`); losing the permission clears them.
 fn send_real_ids(ctx: &mut Ctx, conn: ConnectionId) {
     let allowed = ctx.roles.get(conn).is_some_and(|p| {
-        sl_admin::PermissionsHandler::is_permitted(p.permissions, REAL_ID_PERMISSIONS)
+        sl_admin::PermissionsHandler::is_permitted(p.effective_permissions(), REAL_ID_PERMISSIONS)
     });
     let last = ctx.roles.get(conn).is_some_and(|p| p.last_real_id_perm);
     if !allowed && !last {
@@ -604,7 +722,10 @@ pub fn refresh_real_id(ctx: &mut Ctx, conn: ConnectionId) {
         .copied()
         .filter(|c| {
             ctx.roles.get(*c).is_some_and(|p| {
-                sl_admin::PermissionsHandler::is_permitted(p.permissions, REAL_ID_PERMISSIONS)
+                sl_admin::PermissionsHandler::is_permitted(
+                    p.effective_permissions(),
+                    REAL_ID_PERMISSIONS,
+                )
             })
         })
         .collect();
@@ -634,11 +755,11 @@ pub fn refresh_hidden_tag(ctx: &mut Ctx, conn: ConnectionId) {
         .filter(|c| {
             ctx.roles.get(*c).is_some_and(|v| {
                 let local = sl_admin::PermissionsHandler::is_permitted(
-                    v.permissions,
+                    v.effective_permissions(),
                     perm::VIEW_HIDDEN_BADGES,
                 );
                 let global_ok = sl_admin::PermissionsHandler::is_permitted(
-                    v.permissions,
+                    v.effective_permissions(),
                     perm::VIEW_HIDDEN_GLOBAL_BADGES,
                 );
                 (!global || global_ok) && (global || local)
@@ -740,12 +861,14 @@ pub fn on_tag_preferences(ctx: &mut Ctx, conn: ConnectionId, payload: &[u8]) -> 
     p.badge_preferences = badge;
     p.global_visibility = visibility(global);
     p.local_visibility = local;
-    // Without a global badge only the local branch applies (RefreshLocalBadgeVisibility).
     if refresh && p.group.is_some() {
         refresh_local_tag(ctx, conn);
         if local == BadgeVisibility::Hidden {
             try_hide_tag(ctx, conn);
         }
+    }
+    if refresh {
+        refresh_global_badge(ctx, conn);
     }
     true
 }
@@ -753,6 +876,22 @@ pub fn on_tag_preferences(ctx: &mut Ctx, conn: ConnectionId, payload: &[u8]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_command_mask_restricts_local_and_global_rights() {
+        let mut player = AdminPlayer {
+            permissions: perm::FACILITY_MANAGEMENT,
+            global_perms: perm::SET_GROUP,
+            permission_mask: Some(perm::FACILITY_MANAGEMENT),
+            ..Default::default()
+        };
+        assert_eq!(player.effective_permissions(), perm::FACILITY_MANAGEMENT);
+        player.permission_mask = None;
+        assert_eq!(
+            player.effective_permissions(),
+            perm::FACILITY_MANAGEMENT | perm::SET_GROUP
+        );
+    }
 
     #[test]
     fn real_id_permissions_match_the_csharp_constant() {

@@ -393,7 +393,7 @@ fn late_joiner_receives_the_active_identity() {
 }
 
 #[test]
-fn slap_damages_and_kill_rewards_hume_shield() {
+fn slap_damages_and_hit_rewards_hume_shield() {
     let Some(mut f) = fixture() else { return };
     f.spawn_roles(0.5);
     place(&mut f.session, 1, 0.0, 0);
@@ -422,7 +422,7 @@ fn slap_damages_and_kill_rewards_hume_shield() {
     .write(&mut payload);
     f.send(1, f.params.slap, payload.into_bytes(), 2.7);
     let after = f.session.health(2).unwrap().health;
-    assert!((before - after - 20.0).abs() < 0.5, "{before} -> {after}");
+    assert!((before - after - 15.0).abs() < 0.5, "{before} -> {after}");
     let messages = received(&mut f.server, 2.7);
     let rpcs = subroutines(&messages, 2, f.params.slap);
     assert!(!rpcs.is_empty());
@@ -609,7 +609,7 @@ fn reveal_and_role_change_drop_the_inventory_and_clear_the_disguise() {
     f.tick(7.8);
     assert!(f.session.scp3114_disguised(1));
     // Give the disguised SCP-3114 an item, then reveal: it is dropped.
-    {
+    let serial = {
         let world = &mut f.world;
         let server = &mut f.server;
         let players = &f.players;
@@ -624,12 +624,27 @@ fn reveal_and_role_change_drop_the_inventory_and_clear_the_disguise() {
                 7.9,
             )
         });
-        assert!(added.is_some(), "medkit added");
-    }
+        added.expect("medkit added")
+    };
     assert_eq!(
         f.session.inventories().map(|inv| inv.items(1).len()),
         Some(1),
         "the disguised SCP-3114 holds the medkit"
+    );
+    let payload = serial.to_le_bytes();
+    assert_eq!(
+        f.session
+            .on_select_item(1, &payload, &f.players, &mut f.world, &mut f.server, 7.95),
+        Some((serial, sl_game::inventory::item::MEDKIT))
+    );
+    assert!(
+        f.session
+            .on_select_item(1, &payload, &f.players, &mut f.world, &mut f.server, 7.96)
+            .is_none()
+    );
+    assert_eq!(
+        f.session.inventories().and_then(|i| i.current(1)),
+        Some((serial, sl_game::inventory::item::MEDKIT))
     );
     f.send(1, f.params.reveal, Vec::new(), 8.0);
     assert!(!f.session.scp3114_disguised(1));
@@ -639,6 +654,11 @@ fn reveal_and_role_change_drop_the_inventory_and_clear_the_disguise() {
         .map(|inv| inv.items(1).len())
         .unwrap_or(0);
     assert_eq!(items, 0, "the reveal drops everything");
+    assert!(
+        f.session
+            .on_select_item(1, &payload, &f.players, &mut f.world, &mut f.server, 8.1)
+            .is_none()
+    );
     // Changing role clears the state entirely.
     let mut rng = rand::thread_rng();
     f.session.set_role(
@@ -651,4 +671,112 @@ fn reveal_and_role_change_drop_the_inventory_and_clear_the_disguise() {
         &mut rng,
     );
     assert!(!f.session.scp3114_disguised(1));
+}
+
+#[test]
+fn disguise_loss_cancels_an_active_pickup_search() {
+    for change_role in [false, true] {
+        let Some(mut f) = fixture() else { return };
+        f.spawn_roles(0.5);
+        let (ragdoll, info) = f
+            .session
+            .ragdoll_infos()
+            .find(|(_, info)| info.role == role::CLASS_D)
+            .map(|(id, info)| (id, info.clone()))
+            .unwrap();
+        let position = f.session.waypoints_relative(info.position);
+        let mut movement = NetworkWriter::new();
+        SyncData {
+            movement_state: 2,
+            position: Some(position),
+            rotation: Some((0, 32768)),
+            custom: false,
+        }
+        .write(&mut movement);
+        assert!(f.session.on_fpc_from_client(1, movement.as_bytes()));
+        f.tick(0.6);
+        let mut disguise = NetworkWriter::new();
+        disguise.write_u32(ragdoll).write_u8(0);
+        f.send(1, f.params.disguise, disguise.into_bytes(), 2.7);
+        f.tick(7.8);
+        assert!(f.session.scp3114_disguised(1));
+        let item_type = sl_game::inventory::item::MEDKIT;
+        let pickup = f
+            .session
+            .place_pickup(
+                &sl_mapgen::pickups::SpawnedPickup {
+                    item_type,
+                    position: f.session.role(1).unwrap().position,
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    weight: Some(1.0),
+                    locked: false,
+                    source: sl_mapgen::pickups::PickupSource::Spawnpoint("test".into()),
+                    deferred: None,
+                },
+                &mut f.world,
+                &mut f.server,
+                7.9,
+            )
+            .unwrap();
+        let mut search = NetworkWriter::new();
+        search
+            .write_u8(9)
+            .write_u32(pickup)
+            .write_f64(7.9)
+            .write_f64(8.9);
+        assert!(f.session.on_search(
+            1,
+            message_id(sl_game::pickups::SEARCH_REQUEST),
+            search.as_bytes(),
+            &mut f.world,
+            &mut f.server,
+            7.9
+        ));
+        assert!(
+            received(&mut f.server, 7.9).iter().any(|(conn, bytes)| {
+                *conn == 1
+                    && unpack(bytes)
+                        .is_ok_and(|(id, _)| id == message_id(sl_game::pickups::SEARCH_SESSION))
+            }),
+            "the server accepted the search"
+        );
+        if change_role {
+            f.session.set_role(
+                1,
+                role::CLASS_D,
+                &f.players,
+                &mut f.world,
+                &mut f.server,
+                8.0,
+                &mut rand::thread_rng(),
+            );
+        } else {
+            f.send(1, f.params.reveal, Vec::new(), 8.0);
+        }
+        let messages = f.tick(8.1);
+        assert!(
+            messages.iter().any(|(conn, bytes)| {
+                *conn == 1
+                    && unpack(bytes).is_ok_and(|(id, payload)| {
+                        id == message_id(sl_game::pickups::SEARCH_INVALIDATION) && payload == [9]
+                    })
+            }),
+            "the active search was invalidated"
+        );
+        f.tick(9.0);
+        assert!(
+            f.session
+                .pickup_views(&f.world)
+                .iter()
+                .any(|p| p.net_id == pickup)
+        );
+        assert!(
+            !f.session
+                .inventories()
+                .unwrap()
+                .items(1)
+                .iter()
+                .any(|(_, item)| *item == item_type)
+        );
+    }
 }

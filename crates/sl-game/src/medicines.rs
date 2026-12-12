@@ -25,7 +25,8 @@ pub struct Config {
 struct Use {
     serial: u16,
     item: i32,
-    start: f64,
+    activation_deadline: f64,
+    use_started: f64,
     speed_multiplier: f64,
     activated: bool,
 }
@@ -101,6 +102,20 @@ impl Medicines {
         speed_multiplier: f32,
         now: f64,
     ) -> Result<Option<(u16, bool)>, mirror_proto::ReadError> {
+        self.request_with_clocks(conn, payload, held, speed_multiplier, now, now)
+    }
+
+    /// `Consumable` captures its activation stopwatch speed on start. The general usable-item
+    /// handler measures cancellation and completion in level time at the current usage speed.
+    pub(crate) fn request_with_clocks(
+        &mut self,
+        conn: ConnectionId,
+        payload: &[u8],
+        held: Option<(u16, i32)>,
+        speed_multiplier: f32,
+        now: f64,
+        simulation_now: f64,
+    ) -> Result<Option<(u16, bool)>, mirror_proto::ReadError> {
         let mut r = NetworkReader::new(payload);
         let status = r.read_u8()?;
         let serial = r.read_u16()?;
@@ -121,7 +136,8 @@ impl Medicines {
                     Use {
                         serial,
                         item,
-                        start: now,
+                        activation_deadline: now + config.activation / speed,
+                        use_started: simulation_now,
                         speed_multiplier: speed,
                         activated: false,
                     },
@@ -131,7 +147,7 @@ impl Medicines {
             1 if self.active.get(&conn).is_some_and(|u| {
                 u.serial == s
                     && !u.activated
-                    && now < u.start + config.cancel_time / u.speed_multiplier
+                    && simulation_now < u.use_started + config.cancel_time / speed
             }) =>
             {
                 self.active.remove(&conn);
@@ -154,6 +170,16 @@ impl Medicines {
         now: f64,
         simulation_now: f64,
     ) -> Vec<Event> {
+        self.advance_with_speeds(held, now, simulation_now, |_, _| None)
+    }
+
+    pub(crate) fn advance_with_speeds(
+        &mut self,
+        held: &HashMap<ConnectionId, (u16, i32)>,
+        now: f64,
+        simulation_now: f64,
+        mut current_speed: impl FnMut(ConnectionId, i32) -> Option<f64>,
+    ) -> Vec<Event> {
         let mut out = Vec::new();
         for (&conn, u) in &mut self.active {
             if held.get(&conn) != Some(&(u.serial, u.item)) {
@@ -165,7 +191,11 @@ impl Medicines {
                 continue;
             }
             let config = &self.configs[&u.item];
-            if !u.activated && now >= u.start + config.activation / u.speed_multiplier {
+            let speed = current_speed(conn, u.item).unwrap_or(u.speed_multiplier);
+            let completed = simulation_now >= u.use_started + config.use_time / speed;
+            // SCP-244 is a `UsableItem` without a separate `Consumable` activation stopwatch.
+            let activation_ready = !crate::scp244::is_jar(u.item) && now >= u.activation_deadline;
+            if !u.activated && (activation_ready || completed) {
                 u.activated = true;
                 out.push(Event::Activated(conn, u.serial, u.item));
                 if let Some(curve) = &config.curve {
@@ -181,7 +211,7 @@ impl Medicines {
                     });
                 }
             }
-            if now >= u.start + config.use_time / u.speed_multiplier {
+            if completed {
                 out.push(Event::Consume(conn, u.serial));
             }
         }
@@ -213,5 +243,47 @@ impl Medicines {
             simulation_now < regen.started + duration * regen.duration
         });
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inventory::item;
+
+    #[test]
+    fn activation_uses_wall_time_and_completion_uses_live_speed_in_level_time() {
+        let player = 1;
+        let serial = 12;
+        let held = (serial, item::MEDKIT);
+        let mut medicines = Medicines::default();
+        medicines.configs.insert(
+            item::MEDKIT,
+            Config {
+                use_time: 4.0,
+                activation: 3.0,
+                cancel_time: 2.0,
+                instant_heal: 65.0,
+                ahp: 0.0,
+                curve: None,
+                regen_duration: 0.0,
+                regen_health: 0.0,
+            },
+        );
+        let status = status_message(serial, true);
+        let (_, payload) = mirror_proto::unpack(&status).unwrap();
+        assert_eq!(
+            medicines.request_with_clocks(player, payload, Some(held), 1.0, 10.0, 2.0),
+            Ok(Some((serial, true)))
+        );
+        let held = HashMap::from([(player, held)]);
+        assert_eq!(
+            medicines.advance_with_speeds(&held, 13.0, 2.2, |_, _| Some(1.0)),
+            [Event::Activated(player, serial, item::MEDKIT)]
+        );
+        assert_eq!(
+            medicines.advance_with_speeds(&held, 13.2, 4.2, |_, _| Some(2.0)),
+            [Event::Consume(player, serial)]
+        );
     }
 }

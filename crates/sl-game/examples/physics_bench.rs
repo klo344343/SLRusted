@@ -17,6 +17,24 @@ use sl_physics::data::ColliderFile;
 use sl_physics::dynamics::{Dynamics, Motion, PhysicsMode};
 use sl_physics::{Filter, PhysicsWorld, math::Vec3};
 
+#[path = "physics_bench/round4.rs"]
+mod round4;
+
+#[cfg(feature = "profiling")]
+#[global_allocator]
+static ALLOC: sl_profiling::CountingAllocator = sl_profiling::CountingAllocator;
+
+/// Rust live bytes when the counting allocator is installed, zero otherwise.
+fn live_bytes() -> u64 {
+    #[cfg(feature = "profiling")]
+    {
+        if sl_profiling::counting_allocator_installed() {
+            return sl_profiling::allocation_snapshot().live_bytes;
+        }
+    }
+    0
+}
+
 const ROTATION: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 const SETTLE_STEPS: usize = 400;
 
@@ -99,18 +117,18 @@ fn requested_physics_mode(
     Ok(Some(mode))
 }
 
-/// FNV-1a over the final body state. Identical hashes mean identical bit patterns, so this is a
-/// stricter check than a positional tolerance when comparing sequential and parallel steps.
-fn state_fingerprint(sim: &Dynamics, ids: &[u32]) -> u64 {
+/// FNV-1a over the final state of the listed dynamic bodies and of any extra kinematic bodies.
+/// Identical hashes mean identical bit patterns for these bodies, a stricter check than a
+/// positional tolerance when comparing sequential and parallel steps. It is a smoke signal, not
+/// proof of equivalence: unlisted bodies, the static hierarchy and intermediate steps are not
+/// covered, and a hash collision is possible.
+fn state_fingerprint(sim: &Dynamics, ids: &[u32], extra: &[(u32, Motion)]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut eat = |bits: u32| {
         hash ^= u64::from(bits);
         hash = hash.wrapping_mul(0x100_0000_01b3);
     };
-    for &id in ids {
-        let Some(motion) = sim.motion(id) else {
-            continue;
-        };
+    let mut fold = |id: u32, motion: &Motion| {
         eat(id);
         for value in motion
             .position
@@ -122,22 +140,46 @@ fn state_fingerprint(sim: &Dynamics, ids: &[u32]) -> u64 {
             eat(value.to_bits());
         }
         eat(u32::from(motion.sleeping));
+    };
+    for &id in ids {
+        if let Some(motion) = sim.motion(id) {
+            fold(id, &motion);
+        }
+    }
+    for &(id, motion) in extra {
+        fold(id, &motion);
     }
     hash
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "profiling")]
+    sl_profiling::mark_counting_allocator_installed();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().cloned().unwrap_or_else(|| "hybrid".into());
-    if !matches!(mode.as_str(), "legacy" | "native" | "hybrid") {
+    if !matches!(mode.as_str(), "legacy" | "native" | "hybrid" | "round4") {
         return Err(
-            "usage: physics_bench [legacy|native|hybrid] [--doors] [--physics-mode seq|par[:N]] [--workers N]".into(),
+            "usage: physics_bench [legacy|native|hybrid|round4] [--doors] [--physics-mode seq|par[:N]] [--workers N]".into(),
         );
     }
     let physics_mode = requested_physics_mode(&args)?;
     // `--doors`: animate the door panels (the door-physics fix) instead of keeping them static,
     // so the same query workload can be compared before/after.
     let animate_doors = args.iter().any(|a| a == "--doors");
+    // Dense grenade mode: the pathological stack the audit measured.
+    let dense_count: Option<usize> = arg_value(&args, "--dense-he")?
+        .map(|v| v.parse().map_err(|e| format!("invalid --dense-he: {e}")))
+        .transpose()?;
+    let dense_spread: f32 = arg_value(&args, "--spread")?
+        .map(|v| v.parse().map_err(|e| format!("invalid --spread: {e}")))
+        .transpose()?
+        .unwrap_or(0.0);
+    let dense_steps: usize = arg_value(&args, "--steps")?
+        .map(|v| v.parse().map_err(|e| format!("invalid --steps: {e}")))
+        .transpose()?
+        .unwrap_or(3);
+    let dense_ccd = arg_value(&args, "--ccd")?.is_none_or(|v| v != "0");
+    let dense_compound = args.iter().any(|a| a == "--compound");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
     let mut data = ColliderFile::load(&root.join("world/colliders.json"))?;
     let fixed_step = data.dynamics.as_ref().map_or(0.02, |data| data.fixed_step);
@@ -223,11 +265,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("physics execution: {:?}", sim.physics_mode());
     }
     let positions: Vec<_> = facility.rooms.iter().map(|r| r.position).collect();
-    let natural = Filter::solid(world.layers.mask(&["Default", "Door", "Glass"]));
+    let natural = Filter::solid(world.layers().mask(&["Default", "Door", "Glass"]));
     let grenade = Filter::solid(
         world
-            .layers
-            .colliding_with(world.layers.index("Grenade").unwrap()),
+            .layers()
+            .colliding_with(world.layers().index("Grenade").unwrap()),
     );
     let groups: Vec<_> = world
         .instances()
@@ -332,6 +374,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect(),
     );
     let floors = floor_positions(&world, &positions, natural);
+    if mode == "round4" {
+        let he = items["items"]
+            .as_array()
+            .ok_or("items.json has no items array")?
+            .iter()
+            .find(|i| i["item_type"].as_i64() == Some(item::GRENADE_HE as i64))
+            .and_then(|i| i["throwable"]["projectile"]["asset_id"].as_u64())
+            .ok_or("HE projectile asset id is missing")? as u32;
+        // A plain pickup prototype: `spawn_item` without an item variant uses the `(asset, None)`
+        // key, which exists only for assets that also have a `pickup:<asset>` prefab.
+        // Ordinary pickups are registered as item variants, so the bench spawns them with the
+        // item code that has a `pickup-item:<item>` prototype.
+        let (code, pickup) = kinds[0];
+        return round4::run(&mut world, &floors, &args, (he, code, pickup));
+    }
+    if let Some(count) = dense_count {
+        dense_he(
+            &mut world,
+            &root,
+            floors[0],
+            count,
+            dense_spread,
+            dense_steps,
+            dense_ccd,
+            dense_compound,
+        )?;
+        return Ok(());
+    }
     let step = Scenario {
         kinds: &kinds,
         floors: &floors,
@@ -365,6 +435,169 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap()
             .set_chamber_waypoint(9000, center, [width, height, width]);
         measure_chamber(&mut world, kinds[0], &groups, fixed_step, natural);
+    }
+    Ok(())
+}
+
+/// HE grenades stacked at one point. Reproduces the audit's dense case: every collider pair
+/// becomes a broad-phase candidate, so the narrow phase sees `C(3 * count, 2)` pairs.
+#[allow(clippy::too_many_arguments)]
+fn dense_he(
+    world: &mut PhysicsWorld,
+    root: &Path,
+    at: Vec3,
+    count: usize,
+    spread: f32,
+    steps: usize,
+    ccd: bool,
+    compound: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let items: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(root.join("world/items.json"))?)?;
+    let asset = items["items"]
+        .as_array()
+        .ok_or("items.json has no items array")?
+        .iter()
+        .find(|i| i["item_type"].as_i64() == Some(item::GRENADE_HE as i64))
+        .and_then(|i| i["throwable"]["projectile"]["asset_id"].as_u64())
+        .ok_or("HE projectile asset id is missing")? as u32;
+    let Some(sim) = world.dynamics_mut() else {
+        return Err("dense-he requires a Rapier world".into());
+    };
+    sim.enable_profiling();
+    sim.set_compound_pickups(compound);
+    println!(
+        "dense-he: asset {asset}, count {count}, spread {spread}, steps {steps}, ccd {ccd}, compound {compound}; start {:?}, live {:.1} MiB",
+        sim.contact_census(),
+        live_bytes() as f64 / 1_048_576.0
+    );
+    let side = (count as f64).sqrt().ceil() as usize;
+    let positions: Vec<Vec3> = (0..count)
+        .map(|i| {
+            let (x, z) = if spread > 0.0 {
+                let row = i / side.max(1);
+                let column = i % side.max(1);
+                (column as f32, row as f32)
+            } else {
+                (0.0, 0.0)
+            };
+            let centered = (side as f32 - 1.0) * 0.5;
+            [
+                at[0] + (x - centered) * spread,
+                at[1],
+                at[2] + (z - centered) * spread,
+            ]
+        })
+        .collect();
+    let memory_before = process_metrics();
+    let spawn_start = Instant::now();
+    let mut spawned = 0;
+    for (i, &position) in positions.iter().enumerate() {
+        let id = 9000 + i as u32;
+        let motion = Motion::at(position, ROTATION);
+        let ok = if ccd {
+            sim.spawn_thrown_projectile(id, asset, motion, 1.0)
+        } else {
+            sim.spawn_item(id, asset, motion, Some(1.0), false, None)
+        };
+        spawned += usize::from(ok);
+    }
+    let census = sim.contact_census();
+    println!(
+        "dense-he: spawned {spawned} bodies in {:.3} ms; census {:?}, live {:.1} MiB",
+        spawn_start.elapsed().as_secs_f64() * 1e3,
+        census,
+        live_bytes() as f64 / 1_048_576.0
+    );
+    let mut updated = Vec::new();
+    for step in 1..=steps {
+        let start = Instant::now();
+        sim.advance(0.02, &mut updated);
+        let wall = start.elapsed();
+        let profile = sim.step_profile();
+        println!(
+            "dense-he step {step}: wall {:.3} ms, collision {:.3} (broad {:.3}, narrow {:.3}), solver {:.3}, ccd {:.3}, island {:.3}+{:.3}, update {:.3}, user {:.3}; active bodies {}, updated {}, census {:?}, live {:.1} MiB",
+            wall.as_secs_f64() * 1e3,
+            profile.collision.as_secs_f64() * 1e3,
+            profile.broad_phase.as_secs_f64() * 1e3,
+            profile.narrow_phase.as_secs_f64() * 1e3,
+            profile.solver.as_secs_f64() * 1e3,
+            profile.ccd.as_secs_f64() * 1e3,
+            profile.island_construction.as_secs_f64() * 1e3,
+            profile.island_constraints.as_secs_f64() * 1e3,
+            profile.update.as_secs_f64() * 1e3,
+            profile.user_changes.as_secs_f64() * 1e3,
+            sim.active_body_count(),
+            updated.len(),
+            sim.contact_census(),
+            live_bytes() as f64 / 1_048_576.0
+        );
+    }
+    let memory_after_steps = process_metrics();
+    let removal_start = Instant::now();
+    for i in 0..count {
+        sim.remove(9000 + i as u32);
+    }
+    let removal = removal_start.elapsed();
+    println!(
+        "dense-he: removed {count} bodies in {:.3} ms; census {:?}, live {:.1} MiB",
+        removal.as_secs_f64() * 1e3,
+        sim.contact_census(),
+        live_bytes() as f64 / 1_048_576.0
+    );
+    let start = Instant::now();
+    sim.advance(0.02, &mut updated);
+    println!(
+        "dense-he: first advance after removal {:.3} ms; census {:?}, live {:.1} MiB",
+        start.elapsed().as_secs_f64() * 1e3,
+        sim.contact_census(),
+        live_bytes() as f64 / 1_048_576.0
+    );
+    let start = Instant::now();
+    sim.flush_pending_changes();
+    let flush = start.elapsed();
+    println!(
+        "dense-he: collision-only flush {:.3} ms; census {:?}, live {:.1} MiB",
+        flush.as_secs_f64() * 1e3,
+        sim.contact_census(),
+        live_bytes() as f64 / 1_048_576.0
+    );
+    let start = Instant::now();
+    sim.advance(0.02, &mut updated);
+    println!(
+        "dense-he: advance after flush {:.3} ms; census {:?}",
+        start.elapsed().as_secs_f64() * 1e3,
+        sim.contact_census()
+    );
+    let wave_start = Instant::now();
+    let mut respawned = 0;
+    for (i, &position) in positions.iter().take(count.min(100)).enumerate() {
+        let motion = Motion::at(position, ROTATION);
+        respawned +=
+            usize::from(sim.spawn_thrown_projectile(20_000 + i as u32, asset, motion, 1.0));
+    }
+    let spawn_wave = wave_start.elapsed();
+    let start = Instant::now();
+    sim.advance(0.02, &mut updated);
+    println!(
+        "dense-he: next wave {respawned}/{count} spawned in {:.3} ms, first step {:.3} ms; census {:?}, live {:.1} MiB",
+        spawn_wave.as_secs_f64() * 1e3,
+        start.elapsed().as_secs_f64() * 1e3,
+        sim.contact_census(),
+        live_bytes() as f64 / 1_048_576.0
+    );
+    for i in 0..respawned {
+        sim.remove(20_000 + i as u32);
+    }
+    sim.advance(0.02, &mut updated);
+    let memory_after_removal = process_metrics();
+    if let (Some(before), Some(after_spawn), Some(after_removal)) =
+        (memory_before, memory_after_steps, memory_after_removal)
+    {
+        println!(
+            "dense-he memory: start {:.1} MiB, after steps {:.1} MiB, after removal {:.1} MiB, peak {:.1} MiB",
+            before.1, after_spawn.1, after_removal.1, after_removal.2
+        );
     }
     Ok(())
 }
@@ -531,7 +764,7 @@ impl Scenario<'_> {
             );
         }
         if let Some(sim) = sim.as_ref() {
-            println!("state hash {:016x}", state_fingerprint(sim, &ids));
+            println!("state hash {:016x}", state_fingerprint(sim, &ids, &[]));
         }
         report_process(before, &steps);
         if let Some(sim) = sim {
@@ -593,9 +826,14 @@ fn measure_chamber(
         (traveled - 5.0).abs() < 0.2,
         "lift carried the pickup {traveled} m"
     );
+    // The old label said "chamber" but hashed BODY (the pickup). Include the chamber's own
+    // kinematic motion as well, so the value can detect a dropped or late piston step.
+    let chamber = sim
+        .chamber_motion(CHAMBER)
+        .expect("the elevator chamber is a kinematic body");
     println!(
-        "chamber state hash {:016x}",
-        state_fingerprint(sim, &[BODY])
+        "chamber+item state hash {:016x}",
+        state_fingerprint(sim, &[BODY], &[(CHAMBER, chamber)])
     );
     timings(
         "door toggles and moving elevator carrying a pickup",

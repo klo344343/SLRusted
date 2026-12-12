@@ -185,6 +185,7 @@ impl AdminData {
         let reserved_path = paths.reserved_slots();
         let reserved_slots = ReservedSlots::load(&reserved_path).map_err(io_at(&reserved_path))?;
         let mutes_path = paths.mutes();
+        fileio::create_file(&mutes_path, b"").map_err(io_at(&mutes_path))?;
         let mutes = Mutes::load(&mutes_path).map_err(io_at(&mutes_path))?;
         Ok(Self {
             permissions,
@@ -252,13 +253,15 @@ impl AdminData {
                 ReservedSlots::in_memory()
             }
         };
-        self.mutes = match Mutes::load(paths.mutes()) {
-            Ok(list) => list,
-            Err(e) => {
-                errors.push(format!("Mutes: {e}"));
-                Mutes::in_memory()
-            }
-        };
+        let mutes_path = paths.mutes();
+        self.mutes =
+            match fileio::create_file(&mutes_path, b"").and_then(|_| Mutes::load(mutes_path)) {
+                Ok(list) => list,
+                Err(e) => {
+                    errors.push(format!("Mutes: {e}"));
+                    Mutes::in_memory()
+                }
+            };
         self.paths = Some(paths);
         errors
     }

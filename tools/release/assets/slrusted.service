@@ -1,0 +1,22 @@
+[Unit]
+Description=SLRusted Alpha dedicated server
+After=network.target
+
+[Service]
+User=slrusted
+Group=slrusted
+WorkingDirectory=/opt/slrusted
+ExecStart=/opt/slrusted/slrusted -stdout --offline --bind 127.0.0.1 --config /etc/slrusted/slrusted.toml -appdatapath /var/lib/slrusted
+StateDirectory=slrusted
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+StandardInput=null
+
+[Install]
+WantedBy=multi-user.target

@@ -220,7 +220,7 @@ fn session_deadman_activation_heals_scps_and_updates_active_state() {
         "dms-session-test".into(),
     );
     players.spawn_host(&mut world, &mut server, 0.0).unwrap();
-    assert!(session.force_start(&mut world));
+    assert!(session.force_start(&mut world, 0.0));
     session.set_role(
         sl_net::world::HOST_CONNECTION,
         role::SCP_173,
@@ -543,7 +543,7 @@ fn detonation_kills_underground_and_surface_elevator_players_but_not_surface_pla
             .unwrap();
         session.on_player_added(conn);
     }
-    session.force_start(&mut world);
+    session.force_start(&mut world, 0.0);
     for (conn, r, point) in [
         (1, role::CLASS_D, underground.position),
         (2, role::SCIENTIST, surface_position),

@@ -2,10 +2,15 @@
 //! the query server executing commands. Skipped without extracted data.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+#[path = "../../../tools/sl-bot/src/local_schema_version.rs"]
+mod local_schema_version;
+use local_schema_version::schema_version;
 
 use litenet::{Config, DataReader, DataWriter, DeliveryMethod, Event, UdpHost};
 use mirror_proto::{Batcher, Message, NetworkReader, message_id, unbatch, unpack};
@@ -15,9 +20,33 @@ use sl_console::query::{QueryMessage, encrypt_packet, password_key};
 mod graceful_server;
 use graceful_server::Server;
 
-fn request(challenge: Option<(i32, &[u8])>) -> Vec<u8> {
+fn server_ops_guard() -> MutexGuard<'static, ()> {
+    static SERVER_OPS: Mutex<()> = Mutex::new(());
+    SERVER_OPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn reserve_game_port() -> (u16, UdpSocket, TcpListener) {
+    // Both protocols can use the same number. Verify and hold both sockets through setup,
+    // especially for fixtures that start the query service on the game port.
+    for _ in 0..32 {
+        let udp = UdpSocket::bind("127.0.0.1:0").expect("reserve the game port");
+        let addr = udp.local_addr().expect("resolve the game port");
+        if let Ok(tcp) = TcpListener::bind(addr) {
+            return (addr.port(), udp, tcp);
+        }
+    }
+    panic!("could not reserve a loopback port for both UDP and TCP");
+}
+
+fn request([major, minor, patch]: [u8; 3], challenge: Option<(i32, &[u8])>) -> Vec<u8> {
     let mut w = DataWriter::new();
-    w.put_u8(0).put_u8(14).put_u8(2).put_u8(9).put_bool(false);
+    w.put_u8(0)
+        .put_u8(major)
+        .put_u8(minor)
+        .put_u8(patch)
+        .put_bool(false);
     match challenge {
         None => {
             w.put_i32(0);
@@ -34,29 +63,26 @@ fn request(challenge: Option<(i32, &[u8])>) -> Vec<u8> {
 /// `config/<port>/config_gameplay.txt` before startup (the game reads an existing file;
 /// without ConfigTemplates it does not create one, exactly like the original).
 fn start(data: &Path, settings: &str, gameplay: Option<&str>) -> (Server, PathBuf, PathBuf, u16) {
-    start_with_args(data, settings, gameplay, &[])
+    start_reserved(data, settings, gameplay, &[], reserve_game_port())
 }
 
-fn start_with_args(
+fn start_reserved(
     data: &Path,
     settings: &str,
     gameplay: Option<&str>,
     extra: &[String],
+    (port, udp, tcp): (u16, UdpSocket, TcpListener),
 ) -> (Server, PathBuf, PathBuf, u16) {
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let config = std::env::temp_dir().join(format!("slrusted-ops-{port}.toml"));
+    let label = format!("{}-{port}", std::process::id());
+    let config = std::env::temp_dir().join(format!("slrusted-ops-{label}.toml"));
     std::fs::write(&config, settings).unwrap();
-    let app = std::env::temp_dir().join(format!("slrusted-ops-app-{port}"));
-    let _ = std::fs::remove_dir_all(&app);
+    let app = std::env::temp_dir().join(format!("slrusted-ops-app-{label}"));
     if let Some(text) = gameplay {
         let dir = app.join("config").join(port.to_string());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config_gameplay.txt"), text).unwrap();
     }
+    drop((udp, tcp));
     let child = Command::new(env!("CARGO_BIN_EXE_slrusted"))
         .arg("--config")
         .arg(&config)
@@ -81,12 +107,16 @@ fn start_with_args(
     (Server(child), config, app, port)
 }
 
-fn join(server_addr: SocketAddr) -> (UdpHost, litenet::PeerId, u32) {
+fn join(server_addr: SocketAddr, data: &Path) -> (UdpHost, litenet::PeerId, u32) {
+    let schema =
+        sl_proto::Schema::load(&data.join("schema/schema.json")).expect("local test schema");
+    let version =
+        schema_version(schema.game_version.as_deref()).expect("validated local game version");
     let mut client = UdpHost::bind("127.0.0.1:0".parse().unwrap(), Config::default()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut challenge = None;
     while challenge.is_none() && Instant::now() < deadline {
-        client.host.connect(server_addr, &request(None));
+        client.host.connect(server_addr, &request(version, None));
         challenge = client
             .run_until(
                 Duration::from_millis(500),
@@ -105,7 +135,7 @@ fn join(server_addr: SocketAddr) -> (UdpHost, litenet::PeerId, u32) {
     let (id, bytes) = challenge.expect("challenge");
     let peer = client
         .host
-        .connect(server_addr, &request(Some((id, &bytes))))
+        .connect(server_addr, &request(version, Some((id, &bytes))))
         .unwrap();
     let seed_id = message_id("MapGeneration.SeedSynchronizer+SeedMessage");
     let (mut scene, mut seed, mut sent) = (false, false, false);
@@ -162,13 +192,16 @@ impl QueryClient {
     }
 
     fn connect_with_flags(addr: SocketAddr, password: &str, flags: u8) -> std::io::Result<Self> {
-        let mut stream = TcpStream::connect(addr)?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1))?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut length = [0u8; 2];
         stream.read_exact(&mut length)?;
         let mut body = vec![0u8; usize::from(u16::from_be_bytes(length))];
         stream.read_exact(&mut body)?;
-        let challenge: [u8; 24] = body[10..34].try_into().unwrap();
+        let challenge: [u8; 24] = body
+            .get(10..34)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(std::io::ErrorKind::InvalidData)?;
         let key = password_key(password);
         let mut handshake = Vec::new();
         handshake.extend_from_slice(&u16::MAX.to_be_bytes());
@@ -232,25 +265,40 @@ fn data_present() -> Option<PathBuf> {
         .then_some(data)
 }
 
+#[cfg(windows)]
+fn wait_for_roaming_query(server: &mut Server, port: u16, log: &Path) -> QueryClient {
+    let addr = ([127, 0, 0, 1], port).into();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        if let Some(status) = server.0.try_wait().expect("poll test server") {
+            panic!(
+                "Roaming test server exited before readiness ({status}):\n{}",
+                std::fs::read_to_string(log).unwrap_or_default()
+            );
+        }
+        let last_error = match QueryClient::connect(addr, "isolated-test-password") {
+            Ok(client) => return client,
+            Err(error) => error,
+        };
+        let output = std::fs::read_to_string(log).unwrap_or_default();
+        if Instant::now() >= deadline || output.contains("Query server error:") {
+            panic!("Roaming query at {addr} did not start ({last_error}):\n{output}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Exercise the real binary with an isolated Roaming folder and a first-start TOML.
 #[cfg(windows)]
 #[test]
 fn roaming_config_drives_live_server_and_remote_admin() {
+    let _serial = server_ops_guard();
     let Some(data) = data_present() else {
         eprintln!("skipped: extracted data missing");
         return;
     };
     let data = std::fs::canonicalize(data).unwrap();
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let query_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (port, udp, tcp) = reserve_game_port();
     let root = std::env::temp_dir().join(format!("slrusted-roaming-{}-{port}", std::process::id()));
     let roaming = root.join("roaming");
     let config_dir = roaming
@@ -260,10 +308,7 @@ fn roaming_config_drives_live_server_and_remote_admin() {
     std::fs::create_dir_all(&config_dir).unwrap();
     let gameplay = config_dir.join("config_gameplay.txt");
     let remote_admin = config_dir.join("config_remoteadmin.txt");
-    let query_settings = format!(
-        "enable_query: true\nquery_port_shift: {}\nquery_administrator_password: isolated-test-password\nquery_bind_ip1: 127.0.0.1\nquery_bind_ip2: default\n",
-        i32::from(query_port) - i32::from(port)
-    );
+    let query_settings = "enable_query: true\nquery_port_shift: 0\nquery_administrator_password: isolated-test-password\nquery_bind_ip1: 127.0.0.1\nquery_bind_ip2: \n";
     let game_text = format!(
         "server_name: Roaming Test\nmax_players: 31\nfriendly_fire: true\nserver_tickrate: 41\nlobby_waiting_time: 17\nauto_round_restart_time: 12\nmap_seed: 12345\n{query_settings}"
     );
@@ -280,6 +325,10 @@ fn roaming_config_drives_live_server_and_remote_admin() {
         .replace("Members:\n", "Members:\n - 1@steam: owner\n");
     std::fs::write(&remote_admin, &ra_text).unwrap();
 
+    let startup_log = root.join("startup.log");
+    let output = std::fs::File::create(&startup_log).unwrap();
+    let error = output.try_clone().unwrap();
+    drop((udp, tcp));
     let child = Command::new(env!("CARGO_BIN_EXE_slrusted"))
         .current_dir(&root)
         .env("APPDATA", &roaming)
@@ -292,21 +341,13 @@ fn roaming_config_drives_live_server_and_remote_admin() {
             "--data",
         ])
         .arg(&data)
-        .stdout(Stdio::null())
+        .stdout(output)
+        .stderr(error)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
     let mut server = Server(child);
-    let query_addr = ([127, 0, 0, 1], query_port).into();
-    let deadline = Instant::now() + Duration::from_secs(40);
-    let mut query = None;
-    while query.is_none() && Instant::now() < deadline {
-        query = QueryClient::connect(query_addr, "isolated-test-password").ok();
-        if query.is_none() {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-    let mut query = query.expect("the server started with the Roaming gameplay config");
+    let mut query = wait_for_roaming_query(&mut server, port, &startup_log);
     query.send_command("/srvcfg").unwrap();
     let response = query.wait_reply("Extended server configuration:").unwrap();
     assert!(response.contains("Server name: Roaming Test"), "{response}");
@@ -408,15 +449,13 @@ fn roaming_config_drives_live_server_and_remote_admin() {
 
 #[test]
 fn configpath_and_cli_overrides_survive_reload() {
+    let _serial = server_ops_guard();
     let Some(data) = data_present() else {
         eprintln!("skipped: extracted data missing");
         return;
     };
-    let query_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let reservation = reserve_game_port();
+    let query_port = reservation.0;
     let custom = std::env::temp_dir().join(format!(
         "slrusted-configpath-{}-{query_port}",
         std::process::id()
@@ -431,12 +470,11 @@ fn configpath_and_cli_overrides_survive_reload() {
         "--slots".to_owned(),
         "19".to_owned(),
     ];
-    let (mut server, toml, app, port) = start_with_args(&data, "", None, &extra);
     let gameplay = custom.join("config_gameplay.txt");
-    std::fs::write(&gameplay, format!(
-        "server_name: Config Path Test\nmax_players: 29\nenable_query: true\nquery_port_shift: {}\nquery_administrator_password: isolated-path-password\nquery_bind_ip1: 127.0.0.1\nquery_bind_ip2: default\n",
-        i32::from(query_port) - i32::from(port)
-    )).unwrap();
+    std::fs::write(&gameplay,
+        "server_name: Config Path Test\nmax_players: 29\nenable_query: true\nquery_port_shift: 0\nquery_administrator_password: isolated-path-password\nquery_bind_ip1: 127.0.0.1\nquery_bind_ip2: \n",
+    ).unwrap();
+    let (mut server, toml, app, _) = start_reserved(&data, "", None, &extra, reservation);
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut query = None;
     while query.is_none() && Instant::now() < deadline {
@@ -521,6 +559,7 @@ fn wait_server_name(client: &mut UdpHost, net_id: u32, name: &str) -> bool {
 /// UDP connection survive throughout.
 #[test]
 fn config_hot_reload_during_an_active_round() {
+    let _serial = server_ops_guard();
     let Some(data) = data_present() else {
         eprintln!("skipped: extracted data missing");
         return;
@@ -530,7 +569,7 @@ fn config_hot_reload_during_an_active_round() {
         "[lobby]\nplayer_list_title = \"Before Reload\"\n[network]\nslots = 20\n",
         Some("server_name: Ops Test\n"),
     );
-    let (mut client, _peer, own_net_id) = join(([127, 0, 0, 1], port).into());
+    let (mut client, _peer, own_net_id) = join(([127, 0, 0, 1], port).into(), &data);
 
     // The scene's ServerConfigSynchronizer object: find its net id from the spawn payloads.
     let schema = sl_proto::Schema::load(&data.join("schema/schema.json")).unwrap();
@@ -641,6 +680,7 @@ fn config_hot_reload_during_an_active_round() {
 /// The query server runs commands through the dispatcher with the client's permissions.
 #[test]
 fn query_server_executes_commands_with_permissions() {
+    let _serial = server_ops_guard();
     let Some(data) = data_present() else {
         eprintln!("skipped: extracted data missing");
         return;
@@ -661,7 +701,7 @@ fn query_server_executes_commands_with_permissions() {
     std::fs::write(
         &gameplay,
         format!(
-            "enable_query: true\nquery_port_shift: {shift}\nquery_administrator_password: correct horse\nquery_bind_ip1: 127.0.0.1\nquery_bind_ip2: default\n"
+            "enable_query: true\nquery_port_shift: {shift}\nquery_administrator_password: correct horse\nquery_bind_ip1: 127.0.0.1\nquery_bind_ip2: \n"
         ),
     )
     .unwrap();
@@ -752,6 +792,7 @@ fn query_server_executes_commands_with_permissions() {
 /// A query client without ServerConsoleCommands cannot run console commands.
 #[test]
 fn query_permissions_are_enforced() {
+    let _serial = server_ops_guard();
     let Some(data) = data_present() else {
         eprintln!("skipped: extracted data missing");
         return;
@@ -771,7 +812,7 @@ fn query_permissions_are_enforced() {
     std::fs::write(
         &gameplay,
         format!(
-            "enable_query: true\nquery_port_shift: {shift}\nquery_administrator_password: correct horse\nquery_bind_ip1: 127.0.0.1\nquery_bind_ip2: default\nquery_permissions: 0\n"
+            "enable_query: true\nquery_port_shift: {shift}\nquery_administrator_password: correct horse\nquery_bind_ip1: 127.0.0.1\nquery_bind_ip2: \nquery_permissions: 0\n"
         ),
     )
     .unwrap();

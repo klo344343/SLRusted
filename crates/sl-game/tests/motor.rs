@@ -102,8 +102,8 @@ fn server_motor_on_the_facility() {
     )
     .unwrap();
     let mask = physics
-        .layers
-        .colliding_with(physics.layers.index("Player").unwrap());
+        .layers()
+        .colliding_with(physics.layers().index("Player").unwrap());
     let waypoints = Waypoints::from_net_ids(
         objects
             .iter()
@@ -280,6 +280,12 @@ fn server_motor_on_the_facility() {
         spawn[1]
     );
     // Walking 1 m where nothing is in the way: no corrections, the server keeps up.
+    let radius = roles
+        .iter()
+        .find(|r| r.role == i32::from(role::CLASS_D))
+        .and_then(|r| r.movement.as_ref())
+        .expect("Class-D movement settings")
+        .radius;
     let open = (0..16)
         .map(|k| {
             let a = k as f32 * std::f32::consts::PI / 8.0;
@@ -288,11 +294,12 @@ fn server_motor_on_the_facility() {
         .find(|d| {
             [-0.5f32, 0.0, 0.5].iter().all(|h| {
                 physics
-                    .raycast([spawn[0], ground + h, spawn[2]], *d, 2.0, mask)
+                    .sphere_cast([spawn[0], ground + h, spawn[2]], radius, *d, 2.0, mask)
                     .is_none()
             })
         });
-    if let Some(d) = open {
+    {
+        let d = open.expect("a capsule-width open path near the spawnpoint");
         let start = session.role(1).unwrap().position;
         let mut corrections = 0;
         for i in 1..=8 {
@@ -385,8 +392,6 @@ fn server_motor_on_the_facility() {
         for _ in 0..90 {
             step(&mut session, &mut server, &mut world, &mut now, 1.0 / 60.0);
         }
-    } else {
-        eprintln!("no open direction at this spawnpoint");
     }
 
     // The jump bit: up about 0.6 m (4.9 m/s), then back on the floor.
@@ -410,14 +415,25 @@ fn server_motor_on_the_facility() {
         peak - ground
     );
     assert!((session.role(1).unwrap().position[1] - ground).abs() < 0.05);
-    // Flying: a client 6 m up is overridden and the server's copy stays on the floor.
+    // FpcMotor.DesiredMove returns before its vertical check inside MinMoveDiff.
+    let up = session.role(1).unwrap().position;
+    send(
+        &mut session,
+        state::WALKING,
+        Some([up[0], ground + 6.0, up[2]]),
+    );
+    let out = step(&mut session, &mut server, &mut world, &mut now, 1.0 / 30.0);
+    assert!(ids(&out, OVERRIDE).is_empty());
+    assert!((session.role(1).unwrap().position[1] - ground).abs() < 0.05);
+
+    // A flying client with horizontal input is overridden, and the server stays on the floor.
     let mut overrides = 0;
     for _ in 0..30 {
         let up = session.role(1).unwrap().position;
         send(
             &mut session,
             state::WALKING,
-            Some([up[0], ground + 6.0, up[2]]),
+            Some([up[0] + 0.2, ground + 6.0, up[2]]),
         );
         let out = step(&mut session, &mut server, &mut world, &mut now, 1.0 / 30.0);
         overrides += ids(&out, OVERRIDE).len();

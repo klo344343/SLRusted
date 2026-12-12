@@ -10,6 +10,7 @@ use sl_game::damage::{Attacker, DamageHandler, Kind};
 use sl_game::inventory::{Inventories, ItemData, item};
 use sl_game::player::{PlayerConfig, PlayerFactory};
 use sl_game::players::Players;
+use sl_game::roles::role;
 use sl_game::session::{Session, SessionConfig};
 use sl_game::spawnpoints::{HumanRoleData, RoleSpawnpoints};
 use sl_game::waypoints::Waypoints;
@@ -47,6 +48,7 @@ fn hurt(
             player_id: 0,
             nickname: "test".into(),
             role: 0,
+            unit_name_id: 0,
         }),
         damage,
         kind: Kind::Scp { translation: 16 },
@@ -217,4 +219,106 @@ fn scp1853_raises_the_effect_and_the_danger_stacks() {
         ((last - second) - plain - 4.0).abs() < 1e-3,
         "{last} -> {second}, plain {plain}"
     );
+}
+
+/// Removal after a standard event: death takes the `Scp1853` effect and its
+/// danger state with it (`set_role` resets effects and the tracker), and later
+/// updates must not resurrect either.
+#[test]
+fn death_removes_the_scp1853_effect_and_its_danger_state() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    if !root.join("world/items.json").exists() {
+        return;
+    }
+    let schema = Arc::new(sl_proto::Schema::load(&root.join("schema/schema.json")).unwrap());
+    let templates =
+        sl_proto::Templates::load(&schema, &root.join("world/identities.json")).unwrap();
+    let data =
+        ItemData::parse(&std::fs::read_to_string(root.join("world/items.json")).unwrap()).unwrap();
+    let map_data = MapGenData::load(root.join("world/mapgen.json")).unwrap();
+    let facility = MapGenerator::new(&map_data).unwrap().generate(12345);
+    let roles: Vec<HumanRoleData> =
+        serde_json::from_str(&std::fs::read_to_string(root.join("world/roles.json")).unwrap())
+            .unwrap();
+    let mut rng = rand::thread_rng();
+    let mut session = Session::new(
+        SessionConfig::default(),
+        schema.clone(),
+        RoleSpawnpoints::new(&roles, &facility, &mut rng),
+        Waypoints::from_net_ids(vec![]),
+        None,
+        20,
+    );
+    session.set_inventories(Inventories::new(data));
+    let mut server = MirrorServer::new(ServerConfig::default());
+    let mut world = World::new();
+    let mut players = Players::new(
+        PlayerFactory::new(schema, &templates, PlayerConfig::default(), 0).unwrap(),
+        "salt".into(),
+    );
+    players.spawn_host(&mut world, &mut server, 0.0).unwrap();
+    server.on_connected(1, 0.0);
+    players
+        .on_add_player(&mut world, &mut server, 1, 0.0)
+        .unwrap()
+        .unwrap();
+    session.on_player_added(1);
+    session.set_role(
+        1,
+        role::CLASS_D,
+        &players,
+        &mut world,
+        &mut server,
+        0.0,
+        &mut rng,
+    );
+    session.update(&players, &mut world, &mut server, &[], 0.0);
+
+    let effect_component = players
+        .factory
+        .component_index("PlayerEffectsController")
+        .unwrap() as usize;
+    let intensity = |world: &World| {
+        let index = players
+            .factory
+            .effect_index("CustomPlayerEffects.Scp1853")
+            .unwrap();
+        world
+            .get(players.get(1).unwrap().net_id)
+            .unwrap()
+            .components[effect_component]
+            .state()
+            .lists[0]
+            .items()[index][0]
+    };
+
+    use_item(
+        &mut session,
+        &players,
+        &mut world,
+        &mut server,
+        item::SCP1853,
+        1.0,
+    );
+    session.update(&players, &mut world, &mut server, &[], 3.6);
+    assert_eq!(intensity(&world), 4);
+    hurt(&mut session, &players, &mut world, &mut server, 3.7, 25.0);
+    session.update(&players, &mut world, &mut server, &[], 3.8);
+    assert_eq!(intensity(&world), 6);
+    assert!(session.danger_info(1, "unit", 3.8).is_some());
+
+    // Lethal damage: the standard death path (kill -> spectator role change).
+    hurt(&mut session, &players, &mut world, &mut server, 4.0, 1000.0);
+    assert_eq!(session.role(1).unwrap().role, role::SPECTATOR);
+    assert_eq!(intensity(&world), 0, "death must remove the Scp1853 effect");
+    assert!(
+        session.danger_info(1, "unit", 4.0).is_none(),
+        "no danger report for a dead ex-user"
+    );
+
+    // Later ticks must not resurrect the effect or the danger state.
+    session.update(&players, &mut world, &mut server, &[], 4.2);
+    session.update(&players, &mut world, &mut server, &[], 5.0);
+    assert_eq!(intensity(&world), 0);
+    assert!(session.danger_info(1, "unit", 5.0).is_none());
 }

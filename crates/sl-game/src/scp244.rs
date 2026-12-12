@@ -466,6 +466,40 @@ mod tests {
         assert!(near < 0.0 && far > 0.0, "inside near {near} far {far}");
     }
 
+    #[test]
+    fn tipped_jar_grows_then_its_destroyed_cloud_decays_and_expires() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/items.json");
+        if !path.exists() {
+            return;
+        }
+        let data = crate::inventory::ItemData::parse(&std::fs::read_to_string(path).unwrap())
+            .expect("parse items.json");
+        let settings = data
+            .jar_settings
+            .get(&item::SCP244A)
+            .expect("regenerate items.json")
+            .clone();
+        let activation_dot = settings.activation_dot;
+        let decay = settings.decay;
+        let mut fog = Fog::new(settings, State::Idle);
+        assert!(fog.step(0.1, activation_dot));
+        assert_eq!(fog.state, State::Idle);
+        assert_eq!(fog.size_byte(), 0);
+        assert!(fog.step(0.1, activation_dot - 0.01));
+        assert_eq!(fog.state, State::Active);
+        for _ in 0..400 {
+            assert!(fog.step(0.05, 0.0));
+        }
+        assert!(fog.size_byte() > 0);
+        let radius = fog.radius();
+        fog.hide_model(State::Destroyed);
+        assert_eq!(fog.radius(), radius);
+        assert!(fog.step(decay * 0.5, 0.0));
+        assert!(fog.size_byte() < u8::MAX);
+        assert!(!fog.step(decay * 2.0, 0.0));
+    }
+
     /// The sight check needs the live bounds, the 55% growth gate and the radius around the
     /// segment's closest point; each is a separate rejection in `Scp244Utils.IntersectRay`.
     #[test]
