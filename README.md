@@ -52,4 +52,12 @@ This builds the server, not a complete deployable kit with the required data and
 
 `beta` is the active public beta integration branch. Published release artifacts are tied to the source revision recorded in their release manifest; do not assume an older release contains the latest beta commits. [Status](STATUS.md) distinguishes current results from historical qualification.
 
-The current Cargo workspace declares `MIT OR Apache-2.0`; there is not yet a separate project license text in this checkout. See the [existing distribution license notice](tools/release/assets/LICENSE-NOTICE.txt). This documentation update does not change licensing terms. SCP: Secret Laboratory and its assets remain the property of their respective rights holders.
+## Licensing
+
+- **SLRusted Core:** [GNU GPL version 3 only](LICENSE), with the [SLRusted Plugin Exception](PLUGIN-EXCEPTION.md) where authorized.
+- **SLForge public SDK and starter templates:** [MIT](docs/SLFORGE-SDK-LICENSE.md). The host and built-in implementation remain GPL-covered.
+- **Independent third-party plugins:** any license chosen by their authors, subject to the Plugin Exception and applicable third-party terms.
+
+Distribution of GPL-covered core binaries or modifications must comply with the GPL, including applicable Corresponding Source requirements. Running a server without conveying covered software does not by itself trigger these distribution requirements.
+
+This policy does not revoke previously granted MIT or Apache-2.0 permissions, transfer copyright, or relicense third-party material without authorization. SCP: Secret Laboratory and its assets remain the property of their respective rights holders. See the [distribution license notice](tools/release/assets/LICENSE-NOTICE.txt).

@@ -38,4 +38,6 @@ Keep unrelated refactors separate. No generated game payloads, private keys, cre
 
 Be respectful, constructive and willing to accept evidence that contradicts an assumption. Do not harass contributors, publish another person's private information, or use the project to interfere with other servers.
 
-The workspace currently declares `MIT OR Apache-2.0`; it lacks a separate project license text. Licensing decisions belong to the maintainers and are not changed by this guide. See [LICENSE-NOTICE](tools/release/assets/LICENSE-NOTICE.txt); do not introduce third-party material without the necessary rights.
+Contributions to GPL-covered parts of SLRusted are submitted under GPL-3.0-only with the additional permission in [PLUGIN-EXCEPTION.md](PLUGIN-EXCEPTION.md); contributions to the MIT-covered public SDK and starter templates are submitted under MIT. By submitting a contribution under these terms, you confirm that you have the right to grant the applicable license and additional permission. This policy applies to new contributions; it does not retroactively alter earlier grants or override third-party license notices. Preserve existing copyrights and notices. If your contribution has different licensing requirements, discuss them with the maintainers before submission.
+
+See [LICENSE](LICENSE), [SDK licensing](docs/SLFORGE-SDK-LICENSE.md), and the [distribution license notice](tools/release/assets/LICENSE-NOTICE.txt). Do not introduce third-party materials without necessary rights.
