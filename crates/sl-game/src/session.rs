@@ -343,6 +343,7 @@ mod seasonal_objects;
 pub mod spectating;
 pub mod sss;
 mod tantrum;
+mod visibility;
 mod tesla;
 mod visualize;
 mod warhead;
@@ -8121,7 +8122,6 @@ impl Session {
         #[cfg(feature = "profiling")]
         let _span = sl_profiling::begin(sl_profiling::scopes::FPC_DISTRIBUTION);
         self.refresh_scp106_sync_damage(players, now);
-        let hidden = self.scp106_hidden_pairs(players, now);
         let targets = &mut self.runtime.position_targets;
         targets.clear();
         targets.extend(self.order.iter().copied().filter_map(|conn| {
@@ -8130,6 +8130,16 @@ impl Session {
             }
             Some((conn, players.get(conn)?.player_id, *self.fpc.get(&conn)?))
         }));
+        let submerged = self.scp106_hidden_pairs(players, now);
+        let mut hidden = std::mem::take(&mut self.runtime.hidden_targets);
+        self.hidden_targets(
+            ready_clients,
+            &self.runtime.position_targets,
+            &submerged,
+            &mut hidden,
+        );
+        let targets = &self.runtime.position_targets;
+        let row = |ordinal: usize| &hidden[ordinal * targets.len()..][..targets.len()];
         if let Some(preparation) = preparation.filter(|executor| {
             // A bounded staging area. Larger games use the same immediate owner path.
             ready_clients.len() <= 128
@@ -8145,7 +8155,7 @@ impl Session {
                     &mut self.sent,
                     *receiver,
                     targets,
-                    &hidden,
+                    row(ordinal),
                     packet.reset(self.network.fpc_position_id, ordinal),
                 );
             }
@@ -8170,13 +8180,13 @@ impl Session {
                 }
             }
         } else {
-            for &(receiver, _) in ready_clients {
+            for (ordinal, &(receiver, _)) in ready_clients.iter().enumerate() {
                 let packet = &mut self.runtime.position_packet;
                 Self::prepare_position_packet(
                     &mut self.sent,
                     receiver,
                     targets,
-                    &hidden,
+                    row(ordinal),
                     packet.reset(self.network.fpc_position_id, 0),
                 );
                 server.send_packed(receiver, packet.bytes(), RELIABLE, now);
@@ -8191,6 +8201,7 @@ impl Session {
                 }
             }
         }
+        self.runtime.hidden_targets = hidden;
         true
     }
 
@@ -8198,7 +8209,7 @@ impl Session {
         sent: &mut PositionHistory,
         receiver: ConnectionId,
         targets: &[(ConnectionId, i32, FpcState)],
-        hidden: &HashSet<(ConnectionId, ConnectionId)>,
+        hidden: &[bool],
         entries: &mut Vec<(i32, SyncData)>,
     ) {
         let history = sent.entry(receiver).or_default();
@@ -8211,10 +8222,10 @@ impl Session {
                 .count();
             history.reserve(additional);
         }
-        for &(target, player_id, state) in targets {
+        for (index, &(target, player_id, state)) in targets.iter().enumerate() {
             if target != receiver {
                 // FpcServerPositionDistributor.GetNewSyncData resets the hidden delta baseline.
-                if !hidden.is_empty() && hidden.contains(&(receiver, target)) {
+                if hidden.get(index).is_some_and(|hidden| *hidden) {
                     history.remove(&target);
                     continue;
                 }
@@ -12762,7 +12773,7 @@ mod view_yaw_tests {
             &mut session.sent,
             receiver,
             &targets,
-            &Default::default(),
+            &[],
             &mut entries,
         );
         assert_eq!(
@@ -12774,7 +12785,7 @@ mod view_yaw_tests {
             &mut session.sent,
             receiver,
             &targets,
-            &Default::default(),
+            &[],
             &mut entries,
         );
         assert_eq!(entries, [(2, SyncData::delta(&state, &state))]);
@@ -12784,7 +12795,7 @@ mod view_yaw_tests {
             &mut session.sent,
             receiver,
             &targets,
-            &Default::default(),
+            &[],
             &mut entries,
         );
         assert_eq!(entries[0].1.rotation, Some((22, 0)));
@@ -12802,7 +12813,7 @@ mod view_yaw_tests {
             &mut session.sent,
             receiver,
             &targets,
-            &Default::default(),
+            &[],
             &mut entries,
         );
         let history = &session.sent[&receiver];

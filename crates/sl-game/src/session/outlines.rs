@@ -632,6 +632,20 @@ impl Session {
         }
     }
 
+    /// `ReferenceHub.CanSeeAnyOutline` for an observer with a first person role.
+    pub(super) fn sees_outline(&self, target: ConnectionId, role: i8, team: i32) -> bool {
+        let outlines = &self.teammate_outlines;
+        let status = outlines.status.get(&target);
+        let admin = outlines.admin.get(&target);
+        outlines
+            .current
+            .get(&target)
+            .into_iter()
+            .chain(status.into_iter().flat_map(|s| s.live.iter().flatten()))
+            .chain(admin.into_iter().flat_map(|outlines| outlines.values()))
+            .any(|visual| visual.profile.can_send(role, team))
+    }
+
     fn outline_audience(&self, receiver: ConnectionId) -> (i8, i32) {
         (
             self.role(receiver).map_or(role::NONE, |r| r.role),

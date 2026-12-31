@@ -708,6 +708,9 @@ fn stalk_submerges_and_drains_vigor() {
             })
             .collect::<Vec<_>>()
     };
+    let mut near = f.session.role(1).unwrap().position;
+    near[0] += 10.0;
+    assert!(f.session.teleport(2, near, &mut f.server, t));
     f.update(t + 0.05);
     assert_eq!(positions(f.messages(t + 0.05)), [None]);
     assert!(

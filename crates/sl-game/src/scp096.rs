@@ -126,6 +126,8 @@ pub struct Scp096Params {
     pub height: f32,
     /// `_jumpSpeedRage`.
     pub jump_speed_rage: f32,
+    /// `Scp096AudioPlayer._rageStatesAudioClips`: `MaxDistance` by rage state.
+    pub audio_distances: [f32; 4],
 }
 
 impl Scp096Params {
@@ -180,6 +182,18 @@ impl Scp096Params {
             radius: movement.radius,
             height: movement.height,
             jump_speed_rage: movement.jump_speed_rage?,
+            // Data without them leaves SCP-096 with the range of everybody else.
+            audio_distances: std::array::from_fn(|state| {
+                fields(".Scp096AudioPlayer")
+                    .and_then(|audio| audio.get("_rageStatesAudioClips")?.as_array())
+                    .and_then(|clips| {
+                        clips
+                            .iter()
+                            .find(|clip| clip["State"].as_u64() == Some(state as u64))
+                    })
+                    .and_then(|clip| float(&clip["MaxDistance"]))
+                    .unwrap_or(0.0)
+            }),
         })
     }
 }
@@ -1411,6 +1425,7 @@ mod tests {
             radius: 0.36,
             height: 1.8,
             jump_speed_rage: 7.7,
+            audio_distances: [60.0, 125.0, 145.0, 90.0],
         }
     }
 

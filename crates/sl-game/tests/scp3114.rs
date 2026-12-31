@@ -338,6 +338,10 @@ fn fresh_skeleton_keeps_a_single_grounded_spawn_stream(previous_role: i8) {
         0.5,
         &mut rng,
     );
+    // The other player is told of the skeleton only from nearby.
+    let mut near = f.session.role(1).unwrap().position;
+    near[0] += 2.0;
+    assert!(f.session.teleport(2, near, &mut f.server, 0.5));
     let hub = f.players.get(1).unwrap();
     let (net_id, player_id) = (hub.net_id, hub.player_id);
     let is_role_sync = |id, body: &[u8]| {
@@ -703,6 +707,8 @@ fn skeleton_and_chaos_disguise_keep_one_movement_stream() {
         now,
         &mut rand::thread_rng(),
     );
+    // It spawns somewhere at random, perhaps too far away to be told of the skeleton.
+    assert!(f.session.teleport(2, [-2.0, 1.0, 0.0], &mut f.server, now));
     assert!(f.session.teleport(1, [0.0, 1.0, 0.0], &mut f.server, now));
     for _ in 0..40 {
         now += 0.06;

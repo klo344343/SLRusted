@@ -1226,6 +1226,13 @@ impl Effects {
 
     /// `TickingEffectBase.OnEffectUpdate`: at most one tick per frame per effect, even when the
     /// simulation clock skipped several intervals. Disabled effects never tick.
+    /// Turns an effect on without a player object to sync it.
+    #[cfg(test)]
+    pub(crate) fn activate_for_test(&mut self, conn: ConnectionId, effect: Effect) {
+        self.intensities.insert((conn, effect), 1);
+        self.expires.insert((conn, effect), f64::INFINITY);
+    }
+
     #[cfg(test)]
     pub(crate) fn take_ticks(&mut self, now: f64) -> Vec<(ConnectionId, Effect, u32)> {
         let mut due = Vec::new();

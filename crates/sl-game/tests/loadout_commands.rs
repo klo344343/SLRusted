@@ -1528,6 +1528,16 @@ fn spawn_without_spawnpoint_preserves_yaw_and_pitch() {
     let Some(mut f) = fixture(true) else { return };
     let target_pid = f.pid(2);
     let far = [800.0, 2.0, -800.0];
+    // Only somebody who watches is told of a player at any distance.
+    f.session.set_role(
+        1,
+        role::SPECTATOR,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        1.9,
+        &mut rand::thread_rng(),
+    );
     for (target_role, flags, expect_pitch_reset) in [
         (
             role::CLASS_D,

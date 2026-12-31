@@ -141,7 +141,8 @@ fn movement_reaches_the_other_player() {
         assert_eq!(public, expected, "public stats for role {owner_role}");
     }
 
-    // Player 1 moves.
+    // Player 1 moves, near enough to player 2 to be seen.
+    assert!(session.teleport(2, [45.0, 0.0, 0.0], &mut server, 1.05));
     let moved = RelativePosition {
         waypoint: 33,
         x: 512,
@@ -193,4 +194,24 @@ fn movement_reaches_the_other_player() {
     r.read_u8().unwrap();
     let again = SyncData::read(&mut r).unwrap();
     assert_eq!((again.position, again.rotation), (None, None));
+
+    // Out of range player 2 is told nothing. Back in range it gets everything again.
+    let mut told = |x: f32, now: f64| {
+        assert!(session.teleport(1, [x, 0.0, 0.0], &mut server, now));
+        received(&mut server, now);
+        session.update(&players, &mut world, &mut server, &ready, now + 0.1);
+        let sent = received(&mut server, now + 0.1);
+        let (_, last) = sent
+            .iter()
+            .rfind(|(c, m)| *c == 2 && unpack(m).unwrap().0 == message_id(FPC_POSITION))
+            .expect("FpcPositionMessage to player 2");
+        let mut r = NetworkReader::new(unpack(last).unwrap().1);
+        (r.read_u16().unwrap() > 0).then(|| {
+            r.read_u8().unwrap();
+            SyncData::read(&mut r).unwrap()
+        })
+    };
+    assert_eq!(told(-20.0, 1.3), None);
+    let back = told(42.0, 1.5).expect("in range again");
+    assert!(back.position.is_some() && back.rotation.is_some());
 }
