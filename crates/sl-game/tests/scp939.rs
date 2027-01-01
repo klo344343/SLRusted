@@ -1011,12 +1011,11 @@ fn claw_damages_and_kills() {
     assert_eq!(f.session.role(2).unwrap().role, role::SPECTATOR);
 }
 
-#[test]
-fn grounded_focus_jump_starts_lunge_before_following_fast_client_positions() {
-    let Some(mut f) = fixture() else {
-        return;
-    };
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/world/colliders.json");
+fn lunge_floor(f: &mut Fixture) -> f32 {
+    let path = std::env::var_os("SLRUSTED_TEST_DATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"))
+        .join("world/colliders.json");
     assert!(
         path.exists(),
         "SCP-939 motor regression requires colliders.json"
@@ -1058,7 +1057,11 @@ fn grounded_focus_jump_starts_lunge_before_following_fast_client_positions() {
         .unwrap()
         .height
         * 0.5;
-    assert!(f.session.teleport(1, [0.0, y, 0.0], &mut f.server, 0.6));
+    y
+}
+
+fn focus_jump(f: &mut Fixture, y: f32) -> f64 {
+    assert!(f.session.teleport(1, [0.0, y, 0.0], &mut f.server, 0.9));
     f.update(1.0);
     let mut hold = NetworkWriter::new();
     hold.write_bool(true);
@@ -1079,9 +1082,19 @@ fn grounded_focus_jump_starts_lunge_before_following_fast_client_positions() {
     f.update(4.0 + 1.0 / 60.0);
     let actions = f.rpcs(1, f.params.lunge, 4.0 + 1.0 / 60.0);
     assert!(
-        !actions.is_empty(),
+        actions
+            .iter()
+            .any(|a| a.as_slice() == [sl_game::scp939::lunge_state::TRIGGERED]),
         "grounded focus jump must announce the lunge"
     );
+    4.0 + 1.0 / 60.0
+}
+
+#[test]
+fn grounded_focus_jump_starts_lunge_before_following_fast_client_positions() {
+    let Some(mut f) = fixture() else { return };
+    let y = lunge_floor(&mut f);
+    focus_jump(&mut f, y);
     let jumped = f.session.role(1).unwrap().position;
     let mut follow = NetworkWriter::new();
     SyncData {
@@ -1109,48 +1122,64 @@ fn focus_enables_the_lunge_against_normal_and_dummy() {
     for dummy in [false, true] {
         let Some(mut f) = fixture() else { return };
         let target = melee_target(&mut f, dummy, 0.7);
-        place(&mut f.session, 1, 0.0, 0);
+        let y = lunge_floor(&mut f);
+        let target_y = sl_game::spawnpoints::base_role(&f.roles, i32::from(role::CLASS_D))
+            .unwrap()
+            .movement
+            .as_ref()
+            .unwrap()
+            .height
+            * 0.5;
         assert!(
             f.session
-                .teleport(target, [0.0, 0.0, 0.5], &mut f.server, 0.8)
+                .teleport(target, [0.0, target_y, 2.0], &mut f.server, 0.8)
         );
-        f.update(1.0);
-        // Hold the focus key (Ctrl).
-        let mut hold = NetworkWriter::new();
-        hold.write_bool(true);
-        f.command(1, f.params.focus_key, hold.as_bytes(), 1.1);
-        // The focus reaches full after 2 s (transition 0.5/s).
-        let mut now = 1.1;
-        for _ in 0..30 {
-            now += 0.1;
+        let mut now = focus_jump(&mut f, y);
+        // Normal forward position updates of an already-triggered jump. The client
+        // chooses a target when its moving capsule reaches the nearby human.
+        for _ in 0..8 {
+            let pos = f.session.role(1).unwrap().position;
+            if pos[2] >= 1.1 {
+                break;
+            }
+            let mut follow = NetworkWriter::new();
+            SyncData {
+                movement_state: state::WALKING,
+                position: Some(f.session.waypoints.relative([
+                    pos[0],
+                    pos[1] + 0.04,
+                    pos[2] + 0.20,
+                ])),
+                rotation: None,
+                custom: false,
+            }
+            .write(&mut follow);
+            assert!(f.session.on_fpc_from_client(1, follow.as_bytes()));
+            now += 1.0 / 60.0;
             f.update(now);
         }
-        // The lunge: the first message triggers it, the second carries the target.
-        let victim_id = f.players.get(target).unwrap().player_id;
+        let pos = f.session.role(1).unwrap().position;
+        assert!(pos[2] >= 1.1, "actual lunge travel: {pos:?}");
+        let target_position = f.session.role(target).unwrap().position;
+        let before = f.session.health(target).unwrap().health;
+        assert_eq!(before, 100.0);
         let mut payload = NetworkWriter::new();
-        RelativePosition {
-            waypoint: 32,
-            x: 0,
-            y: 0,
-            z: 0,
-            out_of_range: false,
-        }
-        .write(&mut payload);
-        write_player_id(&mut payload, victim_id);
-        RelativePosition {
-            waypoint: 32,
-            x: 0,
-            y: 0,
-            z: 128,
-            out_of_range: false,
-        }
-        .write(&mut payload);
-        f.command(1, f.params.lunge, payload.as_bytes(), now + 0.1);
-        // The lunge deals 120 damage: the Class-D (100 HP) dies.
+        f.session.waypoints.relative(pos).write(&mut payload);
+        write_player_id(&mut payload, f.players.get(target).unwrap().player_id);
+        f.session
+            .waypoints
+            .relative(target_position)
+            .write(&mut payload);
+        f.command(1, f.params.lunge, payload.as_bytes(), now + 0.001);
         assert_eq!(
             f.session.role(target).unwrap().role,
             role::SPECTATOR,
             "lunge: dummy={dummy}"
+        );
+        assert!(
+            f.rpcs(1, f.params.lunge, now + 0.001)
+                .iter()
+                .any(|a| a.as_slice() == [sl_game::scp939::lunge_state::LAND_HIT])
         );
     }
 }
@@ -1207,17 +1236,25 @@ fn lunge_acknowledges_only_accepted_damage() {
                 })
                 .unwrap();
         }
-        place(&mut f.session, 1, 0.0, 0);
-        place(&mut f.session, 2, 0.5, 32768);
-        f.update(1.0);
-        let mut hold = NetworkWriter::new();
-        hold.write_bool(true);
-        f.command(1, f.params.focus_key, hold.as_bytes(), 1.1);
-        let mut now = 1.1;
-        for _ in 0..30 {
-            now += 0.1;
-            f.update(now);
+        let y = lunge_floor(&mut f);
+        let target_y = sl_game::spawnpoints::base_role(&f.roles, i32::from(role::CLASS_D))
+            .unwrap()
+            .movement
+            .as_ref()
+            .unwrap()
+            .height
+            * 0.5;
+        assert!(
+            f.session
+                .teleport(2, [0.0, target_y, 0.5], &mut f.server, 0.8)
+        );
+        if mixed {
+            assert!(
+                f.session
+                    .teleport(3, [0.0, target_y, 1.0], &mut f.server, 0.8)
+            );
         }
+        let now = focus_jump(&mut f, y);
 
         let before = f.session.health(2).unwrap().health;
         let secondary_before = mixed.then(|| f.session.health(3).unwrap().health);
@@ -1225,23 +1262,15 @@ fn lunge_acknowledges_only_accepted_damage() {
         f.messages(now);
         let victim_id = f.players.get(2).unwrap().player_id;
         let mut payload = NetworkWriter::new();
-        RelativePosition {
-            waypoint: 32,
-            x: 0,
-            y: 0,
-            z: 0,
-            out_of_range: false,
-        }
-        .write(&mut payload);
+        f.session
+            .waypoints
+            .relative(f.session.role(1).unwrap().position)
+            .write(&mut payload);
         write_player_id(&mut payload, victim_id);
-        RelativePosition {
-            waypoint: 32,
-            x: 0,
-            y: 0,
-            z: 128,
-            out_of_range: false,
-        }
-        .write(&mut payload);
+        f.session
+            .waypoints
+            .relative(f.session.role(2).unwrap().position)
+            .write(&mut payload);
         f.command(1, f.params.lunge, payload.as_bytes(), now + 0.1);
 
         let sizes = |messages: &[(ConnectionId, Vec<u8>)]| {

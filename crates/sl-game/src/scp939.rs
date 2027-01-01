@@ -334,6 +334,7 @@ pub struct Scp939 {
     pub lunge_state: u8,
     lunge_trigger_pos: Vec3,
     lunge_pitch: f32,
+    lunge_was_airborne: bool,
     /// `Scp939AmnesticCloudAbility`.
     pub cloud_target: bool,
     cloud_cooldown: AbilityCooldown,
@@ -448,6 +449,7 @@ impl Scp939 {
             lunge_state: lunge_state::NONE,
             lunge_trigger_pos: [0.0; 3],
             lunge_pitch: 0.0,
+            lunge_was_airborne: false,
             cloud_target: false,
             cloud_cooldown: AbilityCooldown::default(),
             cloud_hold_start: 0.0,
@@ -496,6 +498,7 @@ impl Scp939 {
             .evaluate(pitch);
         self.lunge_trigger_pos = position;
         self.lunge_pitch = pitch;
+        self.lunge_was_airborne = false;
         self.lunge_state = lunge_state::TRIGGERED;
         Some((speed, self.lunge_rpc(p)))
     }
@@ -701,6 +704,29 @@ impl Scp939 {
         Ok(())
     }
 
+    /// Native FpcBacktracker uses the guarded forward prediction of the remote
+    /// SCP-939 motor while lunging (not its vertical jump velocity).
+    fn lunge_owner_position(
+        &self,
+        p: &Scp939Params,
+        ctx: &Context,
+        me: &Me,
+        claimed: Vec3,
+    ) -> Vec3 {
+        let mut bounds = me.recent;
+        let blocked = ctx.collisions.is_some_and(|c| {
+            let vision = c.world.layers().mask(&["Door", "Default"]);
+            c.world.linecast(me.camera.position, claimed, vision)
+        });
+        if !blocked {
+            let (sin, cos) = me.yaw.to_radians().sin_cos();
+            let forward = [sin, 0.0, cos];
+            let speed = self.speed(p, p.walk_speed, ctx.now);
+            bounds.encapsulate(add(me.position, scale(forward, speed * 0.15)));
+        }
+        bounds.closest_point(claimed)
+    }
+
     /// `Scp939LungeAbility.ServerProcessCmd`.
     #[allow(clippy::too_many_arguments)]
     fn on_lunge(
@@ -716,15 +742,10 @@ impl Scp939 {
         let position = RelativePosition::read(r)?;
         let id = read_player_id(r)?;
         let target_rel = RelativePosition::read(r)?;
-        // The first message (no target) triggers the lunge when ready.
+        // A stock hit command is the result of a motor-triggered jump, not the
+        // start of one. Keep the existing motor/grounded readiness as authority.
         if self.lunge_state != lunge_state::TRIGGERED {
-            if !self.lunge_ready(p, me.yaw) {
-                return Ok(());
-            }
-            self.lunge_trigger_pos = me.position;
-            self.lunge_pitch = me.camera.pitch;
-            self.lunge_state = lunge_state::TRIGGERED;
-            out.push(self.lunge_rpc(p));
+            return Ok(());
         }
         if id == 0 {
             return Ok(());
@@ -738,7 +759,7 @@ impl Scp939 {
         // FpcBacktracker(target, claimed) and FpcBacktracker(owner, target position).
         let claimed_target = ctx.waypoints.world(&target_rel);
         let target_position = target.recent.closest_point(claimed_target);
-        let owner_position = me.recent.closest_point(target_position);
+        let owner_position = self.lunge_owner_position(p, ctx, me, target_position);
         let v = sub(target_position, owner_position);
         let flat_sqr = v[0] * v[0] + v[2] * v[2];
         if flat_sqr > p.overall_tolerance * p.overall_tolerance
@@ -748,7 +769,7 @@ impl Scp939 {
             return Ok(());
         }
         let claimed_owner = ctx.waypoints.world(&position);
-        let owner_position = me.recent.closest_point(claimed_owner);
+        let owner_position = self.lunge_owner_position(p, ctx, me, claimed_owner);
         let blocked = ctx
             .collisions
             .is_some_and(|c| c.world.linecast(owner_position, target_position, c.attack));
@@ -1004,8 +1025,12 @@ impl Scp939 {
             out.push(self.focus_rpc(p));
             self.focus_send_cooldown.trigger(FOCUS_RESEND_COOLDOWN, now);
         }
-        // Scp939LungeAbility.OnGrounded: the landing.
-        if self.lunge_state == lunge_state::TRIGGERED && me.grounded {
+        // Scp939LungeAbility.OnGrounded: the landing is a grounded transition,
+        // not an already-grounded frame while the jump is being established.
+        if self.lunge_state == lunge_state::TRIGGERED && !me.grounded {
+            self.lunge_was_airborne = true;
+        }
+        if self.lunge_state == lunge_state::TRIGGERED && self.lunge_was_airborne && me.grounded {
             let harsh = me.position[1] < self.lunge_trigger_pos[1] - p.harsh_landing_height;
             self.lunge_state = if harsh {
                 lunge_state::LAND_HARSH
@@ -1394,6 +1419,9 @@ mod tests {
 
         s.on_command(&p, &ctx(now), p.focus_key, &[0], &me(), &[], &[])
             .unwrap();
+        // A grounded sample immediately after the motor triggers is not a landing.
+        s.update(&p, &ctx(now), &me(), &[], 0.01, &mut out);
+        assert_eq!(s.lunge_state, lunge_state::TRIGGERED);
         let airborne = Me {
             grounded: false,
             ..me()
@@ -1462,13 +1490,30 @@ mod tests {
             out_of_range: false,
         }
         .write(&mut payload);
-        let out = s
+        let before_jump = s
             .on_command(
                 &p,
                 &ctx(1.0),
                 p.lunge,
                 payload.as_bytes(),
                 &me(),
+                &[t.clone(), secondary.clone()],
+                &[],
+            )
+            .unwrap();
+        assert!(before_jump.is_empty());
+        assert_eq!(s.lunge_state, lunge_state::NONE);
+        s.start_grounded_lunge(&p, 0.0, 0.0, me().position).unwrap();
+        let out = s
+            .on_command(
+                &p,
+                &ctx(1.0),
+                p.lunge,
+                payload.as_bytes(),
+                &Me {
+                    grounded: false,
+                    ..me()
+                },
                 &[t, secondary],
                 &[],
             )

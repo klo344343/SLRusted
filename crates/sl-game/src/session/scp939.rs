@@ -343,13 +343,22 @@ impl Session {
         let Some(mut s) = self.scp939.remove(&conn) else {
             return Ok(Vec::new());
         };
-        let me = self.scp939_me(conn, players, now);
+        let mut me = self.scp939_me(conn, players, now);
+        if msg.index == p.lunge {
+            me.recent = self.tracer_bounds(conn, me.position, 0.1);
+        }
         let sphere = if msg.index == p.claw {
             claw_sphere(&msg.payload, &self.waypoints, &me, &p)
         } else {
             None
         };
-        let targets = self.scp939_targets(conn, players, now, sphere.as_ref());
+        let mut targets = self.scp939_targets(conn, players, now, sphere.as_ref());
+        if msg.index == p.lunge {
+            for target in &mut targets {
+                target.recent =
+                    self.tracer_bounds(target.conn, target.position, TARGET_BACKTRACKING);
+            }
+        }
         let destructibles = sphere
             .as_ref()
             .map_or_else(Vec::new, |c| self.scp939_destructibles(c.center, c.radius));
@@ -1183,9 +1192,10 @@ impl Session {
             for (&owner, state) in &mut self.scp939 {
                 // Both 939 prefabs belong to Team.SCPs.
                 if crate::roles::is_enemy(i32::from(crate::roles::team::SCPS), source_team)
-                    && self.roles.get(&owner).is_some_and(|r| {
-                        sqr_distance(r.position, position) <= range * range
-                    })
+                    && self
+                        .roles
+                        .get(&owner)
+                        .is_some_and(|r| sqr_distance(r.position, position) <= range * range)
                 {
                     state.hearing_footsteps.insert(source, now);
                 }
