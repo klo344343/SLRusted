@@ -799,6 +799,7 @@ impl Session {
                             && let Some(inv) = &mut self.inventories
                             && inv.collect(owner, serial, item, players, world, server, now)
                         {
+                            self.searches.recover_scp1576_horn(net_id, inv, world);
                             self.searches.remove_tracked(net_id);
                             world.destroy(server, net_id, now);
                         }

@@ -49,7 +49,7 @@ fn qa_owner_audio_disabled() -> bool {
 }
 
 /// `Scp1509Item.RevivedPlayerMaxHP` / `RevivedPlayerMaxAHP`.
-pub const REVIVED_MAX_HP: f32 = 75.0;
+pub const REVIVED_MAX_HP: f32 = 100.0;
 pub const REVIVED_MAX_AHP: f32 = 25.0;
 /// `Scp1509Item.Weight`.
 pub const WEIGHT_KG: f32 = 1.7;

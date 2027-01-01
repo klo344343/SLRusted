@@ -262,6 +262,7 @@ impl PlayerFactory {
         factory.effects = [
             crate::effects::Effect::Scp1344,
             crate::effects::Effect::Blindness,
+            crate::effects::Effect::Scp1344Detected,
         ]
         .into_iter()
         .map(|effect| effect.script().to_owned())

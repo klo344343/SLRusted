@@ -642,7 +642,7 @@ impl Session {
         }
     }
 
-    /// `Scp1509Resurrected.Enabled`: 75 max HP, 25 max AHP and a 25 AHP process.
+    /// `Scp1509Resurrected.Enabled`: 100 max HP, 25 max AHP and a 25 AHP process.
     fn apply_scp1509_resurrected(
         &mut self,
         conn: ConnectionId,
@@ -692,6 +692,29 @@ mod integration_tests {
     use sl_net::ServerConfig;
     use std::path::Path;
     use std::sync::Arc;
+
+    #[test]
+    fn resurrection_uses_pb2_health_and_shield_caps_without_healing() {
+        let players = Players::test_roster(&[(1, 10)]);
+        let mut world = World::new();
+        for (initial_hp, expected_hp) in [(120.0, 100.0), (62.0, 62.0)] {
+            let mut session = super::super::view_yaw_tests::test_session();
+            session.health.insert(
+                1,
+                crate::damage::Health {
+                    health: initial_hp,
+                    max_health: 120.0,
+                    ..Default::default()
+                },
+            );
+            session.apply_scp1509_resurrected(1, &players, &mut world);
+            let stats = session.health(1).unwrap();
+            assert_eq!(stats.max_health, 100.0);
+            assert_eq!(stats.health, expected_hp);
+            assert_eq!(stats.ahp.max(), 25.0);
+            assert_eq!(stats.ahp.value(), 25.0);
+        }
+    }
 
     #[test]
     fn resurrection_effect_blocks_damage_only_during_its_immunity_window() {
