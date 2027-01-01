@@ -397,30 +397,33 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
         dt: f32,
+        tick: bool,
     ) -> Vec<Log> {
+        if self.scp939.is_empty() && !tick {
+            return Vec::new();
+        }
         let Some(p) = self.scp939_params.clone() else {
             return Vec::new();
         };
-        self.update_mimicry(players, server, now);
+        if tick {
+            self.update_mimicry(players, server, now);
+        }
         let mut logs = Vec::new();
         let owners: Vec<ConnectionId> = self.scp939.keys().copied().collect();
         for conn in owners {
             let me = self.scp939_me(conn, players, now);
-            let targets = self.scp939_targets(conn, players, now, None);
+            let targets = if tick {
+                self.scp939_targets(conn, players, now, None)
+            } else {
+                Vec::new()
+            };
             let Some(mut s) = self.scp939.remove(&conn) else {
                 continue;
             };
             let mut out = Vec::new();
-            s.update(&p, &self.scp939_context(now), &me, &targets, dt, &mut out);
-            // Scp939FocusAbility.ServerWriteRpc writes the owner's current waypoint; the
-            // module's placeholder 0 would desync the client's frozen rotation.
-            let waypoint = self.waypoints.relative(me.position).waypoint;
-            for a in &mut out {
-                if let Action::Rpc { index, payload, .. } = a
-                    && *index == p.focus
-                {
-                    *payload = s.focus_rpc_payload(waypoint);
-                }
+            s.update_focus_motion(&p, &self.scp939_context(now), &me, dt, &mut out);
+            if tick {
+                s.update_cloud(&p, &self.scp939_context(now), &me, &targets, &mut out);
             }
             // `Scp939FocusAbility.Update`: `_muteEffect.IsEnabled = TargetState` on the server.
             let muting = s.focus_target();
@@ -442,7 +445,9 @@ impl Session {
                 self.effects
                     .disable(conn, Effect::SoundtrackMute, players, world);
             }
-            self.sync_scp939_cloud(conn, world);
+            if tick {
+                self.sync_scp939_cloud(conn, world);
+            }
             for a in out {
                 logs.extend(self.run_scp939_action(conn, a, players, world, server, now, None));
             }

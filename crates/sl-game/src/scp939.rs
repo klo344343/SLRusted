@@ -328,6 +328,8 @@ pub struct Scp939 {
     pub focus_state: f32,
     focus_target: bool,
     focus_frozen_rot: f32,
+    focus_frozen_waypoint: u8,
+    focus_frozen_relative_rot: f32,
     focus_frozen_at: f64,
     focus_send_cooldown: AbilityCooldown,
     /// `Scp939LungeAbility`.
@@ -444,6 +446,8 @@ impl Scp939 {
             focus_state: 0.0,
             focus_target: false,
             focus_frozen_rot: 0.0,
+            focus_frozen_waypoint: 0,
+            focus_frozen_relative_rot: 0.0,
             focus_frozen_at: now,
             focus_send_cooldown: AbilityCooldown::default(),
             lunge_state: lunge_state::NONE,
@@ -544,30 +548,21 @@ impl Scp939 {
     }
 
     fn focus_rpc(&self, p: &Scp939Params) -> Action {
-        let mut w = NetworkWriter::new();
-        let mut num =
-            (self.focus_frozen_rot * FOCUS_ANGLE_SYNC_ACCURACY).round_ties_even() as i32 + 1;
-        if !self.focus_target {
-            num *= -1;
-        }
-        w.write_i16(num as i16);
-        // The relative waypoint is resolved by the session (it knows the position); 0 stands in
-        // for the tests, the session rewrites it.
-        w.write_u8(0);
-        self.rpc(p.focus, w.into_bytes())
+        self.rpc(p.focus, self.focus_rpc_payload())
     }
 
-    /// `Scp939FocusAbility.ServerWriteRpc` with the real `_relativeWaypoint` (the session knows
-    /// the owner's position; the module's `focus_rpc` writes 0 for the unit tests).
-    pub fn focus_rpc_payload(&self, waypoint: u8) -> Vec<u8> {
+    /// Native focus start orientation is relative to the waypoint frame, not
+    /// a world yaw paired with a relative waypoint identifier.
+    pub fn focus_rpc_payload(&self) -> Vec<u8> {
         let mut w = NetworkWriter::new();
-        let mut num =
-            (self.focus_frozen_rot * FOCUS_ANGLE_SYNC_ACCURACY).round_ties_even() as i32 + 1;
+        let mut num = (self.focus_frozen_relative_rot * FOCUS_ANGLE_SYNC_ACCURACY).round_ties_even()
+            as i32
+            + 1;
         if !self.focus_target {
             num *= -1;
         }
         w.write_i16(num as i16);
-        w.write_u8(waypoint);
+        w.write_u8(self.focus_frozen_waypoint);
         w.into_bytes()
     }
 
@@ -1029,8 +1024,34 @@ impl Scp939 {
         dt: f32,
         out: &mut Vec<Action>,
     ) {
+        self.update_focus_motion(p, ctx, me, dt, out);
+        self.update_cloud(p, ctx, me, targets, out);
+    }
+
+    pub(crate) fn update_focus_motion(
+        &mut self,
+        p: &Scp939Params,
+        ctx: &Context,
+        me: &Me,
+        dt: f32,
+        out: &mut Vec<Action>,
+    ) {
         let now = ctx.now;
-        // Scp939FocusAbility.Update: the target state and the transition.
+        // The native Update first advances the state using the previous target,
+        // then computes the next target. This is a simulation-frame timer, not
+        // a position-distribution timer.
+        self.focus_state = (self.focus_state
+            + dt * if self.focus_target() {
+                p.focus_transition_speed
+            } else {
+                -p.focus_transition_speed
+            })
+        .clamp(0.0, 1.0);
+        if self.focus_target() {
+            self.focus_frozen_rot = ctx
+                .waypoints
+                .world_yaw(self.focus_frozen_waypoint, self.focus_frozen_relative_rot);
+        }
         let available = me.grounded;
         let target = available
             && self.focus_key_held
@@ -1040,18 +1061,24 @@ impl Scp939 {
         if target != self.focus_target {
             if target && self.focus_state == 0.0 {
                 self.focus_frozen_rot = me.yaw;
+                self.focus_frozen_waypoint = ctx.waypoints.relative(me.position).waypoint;
+                self.focus_frozen_relative_rot = ctx
+                    .waypoints
+                    .relative_yaw(self.focus_frozen_waypoint, me.yaw);
                 self.focus_frozen_at = now;
             }
             self.focus_target = target;
             self.focus_send_cooldown = AbilityCooldown::default();
         }
-        self.focus_state = (self.focus_state
-            + dt * if self.focus_target() {
-                p.focus_transition_speed
-            } else {
-                -p.focus_transition_speed
-            })
-        .clamp(0.0, 1.0);
+        if self.focus_target() {
+            let waypoint = ctx.waypoints.relative(me.position).waypoint;
+            if waypoint != self.focus_frozen_waypoint {
+                self.focus_frozen_relative_rot =
+                    ctx.waypoints.relative_yaw(waypoint, self.focus_frozen_rot);
+                self.focus_frozen_waypoint = waypoint;
+                self.focus_send_cooldown = AbilityCooldown::default();
+            }
+        }
         if self.focus_send_cooldown.is_ready(now) {
             out.push(self.focus_rpc(p));
             self.focus_send_cooldown.trigger(FOCUS_RESEND_COOLDOWN, now);
@@ -1077,6 +1104,22 @@ impl Scp939 {
             self.lunge_state = lunge_state::NONE;
             out.push(self.lunge_rpc(p));
         }
+        // Scp939DamagedEffect.Update: the damage total decays.
+        if self.damaged_total > 0.0 {
+            self.damaged_total =
+                (self.damaged_total - dt * DAMAGED_HIGH_DECAY).clamp(0.0, DAMAGED_HIGH_THRESHOLD);
+        }
+    }
+
+    pub(crate) fn update_cloud(
+        &mut self,
+        p: &Scp939Params,
+        ctx: &Context,
+        me: &Me,
+        targets: &[Target],
+        out: &mut Vec<Action>,
+    ) {
+        let now = ctx.now;
         // Scp939AmnesticCloudInstance.Update -> ServerUpdateSpawning: the instance, not the
         // ability command, decides when the cloud is placed.
         if !self.update_cloud_spawning(p, now, ctx.simulation_now, me, out)
@@ -1087,11 +1130,6 @@ impl Scp939 {
         {
             out.push(Action::DestroyCloud);
             self.cloud = None;
-        }
-        // Scp939DamagedEffect.Update: the damage total decays.
-        if self.damaged_total > 0.0 {
-            self.damaged_total =
-                (self.damaged_total - dt * DAMAGED_HIGH_DECAY).clamp(0.0, DAMAGED_HIGH_THRESHOLD);
         }
     }
 
@@ -1471,7 +1509,7 @@ mod tests {
             "effective focus still mutes the soundtrack"
         );
         assert_eq!(s.focus_state, 1.0);
-        let focus = s.focus_rpc_payload(0);
+        let focus = s.focus_rpc_payload();
         assert!(NetworkReader::new(&focus).read_i16().unwrap() < 0);
         assert!(
             !out.iter()

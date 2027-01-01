@@ -8100,8 +8100,10 @@ impl Session {
         logs.extend(self.update_scp096(players, world, server, now, motor_dt));
         if tick {
             logs.extend(self.update_scp106(players, world, server, doors, now, dt));
-            logs.extend(self.update_scp939(players, world, server, now, dt));
         }
+        // SCP-939 focus and landing advance on every owner simulation frame.
+        // Keep the expensive cloud target collection at its established tick cadence.
+        logs.extend(self.update_scp939(players, world, server, now, motor_dt, tick));
         // SCP-953's role timers/contacts advance on every owner frame.
         logs.extend(self.update_scp953(players, world, server, now, dt));
         self.update_scp953_voice(players, world, server, now, motor_dt);

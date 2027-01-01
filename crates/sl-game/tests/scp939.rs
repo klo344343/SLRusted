@@ -1061,6 +1061,10 @@ fn lunge_floor(f: &mut Fixture) -> f32 {
 }
 
 fn focus_jump(f: &mut Fixture, y: f32) -> f64 {
+    focus_jump_at_cadence(f, y, &[1.0 / 60.0], 3.0)
+}
+
+fn focus_jump_at_cadence(f: &mut Fixture, y: f32, cadence: &[f64], hold_seconds: f64) -> f64 {
     assert!(f.session.teleport(1, [0.0, y, 0.0], &mut f.server, 0.9));
     f.update(1.0);
     // Spawn yaw is map-authored, not necessarily the direction of the test lane.
@@ -1082,10 +1086,15 @@ fn focus_jump(f: &mut Fixture, y: f32) -> f64 {
     let mut hold = NetworkWriter::new();
     hold.write_bool(true);
     f.command(1, f.params.focus_key, hold.as_bytes(), 1.01);
-    for frame in 1..=180 {
-        f.update(1.0 + f64::from(frame) / 60.0);
+    let mut now = 1.0;
+    let mut frame = 0;
+    let end = now + hold_seconds;
+    while now < end {
+        now = (now + cadence[frame % cadence.len()]).min(end);
+        f.update(now);
+        frame += 1;
     }
-    let _ = f.messages(4.0);
+    let _ = f.messages(now);
     let mut packet = NetworkWriter::new();
     SyncData {
         movement_state: state::WALKING,
@@ -1095,15 +1104,37 @@ fn focus_jump(f: &mut Fixture, y: f32) -> f64 {
     }
     .write(&mut packet);
     assert!(f.session.on_fpc_from_client(1, packet.as_bytes()));
-    f.update(4.0 + 1.0 / 60.0);
-    let actions = f.rpcs(1, f.params.lunge, 4.0 + 1.0 / 60.0);
+    now += cadence[frame % cadence.len()];
+    f.update(now);
+    let actions = f.rpcs(1, f.params.lunge, now);
     assert!(
         actions
             .iter()
             .any(|a| a.as_slice() == [sl_game::scp939::lunge_state::TRIGGERED]),
         "grounded focus jump must announce the lunge"
     );
-    4.0 + 1.0 / 60.0
+    now
+}
+
+#[test]
+fn focus_reaches_lunge_readiness_on_every_owner_frame_cadence() {
+    for cadence in [
+        vec![1.0 / 60.0],
+        vec![1.0 / 120.0],
+        vec![0.004, 0.012, 0.007, 0.021],
+    ] {
+        let Some(mut f) = fixture() else { return };
+        let y = lunge_floor(&mut f);
+        let now = focus_jump_at_cadence(&mut f, y, &cadence, 2.2);
+        assert!(
+            now < 3.25,
+            "two-second focus should not stretch with network cadence: {cadence:?}"
+        );
+        assert!(
+            !f.session.fpc_state(1).unwrap().grounded,
+            "actual lunge takes off at {cadence:?}"
+        );
+    }
 }
 
 #[test]
