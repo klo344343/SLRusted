@@ -558,6 +558,16 @@ mod tests {
     #[test]
     fn visor_detection_tracks_movement_then_camping_per_observer() {
         let mut session = super::super::view_yaw_tests::test_session();
+        let roles: Vec<crate::spawnpoints::HumanRoleData> =
+            serde_json::from_value(serde_json::json!([
+                {"role": role::CLASS_D, "team": crate::roles::team::CLASS_D, "object": "ClassD", "active": true},
+                {"role": role::SCIENTIST, "team": crate::roles::team::SCIENTISTS, "object": "Scientist", "active": true}
+            ])).unwrap();
+        session.spawnpoints = crate::spawnpoints::RoleSpawnpoints::new(
+            &roles,
+            &Default::default(),
+            &mut rand::thread_rng(),
+        );
         let mut players = Players::test_roster(&[(1, 10), (2, 20), (3, 30)]);
         players.factory = crate::player::PlayerFactory::test_stub_with_scp1344_effect();
         let mut world = World::new();

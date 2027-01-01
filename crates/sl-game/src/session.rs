@@ -15972,7 +15972,10 @@ mod pickup_serial_reservation_tests {
                 "messages": [],
                 "behaviours": [],
                 "generated_writers": {},
-                "writers": { (PICKUP_INFO): PICKUP_SERIALIZER }
+                "writers": {
+                    (PICKUP_INFO): PICKUP_SERIALIZER,
+                    "System.Byte": "Mirror.NetworkWriterExtensions::WriteByte"
+                }
             }))
             .unwrap(),
         );
