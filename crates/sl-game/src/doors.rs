@@ -573,8 +573,7 @@ impl Door {
             // mismatch here prevents a destroyed closed door from staying active forever.
             return self.anim_cooldown > 0.0
                 || self.denied_cooldown > 0.0
-                || self.pry_cooldown > 0.0
-                || self.is_being_pried;
+                || self.pry_cooldown > 0.0;
         }
         let target = self.anim_target.unwrap_or(self.target);
         let goal = self
@@ -584,7 +583,6 @@ impl Door {
         self.anim_cooldown > 0.0
             || self.denied_cooldown > 0.0
             || self.pry_cooldown > 0.0
-            || self.is_being_pried
             || self.pry_elapsed.is_some()
             || self.anim_pending
             || self.closing_trigger
@@ -2031,7 +2029,7 @@ impl Doors {
             return false;
         };
         door.pry_cooldown = duration;
-        door.is_being_pried = duration > 0.0;
+        door.is_being_pried = true;
         if open {
             self.set_target_state(world, key, true);
         } else if !door.destroyed
@@ -3051,9 +3049,13 @@ impl Doors {
             // because the animation has settled.
             d.anim_cooldown = (d.anim_cooldown - dt).max(0.0);
             d.denied_cooldown = (d.denied_cooldown - dt).max(0.0);
-            d.pry_cooldown = (d.pry_cooldown - dt).max(0.0);
-            if d.pry_cooldown == 0.0 {
-                d.is_being_pried = false;
+            // PryableDoor.Update only clears the flag when a positive cooldown expires.
+            // A zero-duration pry still sets the flag, but it does not keep animation active.
+            if d.pry_cooldown > 0.0 {
+                d.pry_cooldown = (d.pry_cooldown - dt).max(0.0);
+                if d.pry_cooldown == 0.0 {
+                    d.is_being_pried = false;
+                }
             }
             if let Some(t) = &mut d.open_for {
                 *t += dt;
@@ -4504,6 +4506,26 @@ mod tests {
             1.0,
             crate::roles::role::SCP_096
         ));
+    }
+
+    #[test]
+    fn zero_duration_pry_retains_server_state_without_scheduling_animation() {
+        let (mut doors, mut world, _id, key) = fixture();
+        let mut server = MirrorServer::new(ServerConfig::default());
+
+        assert_eq!(doors.doors[&key].pry_anim_duration, 0.0);
+        assert!(doors.try_pry_gate(
+            &mut world,
+            &mut server,
+            key,
+            1.0,
+            crate::roles::role::SCP_096,
+        ));
+        assert!(doors.doors[&key].is_being_pried);
+        doors.update(&mut world, 1.0);
+        assert!(doors.doors[&key].is_being_pried);
+        assert_eq!(doors.doors[&key].pry_cooldown, 0.0);
+        assert!(!doors.active_doors.contains(&key));
     }
 
     /// `PryableDoor._preventedRoles` refuses outright; `_openOnPrying` opens on success.
