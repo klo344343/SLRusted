@@ -216,6 +216,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires admitted exact PB2 arrival trajectory"]
+    fn admitted_pb2_arrival_uses_all_authored_frames_and_moving_bumper() {
+        let root = std::path::PathBuf::from(std::env::var_os("SLRUSTED_TEST_DATA").expect("admitted PB2 data"));
+        let data = Data::load(&root.join("world/chaoscar-arrival.json")).unwrap();
+        assert_eq!(data.frames.len(), 875);
+        assert_eq!(data.room_prefab, "SurfaceZone_ArtPass");
+        let mut a = Arrival::new(data);
+        a.trigger(10.0);
+        for frame in [0, 180, 350, 550, 670, 873] {
+            let now = 10.0 + STEP * (frame as f64 + 0.5);
+            a.update(now);
+            assert_eq!(a.frame(now), frame);
+            assert!(a.active(now));
+        }
+        let mut moving = 0;
+        let mut stationary = 0;
+        for i in 0..a.data.frames.len()-1 {
+            let first = &a.data.frames[i];
+            let second = &a.data.frames[i+1];
+            let center = add(first.position, rotate(first.rotation, a.data.bumper_center));
+            let now = 10.0 + STEP * (i as f64 + 0.0001);
+            let expected = length(sub(second.position, first.position)) / STEP as f32 > a.data.speed_threshold;
+            assert_eq!(a.touches(now, [0.0;3], Q, center, 0.2, 1.0), expected, "frame {i}");
+            if expected { moving += 1; } else { stationary += 1; }
+        }
+        assert!(moving > 0 && stationary > 0);
+        a.update(10.0 + STEP * 875.0);
+        assert!(!a.active(10.0 + STEP * 875.0));
+        assert_eq!(a.frame(10.0 + STEP * 900.0), 873);
+    }
+
+    #[test]
     fn arrival_box_only_overlaps_while_authored_motion_is_active() {
         let mut a = Arrival::new(data());
         let near = [10.0, 1.0, 1.5];
