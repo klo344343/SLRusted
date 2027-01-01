@@ -435,16 +435,13 @@ fn actual_nukesite_and_activation_panels_enforce_range_and_permission() {
             &schema,
             &mut world,
             &mut server,
-            1.0,
+            1.5,
         ),
         PanelAction::LeverToggled {
             panel: internal_id,
             enabled: true
         }
     );
-    for _ in 0..26 {
-        panels.update();
-    }
     let settings = &activation.behaviours[activation
         .behaviour_index(warhead::ACTIVATION_PANEL)
         .unwrap()]

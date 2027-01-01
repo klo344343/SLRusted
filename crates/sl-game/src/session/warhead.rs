@@ -229,7 +229,6 @@ impl Session {
     }
 
     pub(super) fn update_warhead_map(&mut self, world: &mut World, doors: &mut Doors, now: f64) {
-        self.warhead_panels.update();
         let Some(warhead) = &mut self.warhead else {
             return;
         };
