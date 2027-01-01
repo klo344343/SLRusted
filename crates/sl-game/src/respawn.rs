@@ -282,6 +282,7 @@ pub struct Waves {
     primary_size: [f32; 2],
     extra_tokens: u8,
     phase: Phase,
+    primary_spawns: u32,
     last_update: Option<f64>,
     dirty: bool,
 }
@@ -303,6 +304,7 @@ impl Default for Waves {
             primary_size: [0.65; 2],
             extra_tokens: EXTRA_TOKENS,
             phase: Phase::Idle,
+            primary_spawns: 0,
             last_update: None,
             dirty: false,
         }
@@ -362,6 +364,11 @@ impl Waves {
             clock.elapsed = 0.0;
         }
         self.dirty = true;
+    }
+
+    /// Sum of `ILimitedWave.NumberOfTimesSpawned` for the two non-mini wave types.
+    pub(crate) fn primary_spawns(&self) -> u32 {
+        self.primary_spawns
     }
 
     /// `ILimitedWave.RespawnTokens`, sampled by `DeadmanSwitch.OnUpdate`.
@@ -647,6 +654,8 @@ impl Waves {
             // adjustment when its own miniwave spawns. Keep the existing clock.
         } else {
             self.clocks[wave as usize].tokens -= 1;
+            // RespawnTokensManager.OnWaveSpawned counts the wave even if it spawned nobody.
+            self.primary_spawns = self.primary_spawns.saturating_add(1);
         }
         if !wave.is_mini() {
             for clock in &mut self.clocks {

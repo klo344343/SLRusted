@@ -122,6 +122,7 @@ impl IntercomRuntime {
         .is_ok()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         schema: &Schema,
@@ -130,6 +131,7 @@ impl IntercomRuntime {
         voices: &Voice,
         candidates: &[Candidate],
         now: f64,
+        speaker_bypass: bool,
     ) {
         let eligible: Vec<_> = candidates
             .iter()
@@ -145,7 +147,7 @@ impl IntercomRuntime {
             .map(|p| p.conn)
             .collect();
         let previous_state = self.machine.state;
-        let transition = self.machine.update(now, &eligible, false);
+        let transition = self.machine.update(now, &eligible, speaker_bypass);
         match transition {
             // PB1 Intercom.Update also replicates Cooldown -> Ready without a clip.
             Transition::None if self.initialized && self.machine.state == previous_state => return,
@@ -246,8 +248,17 @@ impl super::Session {
             })
             .collect();
         let before = self.intercom.as_ref().map(|i| (i.state(), i.speaker()));
+        let bypass = self.intercom_speaker_bypass();
         if let Some(intercom) = &mut self.intercom {
-            intercom.update(&self.schema, world, server, &self.voice, &candidates, now);
+            intercom.update(
+                &self.schema,
+                world,
+                server,
+                &self.voice,
+                &candidates,
+                now,
+                bypass,
+            );
         }
         let after = self.intercom.as_ref().map(|i| (i.state(), i.speaker()));
         self.record_intercom_transition(before, after);
@@ -296,6 +307,13 @@ impl super::Session {
             .map_or(State::NotFound, |intercom| intercom.state())
     }
 
+    /// `Intercom.State` samples the live speaker's role flag at the cooldown transition.
+    fn intercom_speaker_bypass(&self) -> bool {
+        self.intercom_speaker().is_some_and(|conn| {
+            self.has_admin_flag(conn, crate::session::admin::admin_flag::BYPASS_MODE)
+        })
+    }
+
     /// `Intercom.State = state`, with the cooldown bypass of the current speaker.
     pub fn intercom_set_state(
         &mut self,
@@ -304,13 +322,7 @@ impl super::Session {
         server: &mut MirrorServer,
         now: f64,
     ) {
-        let bypass = self
-            .intercom
-            .as_ref()
-            .and_then(|intercom| intercom.speaker())
-            .is_some_and(|conn| {
-                self.has_admin_flag(conn, crate::session::admin::admin_flag::BYPASS_MODE)
-            });
+        let bypass = self.intercom_speaker_bypass();
         let before = self.intercom.as_ref().map(|i| (i.state(), i.speaker()));
         if let Some(intercom) = &mut self.intercom {
             intercom.set_state(state, &self.schema, world, server, now, bypass);
@@ -380,6 +392,15 @@ mod tests {
 
     #[test]
     fn pb1_cooldown_republishes_ready_without_an_extra_intercom_clip() {
+        check_natural_cooldown(false);
+    }
+
+    #[test]
+    fn pb2_natural_intercom_cooldown_uses_the_live_speakers_admin_flag() {
+        check_natural_cooldown(true);
+    }
+
+    fn check_natural_cooldown(bypass: bool) {
         let schema = serde_json::from_value::<Schema>(json!({
             "messages": [], "behaviours": [], "generated_writers": {},
             "writers": {
@@ -435,15 +456,29 @@ mod tests {
         world
             .add_player(&mut server, 1, NetObject::new(0, 2, vec![]), 0.0)
             .unwrap();
-        let mut intercom =
-            IntercomRuntime::new(intercom_id, &template, [0.0; 3], 5.0, 10.0).unwrap();
-        let mut voices = Voice::default();
-        let candidates = [Candidate {
-            conn: 1,
-            human: true,
-            muted: false,
-            position: [1.0, 0.0, 0.0],
-        }];
+        let mut game = super::super::Session::new(
+            Default::default(),
+            schema.into(),
+            crate::spawnpoints::RoleSpawnpoints::new(
+                &[],
+                &Default::default(),
+                &mut rand::rngs::mock::StepRng::new(0, 0),
+            ),
+            Default::default(),
+            None,
+            20,
+        );
+        game.add_intercom(intercom_id, &template, [0.0; 3]);
+        game.intercom.as_mut().unwrap().apply_timings(5.0, 10.0);
+        game.on_player_added(1);
+        game.roles.insert(
+            1,
+            crate::roles::PlayerRole {
+                role: crate::roles::role::SCIENTIST,
+                position: [1.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
         let vars = |world: &World| {
             world.get(intercom_id).unwrap().components[0]
                 .state()
@@ -451,41 +486,43 @@ mod tests {
                 .clone()
         };
 
-        assert!(voices.check_rate_limit(1, 1.0));
-        intercom.update(&schema, &mut world, &mut server, &voices, &candidates, 1.0);
+        assert!(game.voice.check_rate_limit(1, 1.0));
+        game.update_intercom(&mut world, &mut server, 1.0);
         assert_eq!(vars(&world).get(0), [State::Starting as u8]);
         assert_eq!(clips(&mut server, intercom_id, 1.0), [1]);
 
-        intercom.update(&schema, &mut world, &mut server, &voices, &candidates, 2.5);
+        game.update_intercom(&mut world, &mut server, 2.5);
         assert_eq!(vars(&world).get(0), [State::InUse as u8]);
         assert!(clips(&mut server, intercom_id, 2.5).is_empty());
 
-        intercom.update(&schema, &mut world, &mut server, &voices, &candidates, 3.5);
+        // The flag changes after wakeup; it must not be cached at speaker selection.
+        if bypass {
+            game.admin_flags
+                .insert(1, crate::session::admin::admin_flag::BYPASS_MODE);
+        }
+        game.update_intercom(&mut world, &mut server, 3.5);
         assert_eq!(vars(&world).get(0), [State::Cooldown as u8]);
-        assert_eq!(vars(&world).get(1), 13.5_f64.to_le_bytes());
+        let deadline: f64 = if bypass { 0.0 } else { 13.5 };
+        assert_eq!(vars(&world).get(1), deadline.to_le_bytes());
         assert_eq!(clips(&mut server, intercom_id, 3.5), [0]);
         world.get_mut(intercom_id).unwrap().components[0]
             .state_mut()
             .sync_vars
             .clear_dirty();
 
-        intercom.update(
-            &schema,
-            &mut world,
-            &mut server,
-            &voices,
-            &candidates,
-            13.25,
-        );
-        assert_eq!(vars(&world).get(0), [State::Cooldown as u8]);
-        assert_eq!(vars(&world).dirty_bits(), 0);
+        if !bypass {
+            game.update_intercom(&mut world, &mut server, 13.25);
+            assert_eq!(vars(&world).get(0), [State::Cooldown as u8]);
+            assert_eq!(vars(&world).dirty_bits(), 0);
+        }
 
-        intercom.update(&schema, &mut world, &mut server, &voices, &candidates, 13.5);
-        assert_eq!(intercom.state(), State::Ready);
+        let ready_at = if bypass { 3.51 } else { 13.5 };
+        game.update_intercom(&mut world, &mut server, ready_at);
+        assert_eq!(game.intercom_state(), State::Ready);
         let ready = vars(&world);
         assert_eq!(ready.get(0), [State::Ready as u8]);
-        assert_eq!(ready.get(1), 13.5_f64.to_le_bytes());
+        assert_eq!(ready.get(1), deadline.to_le_bytes());
         assert_eq!(ready.dirty_bits(), 1, "only _state needs replication");
-        assert!(clips(&mut server, intercom_id, 13.5).is_empty());
+        assert!(clips(&mut server, intercom_id, ready_at).is_empty());
     }
 }

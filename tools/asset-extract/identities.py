@@ -151,6 +151,7 @@ def _behaviours(ex, info: Behaviours, root_go) -> list[dict]:
                     "MapGeneration.Distributors.EmergencyGenerator": (
                         "_requiredPermission", "_deniedCooldownTime", "_doorToggleCooldownTime",
                         "_unlockCooldownTime", "_leverDelay", "_postWarheadActivationTimeSeconds"),
+                    "AlphaWarheadNukesitePanel": ("_leverCooldown",),
                     "AlphaWarheadActivationPanel": (
                         "_keycardColliderId", "_activatorColliderId", "_deniedCooldownDuration"),
                     "TeslaGate": ("sizeOfTrigger", "distanceToIdle", "windupTime", "cooldownTime", "InactiveTime", "sizeOfKiller"),

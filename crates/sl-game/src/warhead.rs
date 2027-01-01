@@ -92,6 +92,10 @@ pub enum Event {
 /// `AlphaWarheadNukesitePanel.PanelColliderId`.
 const CANCEL_BUTTON: u8 = 1;
 const LEVER: u8 = 2;
+/// `AlphaWarheadNukesitePanel.EnableAnimatorCooldown`.
+const LEVER_ENABLE_ANIMATION: f32 = 0.35;
+/// Serialized `_leverCooldown` is 1 s on all three inspected 15.0 PB2 panels.
+const DEFAULT_LEVER_COOLDOWN: f32 = 1.0;
 
 struct Panel {
     template: ObjectTemplate,
@@ -103,7 +107,8 @@ struct Panel {
     activator: u8,
     denied_cooldown: f64,
     denied_at: f64,
-    lever_status: f32,
+    lever_cooldown: f32,
+    last_lever_switch: f64,
 }
 
 #[derive(Default)]
@@ -197,7 +202,14 @@ impl Panels {
                 activator,
                 denied_cooldown,
                 denied_at: now,
-                lever_status: 0.0,
+                lever_cooldown: b
+                    .settings
+                    .get("_leverCooldown")
+                    .and_then(|value| value.as_f64())
+                    .map(|seconds| seconds as f32)
+                    .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                    .unwrap_or(DEFAULT_LEVER_COOLDOWN),
+                last_lever_switch: 0.0,
             },
         );
         true
@@ -205,18 +217,6 @@ impl Panels {
 
     pub fn handles(&self, net_id: u32) -> bool {
         self.entries.contains_key(&net_id)
-    }
-
-    pub fn update(&mut self) {
-        // AlphaWarheadNukesitePanel.Update advances this animation by 0.04 per frame.
-        for panel in self
-            .entries
-            .values_mut()
-            .filter(|p| p.script == INTERNAL_PANEL)
-        {
-            panel.lever_status =
-                (panel.lever_status + if panel.enabled { 0.04 } else { -0.04 }).clamp(0.0, 1.0);
-        }
     }
 
     /// `AlphaWarheadOutsitePanel.nukeside.enabled`: the lever in the warhead room.
@@ -326,8 +326,19 @@ impl Panels {
             if collider_id == CANCEL_BUTTON {
                 return PanelAction::Cancel;
             }
-            if collider_id == LEVER && !(panel.lever_status > 0.0 && panel.lever_status < 1.0) {
-                panel.enabled = !panel.enabled;
+            if collider_id == LEVER {
+                let enabling = !panel.enabled;
+                let seconds = panel.lever_cooldown
+                    + if enabling {
+                        LEVER_ENABLE_ANIMATION
+                    } else {
+                        0.0
+                    };
+                if now < panel.last_lever_switch + f64::from(seconds) {
+                    return PanelAction::None;
+                }
+                panel.last_lever_switch = now;
+                panel.enabled = enabling;
                 panel.set(schema, world, id, "enabled", panel.enabled);
                 return PanelAction::LeverToggled {
                     panel: id,
@@ -717,6 +728,93 @@ impl Warhead {
             true,
             RELIABLE,
             now,
+        );
+    }
+}
+
+#[cfg(test)]
+mod lever_tests {
+    use super::*;
+    use crate::doors::Interactor;
+
+    #[test]
+    fn nukesite_lever_uses_elapsed_time_and_distinct_enable_disable_thresholds() {
+        let template = ObjectTemplate {
+            scene_id: 0,
+            asset_id: 7,
+            server_only: false,
+            object: "test panel".into(),
+            local_scale: [1.0; 3],
+            local_position: [0.0; 3],
+            local_rotation: [0.0, 0.0, 0.0, 1.0],
+            net_id_waypoint: false,
+            colliders: Vec::new(),
+            behaviours: Vec::new(),
+        };
+        let schema = serde_json::from_value::<Schema>(json!({
+            "messages": [], "behaviours": [], "generated_writers": {}, "writers": {}
+        }))
+        .unwrap();
+        let mut world = World::new();
+        let mut server = MirrorServer::new(Default::default());
+        let mut panels = Panels::default();
+        panels.entries.insert(
+            1,
+            Panel {
+                template,
+                script: INTERNAL_PANEL,
+                colliders: vec![(LEVER, [0.0; 3])],
+                enabled: false,
+                unlocked: false,
+                scanner: 0,
+                activator: 0,
+                denied_cooldown: 0.0,
+                denied_at: 0.0,
+                lever_cooldown: 1.0,
+                last_lever_switch: 0.0,
+            },
+        );
+        let mut lever = |now| {
+            panels.interact(
+                1,
+                LEVER,
+                Interactor {
+                    position: [0.0; 3],
+                    alive: true,
+                    permissions: 0,
+                    bypass: false,
+                },
+                &schema,
+                &mut world,
+                &mut server,
+                now,
+            )
+        };
+        assert_eq!(lever(1.34), PanelAction::None);
+        assert_eq!(
+            lever(2.0),
+            PanelAction::LeverToggled {
+                panel: 1,
+                enabled: true
+            }
+        );
+        assert_eq!(lever(2.999), PanelAction::None);
+        assert_eq!(
+            lever(3.0),
+            PanelAction::LeverToggled {
+                panel: 1,
+                enabled: false
+            }
+        );
+        assert_eq!(lever(4.0), PanelAction::None);
+        assert_eq!(lever(4.349), PanelAction::None);
+        // No frame updates at all; the cutoff depends only on elapsed server time.
+        assert_eq!(
+            lever(3.0 + f64::from(1.35_f32)),
+            PanelAction::LeverToggled {
+                panel: 1,
+                enabled: true
+            }
         );
     }
 }

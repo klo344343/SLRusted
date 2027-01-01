@@ -180,6 +180,9 @@ pub struct ChamberData {
     pub spawnpoint_destination_level: Option<usize>,
     #[serde(default)]
     pub reset_destination_level: Option<usize>,
+    /// `ElevatorAutoReturn._destination` on enabled chamber components only.
+    #[serde(default)]
+    auto_return_destination_level: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -498,6 +501,18 @@ impl Chamber {
             && self.queued.is_none()
     }
 
+    fn auto_return_destination(&self, now: f64, current_door_locks: u16) -> Option<usize> {
+        // SequenceElapsed starts with DoorOpening and is not reset when entering Ready.
+        const IDLE_THRESHOLD: f64 = 5.0;
+        let level = self.data.auto_return_destination_level?;
+        (self.sequence == Sequence::Ready
+            && self.destination != level
+            && level < self.doors.len()
+            && now >= self.started + IDLE_THRESHOLD
+            && current_door_locks == 0)
+            .then_some(level)
+    }
+
     /// `ElevatorChamber.UpdateDynamicLock`: apply it on arrival or an explicit admin toggle.
     fn sync_dynamic_lock(&self, world: &mut World, doors: &mut Doors) {
         for (i, door) in self.doors.iter().enumerate() {
@@ -693,22 +708,32 @@ impl Elevators {
                 }
             }
             let net_id = world.spawn(server, object, None, now);
-            let destination = if chamber.chamber_kind == MINIWAVE {
-                // PB1's Miniwave prefab disables random initial destination. Its
-                // spawn sequence handler resets the chamber to its staging floor.
-                // All five PB1 handlers specify floor 0; older packs omit this field.
-                let reset = chamber.reset_destination_level.unwrap_or(0);
-                if reset >= doors.len() {
-                    warnings.push(format!(
-                        "Miniwave group {group} reset floor {reset} is absent; using floor 0"
-                    ));
-                    0
+            let auto_return_level = chamber.auto_return_destination_level;
+            if let Some(level) = auto_return_level.filter(|&level| level >= doors.len()) {
+                warnings.push(format!(
+                    "elevator group {group} auto-return floor {level} is absent"
+                ));
+            }
+            // Only a freshly extracted enabled ElevatorAutoReturn targets this initial floor.
+            let destination =
+                if let Some(level) = auto_return_level.filter(|&level| level < doors.len()) {
+                    level
+                } else if chamber.chamber_kind == MINIWAVE {
+                    // PB1's Miniwave prefab disables random initial destination. Its
+                    // spawn sequence handler resets the chamber to its staging floor.
+                    // All five PB1 handlers specify floor 0; older packs omit this field.
+                    let reset = chamber.reset_destination_level.unwrap_or(0);
+                    if reset >= doors.len() {
+                        warnings.push(format!(
+                            "Miniwave group {group} reset floor {reset} is absent; using floor 0"
+                        ));
+                        0
+                    } else {
+                        reset
+                    }
                 } else {
-                    reset
-                }
-            } else {
-                rng.gen_range(0..doors.len())
-            };
+                    rng.gen_range(0..doors.len())
+                };
             let first = doors[destination];
             let gate_b_runtime = if group == group::GATE_B
                 && chamber.object == gate_b_animation::PREFAB
@@ -1010,6 +1035,33 @@ impl Elevators {
                 continue;
             };
             c.destination = level;
+            self.set_destination_var(schema, world, i, level);
+        }
+    }
+
+    /// `ElevatorAutoReturn.Update`: once Ready, test the door at the current stop, then
+    /// take the same destination transition as a normal movement request.
+    pub(crate) fn apply_auto_return(
+        &mut self,
+        schema: &Schema,
+        world: &mut World,
+        doors: &Doors,
+        now: f64,
+    ) {
+        for i in 0..self.chambers.len() {
+            let chamber = &mut self.chambers[i];
+            if chamber.sequence != Sequence::Ready
+                || chamber.queued.is_some()
+                || chamber.last_set != Some(chamber.destination)
+                || chamber.data.auto_return_destination_level.is_none()
+            {
+                continue;
+            }
+            let locks = doors.locks(world, chamber.doors[chamber.destination].net_id);
+            let Some(level) = chamber.auto_return_destination(now, locks) else {
+                continue;
+            };
+            chamber.destination = level;
             self.set_destination_var(schema, world, i, level);
         }
     }
@@ -1543,6 +1595,73 @@ mod chamber_motion_tests {
         assert_eq!(moving[0].0, 3);
         assert_eq!(moving[0].1.position, [2.0, 22.0, 0.0]);
         assert_eq!(moving[0].1.rotation, floor_rotation);
+    }
+
+    #[test]
+    fn pb2_elevator_auto_return_is_authored_and_checks_the_current_stop() {
+        let template = ObjectTemplate {
+            scene_id: 0,
+            asset_id: 7,
+            server_only: false,
+            object: "test chamber".into(),
+            local_scale: [1.0; 3],
+            local_position: [0.0; 3],
+            local_rotation: [0.0, 0.0, 0.0, 1.0],
+            net_id_waypoint: false,
+            colliders: Vec::new(),
+            behaviours: Vec::new(),
+        };
+        let mut chamber = Chamber {
+            group: group::SERVER_ROOM,
+            net_id: 1,
+            template,
+            waypoint: 1,
+            bounds_size: [1.0; 3],
+            data: chamber_data(),
+            gate_b_runtime: None,
+            doors: vec![
+                floor_door(0.0, [0.0, 0.0, 0.0, 1.0], [1.0; 3]),
+                floor_door(5.0, [0.0, 0.0, 0.0, 1.0], [1.0; 3]),
+            ],
+            destination: 1,
+            last_set: Some(1),
+            last_arrived: Some(1),
+            queued: None,
+            sequence: Sequence::DoorOpening,
+            started: 100.0,
+            door_progress: 0.5,
+            dynamic_lock: false,
+            going_up: true,
+            pending_relocation: false,
+            position: [0.0, 5.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        assert_eq!(chamber.auto_return_destination(105.0, 0), None);
+        chamber.sequence = Sequence::Ready;
+        assert_eq!(chamber.auto_return_destination(105.0, 0), None);
+        chamber.data.auto_return_destination_level = Some(0);
+        assert_eq!(chamber.auto_return_destination(104.999, 0), None);
+        assert_eq!(
+            chamber.auto_return_destination(105.0, crate::doors::lock::ADMIN_COMMAND),
+            None
+        );
+        assert_eq!(chamber.auto_return_destination(105.0, 0), Some(0));
+        let schema = std::sync::Arc::new(
+            serde_json::from_value::<Schema>(json!({
+                "messages": [], "behaviours": [], "generated_writers": {}, "writers": {}
+            }))
+            .unwrap(),
+        );
+        let doors = Doors::new(schema.clone());
+        let mut elevators = Elevators {
+            chambers: vec![chamber],
+            ..Default::default()
+        };
+        let mut world = World::new();
+        elevators.apply_auto_return(&schema, &mut world, &doors, 104.999);
+        assert_eq!(elevators.destination(group::SERVER_ROOM), Some(1));
+        elevators.apply_auto_return(&schema, &mut world, &doors, 105.0);
+        assert_eq!(elevators.destination(group::SERVER_ROOM), Some(0));
     }
 
     #[test]
