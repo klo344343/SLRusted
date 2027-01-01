@@ -608,6 +608,14 @@ pub struct Assignment {
 }
 
 impl RoleAssigner {
+    pub(crate) fn set_scp_tickets_file(&mut self, file: Option<std::path::PathBuf>) {
+        self.scps.set_tickets_file(file);
+    }
+
+    pub(crate) fn take_scp_ticket_warning(&mut self) -> Option<String> {
+        self.scps.take_ticket_warning()
+    }
+
     /// Mirrors `Session::set_scp953`: without valid disguise data SCP-953 stays
     /// out of the round-start pool instead of spawning uninitialized.
     pub fn set_scp953_available(&mut self, available: bool) {

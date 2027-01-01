@@ -2,8 +2,8 @@
 //!
 //! `config_sharing.txt` names a share group per file kind; `disable` (the default) keeps the
 //! file in the per-port folder. Any other value puts it under `config/<group>/`, so several
-//! ports read and write the same bans, mutes, whitelist, reserved slots or groups. The
-//! `gameplay_database` share is parsed but not used (no gameplay database is ported).
+//! ports read and write the same bans, mutes, whitelist, reserved slots or groups.
+//! The `gameplay_database` share is used for the round-start SCP ticket file.
 
 use std::path::{Path, PathBuf};
 
@@ -133,6 +133,14 @@ impl Sharing {
             paths.reserved_slots_dir = Some(dir.clone());
         }
         paths
+    }
+
+    /// ScpTicketsLoader lives in the optional gameplay database share.
+    pub fn scp_tickets_file(&self, per_port: &Path) -> PathBuf {
+        self.paths[6]
+            .as_deref()
+            .unwrap_or(per_port)
+            .join("ScpTickets.txt")
     }
 
     /// The [`GroupSharing`] for `PermissionsHandler::load_with`.

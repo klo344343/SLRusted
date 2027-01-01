@@ -1,7 +1,9 @@
 //! Round start SCP selection: `ScpPlayerPicker` (who becomes an SCP, by tickets) and
 //! `ScpSpawner` (which SCPs, by spawn chance, and who gets which, by preference).
 //!
-//! Tickets live in memory for the server's lifetime (`ScpTicketsLoader` keeps them in a file).
+mod tickets;
+
+use std::path::PathBuf;
 
 use std::collections::HashMap;
 
@@ -16,7 +18,7 @@ pub const SPAWNABLE_SCPS: [i8; 8] = [
 ];
 
 /// `ScpPlayerPicker.DefaultTickets` / `HumanTicketBonus`.
-const DEFAULT_TICKETS: i64 = 10;
+use tickets::{DEFAULT_TICKETS, Ledger};
 const HUMAN_TICKET_BONUS: i64 = 2;
 
 /// A player's `ScpSpawnPreferences.SpawnPreferences`.
@@ -88,7 +90,8 @@ pub struct Candidate<'a> {
 
 #[derive(Default)]
 pub struct ScpSpawner {
-    tickets: HashMap<String, i64>,
+    tickets: Ledger,
+    ticket_warning: Option<String>,
     /// Whether the SCP-953 disguise registry and role data loaded (`Session::set_scp953`).
     /// Without them the role must never be picked: it would spawn without its abilities.
     scp953_available: bool,
@@ -99,14 +102,19 @@ impl ScpSpawner {
         self.scp953_available = available;
     }
 
+    pub fn set_tickets_file(&mut self, file: Option<PathBuf>) {
+        self.tickets.set_file(file);
+    }
+
+    pub fn take_ticket_warning(&mut self) -> Option<String> {
+        self.ticket_warning.take()
+    }
+
     fn tickets(&self, c: &Candidate) -> i64 {
         if c.preferences.is_some_and(|p| p.opt_out) {
             return 0;
         }
-        self.tickets
-            .get(c.user_id)
-            .copied()
-            .unwrap_or(DEFAULT_TICKETS)
+        self.tickets.count(c.user_id)
     }
 
     /// `ScpSpawner.NextScp`.
@@ -163,7 +171,20 @@ impl ScpSpawner {
             let next = self.next_scp(&enqueued, active_holiday, rng);
             enqueued.push(next);
         }
-        let mut chosen = self.choose_players(candidates, target, rng);
+        let now = chrono::Utc::now().timestamp();
+        let can_save = match self.tickets.begin(now) {
+            Ok(()) => true,
+            Err(err) => {
+                self.ticket_warning =
+                    Some(format!("SCP tickets: could not read ScpTickets.txt: {err}"));
+                false
+            }
+        };
+        let mut chosen = self.choose_players(candidates, target, now, rng);
+        if can_save && let Err(err) = self.tickets.save() {
+            self.ticket_warning =
+                Some(format!("SCP tickets: could not save ScpTickets.txt: {err}"));
+        }
         let mut result = Vec::new();
         while !enqueued.is_empty() {
             let scp = enqueued.remove(0);
@@ -208,6 +229,7 @@ impl ScpSpawner {
         &mut self,
         candidates: &[Candidate],
         target: usize,
+        now: i64,
         rng: &mut impl Rng,
     ) -> Vec<usize> {
         let mut chosen = Vec::new();
@@ -245,13 +267,12 @@ impl ScpSpawner {
         for c in candidates {
             if !c.preferences.is_some_and(|p| p.opt_out) {
                 let t = self.tickets(c);
-                self.tickets
-                    .insert(c.user_id.to_owned(), t + HUMAN_TICKET_BONUS);
+                self.tickets.set(c.user_id, t + HUMAN_TICKET_BONUS, now);
             }
         }
         for &i in &chosen {
             self.tickets
-                .insert(candidates[i].user_id.to_owned(), DEFAULT_TICKETS);
+                .set(candidates[i].user_id, DEFAULT_TICKETS, now);
         }
         chosen
     }
@@ -293,8 +314,14 @@ mod tests {
         assert!([0, 3, 5, 16].contains(&scp), "{scp}");
         // The other player gained tickets; the SCP went back to 10.
         let other = candidates[1 - who].user_id;
-        assert_eq!(spawner.tickets[other], DEFAULT_TICKETS + HUMAN_TICKET_BONUS);
-        assert_eq!(spawner.tickets[candidates[who].user_id], DEFAULT_TICKETS);
+        assert_eq!(
+            spawner.tickets.count(other),
+            DEFAULT_TICKETS + HUMAN_TICKET_BONUS
+        );
+        assert_eq!(
+            spawner.tickets.count(candidates[who].user_id),
+            DEFAULT_TICKETS
+        );
     }
 
     #[test]
