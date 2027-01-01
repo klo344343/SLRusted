@@ -3,7 +3,7 @@
 //! `WindupSyncModule`, `CycleSyncModule`, `BacktrackerModule`, `DrawAndInspectorModule`).
 //!
 //! The cycle controller runs Standby → WindingUp → WoundUpSustain → Firing → WindingDown.
-//! Primary fire winds up in 3 s and beams 400 damage/s at 6 m; charge fire winds up in 7 s,
+//! Primary fire winds up in 3 s and beams 400 damage/s at 7 m; charge fire winds up in 7 s,
 //! sustains (exploding after 8 s) and beams 1000 damage/s at 10 m, forcing doors open.
 //! A broken HID fires a 30° cone at 4 m. Energy drains per phase; the overcharge explosion
 //! breaks the weapon, damages the owner and flickers the room lights.
@@ -78,9 +78,9 @@ pub const PRIMARY: ModeParams = ModeParams {
     drain_wind_up: 0.0,
     drain_sustain: 0.0,
     drain_firing: 0.04,
-    firing_range: 6.0,
+    firing_range: 7.0,
     damage_per_sec: 400.0,
-    thickness: 0.2,
+    thickness: 0.55,
 };
 
 /// `ChargeFireModeModule`.
@@ -106,6 +106,15 @@ pub const BROKEN: ModeParams = ModeParams {
     damage_per_sec: 400.0,
     thickness: 0.0,
 };
+
+#[cfg(test)]
+#[test]
+fn primary_mode_uses_pb2_beam_range_and_thickness() {
+    let params = mode_params(mode::PRIMARY_FIRE);
+    assert_eq!(params.firing_range, 7.0);
+    assert_eq!(params.thickness, 0.55);
+    assert_eq!(params.damage_per_sec, 400.0);
+}
 
 pub fn mode_params(mode: u8) -> ModeParams {
     match mode {
