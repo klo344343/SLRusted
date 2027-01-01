@@ -727,6 +727,17 @@ impl Scp939 {
         bounds.closest_point(claimed)
     }
 
+    /// Optional local QA of an ordinary original-client lunge. No account or
+    /// connection identifiers, raw message bytes, or authorization information.
+    fn trace_lunge(&self, reason: &str, me: &Me, target: Option<Vec3>) {
+        if std::env::var_os("SLRUSTED_SCP939_LUNGE_TRACE").is_some_and(|value| value == "1") {
+            eprintln!(
+                "scp939 lunge QA: {reason}, state={}, grounded={}, owner={:?}, target={target:?}",
+                self.lunge_state, me.grounded, me.position
+            );
+        }
+    }
+
     /// `Scp939LungeAbility.ServerProcessCmd`.
     #[allow(clippy::too_many_arguments)]
     fn on_lunge(
@@ -745,15 +756,18 @@ impl Scp939 {
         // A stock hit command is the result of a motor-triggered jump, not the
         // start of one. Keep the existing motor/grounded readiness as authority.
         if self.lunge_state != lunge_state::TRIGGERED {
+            self.trace_lunge("not-in-flight", me, None);
             return Ok(());
         }
         if id == 0 {
             return Ok(());
         }
         let Some(target) = targets.iter().find(|t| t.player_id == id) else {
+            self.trace_lunge("target-unavailable", me, None);
             return Ok(());
         };
         if !target.fpc || !is_enemy_of_scps(target.team) {
+            self.trace_lunge("target-ineligible", me, Some(target.position));
             return Ok(());
         }
         // FpcBacktracker(target, claimed) and FpcBacktracker(owner, target position).
@@ -766,6 +780,7 @@ impl Scp939 {
             || v[1] > p.overall_tolerance
             || v[1] < -p.bottom_tolerance
         {
+            self.trace_lunge("contact-not-confirmed", me, Some(target.position));
             return Ok(());
         }
         let claimed_owner = ctx.waypoints.world(&position);
@@ -773,6 +788,15 @@ impl Scp939 {
         let blocked = ctx
             .collisions
             .is_some_and(|c| c.world.linecast(owner_position, target_position, c.attack));
+        self.trace_lunge(
+            if blocked {
+                "contact-obstructed"
+            } else {
+                "contact-confirmed"
+            },
+            me,
+            Some(target.position),
+        );
         let mut hit = false;
         let mut hitmarker = 0.0f32;
         if !blocked {
