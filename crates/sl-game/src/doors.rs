@@ -1493,37 +1493,31 @@ impl Doors {
         let key = (net_id, component);
         if let Some(sub_doors) = self.checkpoints.get(&key).map(|c| c.sub_doors.clone()) {
             let mut any_damaged = false;
-            let mut min_remaining = f32::MAX;
-            for sub in sub_doors {
-                match self.apply_damage_leaf(world, (net_id, sub), damage, damage_type) {
-                    DoorDamageResult::Ignored => {}
-                    DoorDamageResult::Damaged { remaining } => {
-                        any_damaged = true;
-                        min_remaining = min_remaining.min(remaining);
-                    }
-                    DoorDamageResult::Destroyed => {
-                        any_damaged = true;
-                        min_remaining = 0.0;
-                    }
-                }
+            for &sub in &sub_doors {
+                any_damaged |= self.apply_damage_leaf(world, (net_id, sub), damage, damage_type)
+                    != DoorDamageResult::Ignored;
             }
             if !any_damaged {
                 return DoorDamageResult::Ignored;
             }
-            let all_destroyed = self.checkpoints[&key]
-                .sub_doors
+            if sub_doors
                 .iter()
-                .all(|&sub| self.destroyed(world, (net_id, sub)));
-            return if all_destroyed {
-                DoorDamageResult::Destroyed
-            } else {
-                DoorDamageResult::Damaged {
-                    remaining: if min_remaining == f32::MAX {
-                        0.0
-                    } else {
-                        min_remaining
-                    },
-                }
+                .all(|&sub| self.destroyed(world, (net_id, sub)))
+            {
+                return DoorDamageResult::Destroyed;
+            }
+            // CheckpointDoor.RemainingHealth averages every damageable child, not just
+            // the doors hit by this damage source. Destroyed leaves retain overkill.
+            let (total, count) = sub_doors
+                .into_iter()
+                .filter_map(|sub| {
+                    let child = (net_id, sub);
+                    let max = self.doors.get(&child)?.max_health?;
+                    Some(self.remaining_health.get(&child).copied().unwrap_or(max))
+                })
+                .fold((0.0, 0), |(sum, count), hp| (sum + hp, count + 1));
+            return DoorDamageResult::Damaged {
+                remaining: total / count as f32,
             };
         }
         self.apply_damage_leaf(world, key, damage, damage_type)
@@ -1558,7 +1552,7 @@ impl Doors {
                 .remaining_health
                 .entry(key)
                 .or_insert_with(|| max_health);
-            *hp = (*hp - damage).max(0.0);
+            *hp -= damage;
             *hp
         };
         let peer = self.mirrors.get(&key).copied();
@@ -3991,6 +3985,48 @@ mod tests {
         let mut doors = Doors::new(schema);
         doors.add(id, &template, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
         (doors, world, id, (id, 0))
+    }
+
+    #[test]
+    fn checkpoint_damage_uses_mean_including_destroyed_and_ignored_leaves() {
+        let mut template = test_template();
+        let mut left = template.behaviours[0].clone();
+        let mut right = left.clone();
+        let root = template.behaviours[0].door.as_mut().unwrap();
+        root.max_health = None;
+        root.damageable = false;
+        root.sub_doors = vec!["Left".into(), "Right".into()];
+        left.path = "Door/Left".into();
+        right.path = "Door/Right".into();
+        let right_data = right.door.as_mut().unwrap();
+        right_data.max_health = Some(80.0);
+        right_data.ignored_damage_sources = u32::from(damage_type::GRENADE);
+        template.behaviours.extend([left, right]);
+        let mut world = World::new();
+        let mut server = MirrorServer::new(ServerConfig::default());
+        let id = world.spawn(
+            &mut server,
+            crate::objects::instantiate(&template),
+            None,
+            0.0,
+        );
+        let mut doors = Doors::new(test_schema());
+        doors.add(id, &template, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+
+        assert_eq!(
+            doors.apply_damage(&mut world, id, 0, 40.0, damage_type::GRENADE),
+            DoorDamageResult::Damaged { remaining: 70.0 }
+        );
+        assert_eq!(
+            doors.apply_damage(&mut world, id, 0, 70.0, damage_type::WEAPON),
+            DoorDamageResult::Damaged { remaining: 0.0 }
+        );
+        assert!(doors.destroyed(&world, (id, 1)));
+        assert!(!doors.destroyed(&world, (id, 2)));
+        assert_eq!(
+            doors.apply_damage(&mut world, id, 0, 10.0, damage_type::WEAPON),
+            DoorDamageResult::Destroyed
+        );
     }
 
     /// Direct replacement of the whole `SyncVars` value: no generated setter, no dirty bit.
