@@ -1012,6 +1012,10 @@ fn claw_damages_and_kills() {
 }
 
 fn lunge_floor(f: &mut Fixture) -> f32 {
+    lunge_floor_with_secondary_wall(f, false)
+}
+
+fn lunge_floor_with_secondary_wall(f: &mut Fixture, secondary_wall: bool) -> f32 {
     let path = std::env::var_os("SLRUSTED_TEST_DATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data"))
@@ -1036,6 +1040,15 @@ fn lunge_floor(f: &mut Fixture) -> f32 {
             .unwrap(),
         ],
     );
+    if secondary_wall {
+        colliders.prefabs.get_mut("test:lunge-floor").unwrap().push(
+            serde_json::from_value(serde_json::json!({
+                "layer": layer, "matrix": [1,0,0,0,0,1,0,0,0,0,1,0], "path": "secondary_wall",
+                "shape": "box", "center": [0.8, 1.5, 0.6], "size": [0.1, 3.0, 2.0]
+            }))
+            .unwrap(),
+        );
+    }
     let mut builder = sl_physics::data::WorldBuilder::new(&colliders);
     assert!(
         builder
@@ -1237,7 +1250,10 @@ fn same_scp939_repeats_focus_takeoff_landing_and_release_at_three_cadences() {
         SyncData {
             movement_state: state::WALKING,
             position: Some(f.session.waypoints.relative(start)),
-            rotation: Some((((yaw / 360.0_f32) * 65535.0).round_ties_even() as u16, 32768)),
+            rotation: Some((
+                ((yaw / 360.0_f32) * 65535.0).round_ties_even() as u16,
+                32768,
+            )),
             custom: false,
         }
         .write(&mut look);
@@ -1492,6 +1508,104 @@ fn focus_enables_the_lunge_against_normal_and_dummy() {
                 .iter()
                 .any(|a| a.as_slice() == [sl_game::scp939::lunge_state::LAND_HIT])
         );
+    }
+}
+
+#[test]
+#[ignore = "requires exact extracted role/world/schema fixture"]
+fn lunge_obstructed_secondary_ends_sweep_after_primary_without_final_hitmarker() {
+    use sl_game::scp939::lunge_state::LAND_HIT;
+    for secondary_wall in [false, true] {
+        let mut f = fixture().expect("strict SCP-939 fixture");
+        for conn in [3, 4] {
+            f.server.on_connected(conn, 0.6);
+            f.players
+                .on_add_player(&mut f.world, &mut f.server, conn, 0.6)
+                .unwrap()
+                .unwrap();
+            f.session.on_player_added(conn);
+            f.ready.push((conn, format!("ID_Offline_{conn}")));
+            f.session.set_role(
+                conn,
+                role::CLASS_D,
+                &f.players,
+                &mut f.world,
+                &mut f.server,
+                0.7,
+                &mut f.rng,
+            );
+        }
+        let y = lunge_floor_with_secondary_wall(&mut f, secondary_wall);
+        let target_y = sl_game::spawnpoints::base_role(&f.roles, i32::from(role::CLASS_D))
+            .unwrap()
+            .movement
+            .as_ref()
+            .unwrap()
+            .height
+            * 0.5;
+        // Primary in the open approach lane. A side player is occluded by the
+        // thin wall; the next player in stable session order is unobstructed.
+        for (conn, position) in [
+            (2, [0.0, target_y, 0.5]),
+            (3, [1.5, target_y, 0.6]),
+            (4, [0.0, target_y, 1.5]),
+        ] {
+            assert!(f.session.teleport(conn, position, &mut f.server, 0.8));
+            assert!(
+                f.session
+                    .set_max_health(conn, 300.0, &f.players, &mut f.server, 0.8)
+            );
+            assert!(
+                f.session
+                    .set_health(conn, 300.0, &f.players, &mut f.server, 0.8)
+            );
+        }
+        let now = focus_jump(&mut f, y);
+        assert!(!f.session.fpc_state(1).unwrap().grounded);
+        let _ = f.messages(now);
+        let mut payload = NetworkWriter::new();
+        f.session
+            .waypoints
+            .relative(f.session.role(1).unwrap().position)
+            .write(&mut payload);
+        write_player_id(&mut payload, f.players.get(2).unwrap().player_id);
+        f.session
+            .waypoints
+            .relative(f.session.role(2).unwrap().position)
+            .write(&mut payload);
+        f.command(1, f.params.lunge, payload.as_bytes(), now + 0.001);
+        // Both profiles must retain the ordinary primary damage.
+        assert_eq!(f.session.health(2).unwrap().health, 180.0);
+        // The obstructed variant returns before later secondary and final RPC.
+        let secondary_health = if secondary_wall { 300.0 } else { 270.0 };
+        assert_eq!(f.session.health(3).unwrap().health, secondary_health);
+        assert_eq!(f.session.health(4).unwrap().health, secondary_health);
+        let mut marker = Vec::new();
+        let mut land_hit = 0;
+        // Drain the independent network batch without fabricating a gameplay state.
+        for frame in 1..=4 {
+            let t = now + f64::from(frame) * 0.05;
+            for (conn, bytes) in f.messages(t) {
+                if conn != 1 {
+                    continue;
+                }
+                let (id, body) = unpack(&bytes).unwrap();
+                if id == message_id(sl_game::damage::HITMARKER) {
+                    marker.push(body[0]);
+                }
+                if id == message_id(SUBROUTINE_MESSAGE) {
+                    let m = SubroutineMessage::read(&mut NetworkReader::new(body)).unwrap();
+                    if m.index == f.params.lunge
+                        && m.role == role::SCP_939
+                        && m.payload == [LAND_HIT]
+                    {
+                        land_hit += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(marker, if secondary_wall { vec![] } else { vec![100] });
+        assert_eq!(land_hit, if secondary_wall { 0 } else { 1 });
     }
 }
 

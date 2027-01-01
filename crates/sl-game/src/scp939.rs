@@ -836,7 +836,10 @@ impl Scp939 {
                 .collisions
                 .is_some_and(|c| c.world.linecast(t.position, owner_position, c.attack));
             if blocked {
-                continue;
+                // Vanilla ServerProcessCmd exits the whole secondary sweep here.
+                // Earlier damage remains queued, but no later secondary, final
+                // hitmarker or LandHit is produced by this aborted sweep.
+                return Ok(());
             }
             out.push(Action::Damage {
                 target: t.conn,
