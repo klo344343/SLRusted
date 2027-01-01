@@ -6,6 +6,7 @@
 
 use mirror_proto::{NetworkReader, ReadError};
 
+pub mod arrival;
 use crate::roles::role;
 use crate::spawnpoints::{HumanRoleData, base_role};
 

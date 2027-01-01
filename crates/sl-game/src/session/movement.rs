@@ -2108,13 +2108,18 @@ impl Session {
         }
         let mut capsule_position = position;
         capsule_position[1] -= capsule_center;
-        let pit_contacts =
+        let mut pit_contacts =
             self.physics
                 .as_ref()
                 .zip(player_mask)
                 .map_or_else(Vec::new, |(physics, mask)| {
                     physics.pit_killer_contacts(capsule_position, radius, capsule_height, mask)
                 });
+        // The CI arrival car's trigger follows the authored server-owned path; never
+        // bake it into the static world or use untrusted client role-frame poses here.
+        if self.chaos_car_arrival_touches(capsule_position, radius, capsule_height, now) {
+            pit_contacts.push(crate::chaoscar::arrival::CONTACT);
+        }
         if self.update_pit_death(
             conn,
             pit_contacts,

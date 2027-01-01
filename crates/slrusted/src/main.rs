@@ -2056,6 +2056,10 @@ fn build_round(
     session.set_rooms(
         sl_game::zones::Rooms::new(&facility).with_nested_room_tp_anchors(&facility, mapgen),
     );
+    match sl_game::chaoscar::arrival::Data::load(&config.world.data.join("world/chaoscar-arrival.json")) {
+        Ok(data) => session.set_chaos_car_arrival(data),
+        Err(error) => log(format!("CI arrival motion unavailable ({error}): re-run tools/asset-extract/chaoscar_arrival.py")),
+    }
     // The connector transforms the SCP-106 pocket exit finder (and SCP-330's black candy) use.
     session.set_connectors(&facility);
     // The holiday NetworkBehaviours (SCP-956 pinata, SCP-559 cake): only when the server owner
