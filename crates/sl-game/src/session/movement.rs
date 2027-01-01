@@ -390,6 +390,30 @@ struct MotorSolveOutput {
     move_direction: Vec3,
 }
 
+/// The exact native blocked stationary SCP-939 jump has yVelocity=0. A zero
+/// CharacterController.Move clears isGrounded without moving. It is not a
+/// landing or a real jump; the next ordinary collision solve restores support
+/// only if there actually is support. Never apply this to a moving command.
+fn stationary_scp939_blocked_jump(input: MotorSolveInput, solved: &mut MotorSolveOutput) {
+    if input.vertical.grounded
+        && input.vertical.wants_jump
+        && input.jump_speed == 0.0
+        && matches!(solved.follow, Follow::Moved(_))
+        && solved.move_direction[0] == 0.0
+        && solved.move_direction[2] == 0.0
+        && solved.position[0] == input.start[0]
+        && solved.position[2] == input.start[2]
+    {
+        solved.position = input.start;
+        solved.vertical.grounded = false;
+        solved.vertical.wants_jump = false;
+        solved.vertical.velocity = 0.0;
+        solved.landed = None;
+        solved.jumped = false;
+        solved.move_direction = [0.0; 3];
+    }
+}
+
 fn matching_motor_result(
     expected_owner: QueryOwner,
     expected_stamp: BatchStamp,
@@ -1340,6 +1364,7 @@ impl Session {
             .get(&conn)
             .is_some_and(|s| s.during_animation(now));
         let mut scp939_jump = None;
+        let mut scp939_blocked_jump = false;
         if role == crate::roles::role::SCP_939 {
             let wants_grounded_jump = self
                 .motors
@@ -1372,6 +1397,8 @@ impl Session {
                     .is_some_and(|state| state.focus_state > 0.0 || state.cloud_target)
             {
                 scp939_jump = Some(0.0);
+                // ProcessJump sends the request with yVelocity=0 only while its multiplier is positive.
+                scp939_blocked_jump = effect_jump > 0.0;
             }
         }
         // `Scp953Motor.UpdateGrounded`: jump input (or the shoot request) at full
@@ -1413,6 +1440,11 @@ impl Session {
             .scp939_params
             .as_ref()
             .and_then(|p| self.scp939.get(&conn).map(|s| (p, s)));
+        let scp939_floating_clamp = if role == crate::roles::role::SCP_939 {
+            scp939_speed.and_then(|(p, state)| state.full_focus_floating_clamp(p))
+        } else {
+            None
+        };
         // `RagdollAbilityBase.LockMovement`: resurrecting locks SCP-049 in place, consuming
         // locks SCP-049-2 (`FpcMotor.DesiredMove`'s movementLocked branch).
         let grappled_locked = self
@@ -1775,6 +1807,16 @@ impl Session {
             } else {
                 [u32::MAX; 16]
             };
+            // Stock full-focus non-lunging floating update applies this before gravity.
+            // Do not synthesize support: the ordinary collision step decides grounding.
+            if recent_target.is_none()
+                && !lock_grace
+                && !strangle_locked
+                && !motor.vertical.grounded
+                && let Some(clamp) = scp939_floating_clamp
+            {
+                motor.vertical.velocity = motor.vertical.velocity.min(clamp);
+            }
             let input = MotorSolveInput {
                 position_epoch: motor.position_epoch,
                 player_incarnation: prepared_solve
@@ -1809,7 +1851,7 @@ impl Session {
                         input,
                     )
             });
-            let solved = if let Some((_, _, _, result)) = cached {
+            let mut solved = if let Some((_, _, _, result)) = cached {
                 *accepted_sweeps += 1;
                 result
             } else {
@@ -1823,6 +1865,9 @@ impl Session {
                     }
                 })
             };
+            if scp939_blocked_jump && recent_target.is_none() && !lock_grace && !strangle_locked {
+                stationary_scp939_blocked_jump(input, &mut solved);
+            }
             if solved.follow == Follow::Rejected {
                 if trace && let (Some(target), Some(received)) = (target, motor.received) {
                     let dx = target[0] - start[0];
@@ -2752,6 +2797,57 @@ mod tests {
         )
     }
 
+    #[test]
+    fn stationary_scp939_zero_move_only_changes_suppressed_stationary_jump() {
+        use sl_physics::{Layers, PhysicsWorld};
+        let layers = || Layers { names: vec!["Player".into()], collision_matrix: vec![1] };
+        let floor = PhysicsWorld::new(layers(), vec![], vec![flat_surface_fixture()]);
+        let mut vertical = Vertical::default();
+        vertical.grounded = true;
+        vertical.wants_jump = true;
+        let start = [0.0, 0.9975, 0.0];
+        let input = MotorSolveInput {
+            position_epoch: 0, player_incarnation: None, start, target: Some(start),
+            capsule: Capsule { radius: 0.36, height: 1.875, step_offset: 0.22, skin_width: 0.06 },
+            center: 0.0, max_speed: 0.598, jump_speed: 0.0, slope_limit: 45.0,
+            gravity: DEFAULT_GRAVITY, dt: 1.0 / 60.0, vertical, mask: 1, ground_mask: 1,
+            excluded_instances: [u32::MAX; 16],
+        };
+        let mut stationary = solve_motor(&floor, input, |_| {});
+        assert!(stationary.vertical.grounded);
+        stationary_scp939_blocked_jump(input, &mut stationary);
+        assert_eq!(stationary.position, start);
+        assert!(!stationary.vertical.grounded && !stationary.vertical.wants_jump);
+        assert_eq!(stationary.vertical.velocity, 0.0);
+        assert!(!stationary.jumped && stationary.landed.is_none());
+
+        let mut moving = input;
+        moving.target = Some([0.08, start[1], 0.0]);
+        let mut horizontal = solve_motor(&floor, moving, |_| {});
+        let expected = horizontal;
+        assert!(expected.vertical.grounded && expected.position[0] > start[0]);
+        stationary_scp939_blocked_jump(moving, &mut horizontal);
+        assert_eq!(horizontal, expected);
+
+        let mut real_jump = input;
+        real_jump.jump_speed = 6.2;
+        let mut launched = solve_motor(&floor, real_jump, |_| {});
+        let expected = launched;
+        assert!(expected.jumped && expected.position[1] > start[1]);
+        stationary_scp939_blocked_jump(real_jump, &mut launched);
+        assert_eq!(launched, expected);
+
+        // The helper must never invent support. Ordinary floating motion resumes on the
+        // next frame if no supporting collider exists, including after the full-focus clamp.
+        let empty = PhysicsWorld::new(layers(), vec![], vec![]);
+        let mut unsupported = solve_motor(&empty, input, |_| {});
+        stationary_scp939_blocked_jump(input, &mut unsupported);
+        let mut next = input;
+        next.vertical = unsupported.vertical;
+        next.vertical.velocity = -6.195652;
+        let falling = solve_motor(&empty, next, |_| {});
+        assert!(!falling.vertical.grounded && falling.position[1] < start[1]);
+    }
     #[test]
     fn grounded_walk_keeps_progress_along_rotated_and_segmented_room_walls() {
         use sl_physics::{Layers, PhysicsWorld, Shape, TriangleMesh, math::Affine};

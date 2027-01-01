@@ -510,6 +510,18 @@ impl Scp939 {
         Some((speed, self.lunge_rpc(p)))
     }
 
+    /// `Scp939Motor.UpdateFloating`: full focus outside a triggered lunge clamps the
+    /// existing vertical velocity downward using the authored captured-pitch jump speed.
+    pub(crate) fn full_focus_floating_clamp(&self, p: &Scp939Params) -> Option<f32> {
+        if self.focus_state != 1.0 || self.lunge_state == lunge_state::TRIGGERED {
+            return None;
+        }
+        let speed = sl_mapgen::curve::AnimationCurve::new(&p.jump_speed_over_pitch)
+            .ok()?
+            .evaluate(self.lunge_pitch);
+        (speed.is_finite() && speed > 0.0).then_some(-speed)
+    }
+
     /// `Scp939Motor.Speed`: the focus slows, the lunge overrides, the cloud hold slows.
     pub fn speed(&self, p: &Scp939Params, base_speed: f32, now: f64) -> f32 {
         if self.lunge_state == lunge_state::TRIGGERED {
