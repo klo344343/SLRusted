@@ -119,6 +119,7 @@ impl Session {
         if !self.deadman.activate(allowed) {
             return false;
         }
+        let primary_spawns = self.waves.primary_spawns();
         let mut gains = Vec::new();
         for (&conn, state) in &self.roles {
             if already_started {
@@ -131,7 +132,7 @@ impl Session {
             }
             if let Some(health) = self.health.get_mut(&conn) {
                 let before = health.health;
-                health.health = activation_heal(health.health, health.max_health);
+                health.health = activation_heal(health.health, health.max_health, primary_spawns);
                 gains.push((conn, before, health.health));
                 self.pending_stats.push(conn);
             }
@@ -169,8 +170,9 @@ fn is_healthbar_scp(role_id: i8) -> bool {
     is_scp(role_id) && !matches!(role_id, role::SCP_049_2 | role::SCP_079)
 }
 
-fn activation_heal(current: f32, max: f32) -> f32 {
-    let threshold = max * 0.3;
+fn activation_heal(current: f32, max: f32, primary_spawns: u32) -> f32 {
+    // DeadmanSwitch.OnActivationHeal uses completed limited non-mini waves, not tickets.
+    let threshold = max * (0.075 * primary_spawns as f32);
     if current >= threshold {
         (current + 250.0).min(max)
     } else {
@@ -191,8 +193,32 @@ mod tests {
 
     #[test]
     fn activation_heal_preserves_the_native_below_threshold_overheal() {
-        assert_eq!(activation_heal(100.0, 1000.0), 550.0);
-        assert_eq!(activation_heal(900.0, 1000.0), 1000.0);
+        assert_eq!(activation_heal(100.0, 1000.0, 4), 550.0);
+        assert_eq!(activation_heal(900.0, 1000.0, 4), 1000.0);
+        assert_eq!(activation_heal(40.0, 100.0, 8), 310.0);
+    }
+
+    #[test]
+    fn deadman_heal_uses_completed_primary_wave_count_not_tokens_or_minis() {
+        use crate::respawn::{Wave, Waves};
+
+        let mut waves = Waves::default();
+        assert_eq!(
+            activation_heal(100.0, 1000.0, waves.primary_spawns()),
+            350.0
+        );
+        waves.complete_spawn(Wave::Ntf, 2);
+        waves.complete_spawn(Wave::NtfMini, 3);
+        waves.complete_spawn(Wave::Chaos, 0);
+        assert_eq!(waves.primary_spawns(), 2);
+        assert_eq!(
+            activation_heal(100.0, 1000.0, waves.primary_spawns()),
+            400.0
+        );
+        assert_eq!(
+            activation_heal(200.0, 1000.0, waves.primary_spawns()),
+            450.0
+        );
     }
 
     #[test]
