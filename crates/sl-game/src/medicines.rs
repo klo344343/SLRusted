@@ -181,6 +181,20 @@ impl Medicines {
             _ => Ok(None),
         }
     }
+    /// `Consumable.OnRemoved` clears the current use without cancelling regeneration
+    /// already contributed by the item. The matching activated serial cannot become
+    /// a transferable pickup.
+    pub(crate) fn remove_activated_for_drop(&mut self, conn: ConnectionId, serial: u16) -> bool {
+        if self.active.get(&conn).is_some_and(|u| u.serial == serial && u.activated
+            && !crate::scp244::is_jar(u.item))
+        {
+            self.active.remove(&conn);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn reset(&mut self, conn: ConnectionId) -> Option<u16> {
         self.regens.retain(|r| r.conn != conn);
         self.active.remove(&conn).map(|u| u.serial)

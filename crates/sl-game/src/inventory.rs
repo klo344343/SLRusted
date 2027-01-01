@@ -1472,12 +1472,7 @@ impl Inventories {
     /// `ParticleDisruptor.AllowDropping` and `MicroHIDItem.AllowDropping` are unconditional
     /// overrides, so those items drop even while firing.
     pub fn allow_dropping(&self, serial: u16) -> bool {
-        if self.microhids.get(serial).is_some()
-            || self
-                .firearms
-                .get(serial)
-                .is_some_and(|f| f.item_type == item::PARTICLE_DISRUPTOR)
-        {
+        if self.unconditional_drop(serial) {
             return true;
         }
         if self.allow_holster(serial) {
@@ -1486,6 +1481,14 @@ impl Inventories {
         self.owner_of(serial)
             .and_then(|conn| self.current(conn))
             .is_none_or(|(current, _)| current != serial)
+    }
+
+    fn unconditional_drop(&self, serial: u16) -> bool {
+        self.microhids.get(serial).is_some()
+            || self
+                .firearms
+                .get(serial)
+                .is_some_and(|f| f.item_type == item::PARTICLE_DISRUPTOR)
     }
 
     /// `InteractionCoordinator.AnyBlocker` for a held marshmallow's `BlockedInteractions`. The
@@ -1526,7 +1529,7 @@ impl Inventories {
             return false;
         };
         !self.use_locks.contains_key(&serial)
-            && self.allow_holster(serial)
+            && (self.allow_holster(serial) || self.unconditional_drop(serial))
             && (category == category::ARMOR || self.is_supported_slot_item(item_type, category))
     }
 
@@ -1896,7 +1899,9 @@ impl Inventories {
                     let Some(&category) = self.data.categories.get(&t) else {
                         continue;
                     };
-                    if category == category::ARMOR {
+                    // Scp330Bag.CountsTowardsCategoryLimit is false. It still occupies
+                    // one inventory slot, but does not displace any SCP-category item.
+                    if category == category::ARMOR || t == item::SCP330 {
                         continue;
                     }
                     let count = counts.entry(category).or_default();
@@ -2869,7 +2874,12 @@ impl Inventories {
         now: f64,
         drop_reason: i32,
     ) -> Option<i32> {
-        if self.use_locks.contains_key(&serial) || !self.allow_holster(serial) {
+        // The two native AllowDropping overrides permit a pickup drop even when a
+        // normal item switch cannot holster the equipped weapon. Keep SCP-914's
+        // independent transformation guard and all usable-item locks intact.
+        let drop_override = drop_reason != item_event::DROP_SCP914
+            && self.unconditional_drop(serial);
+        if self.use_locks.contains_key(&serial) || (!drop_override && !self.allow_holster(serial)) {
             return None;
         }
         let p = self.players.get(&conn)?;
@@ -3187,6 +3197,9 @@ impl Inventories {
             && self.current(conn) == Some((serial, item_type))
             && data.is_empty()
         {
+            if ctx.item_primary_action_blocked || ctx.item_usage_blocked {
+                return Ok(());
+            }
             if self
                 .coin_flips
                 .get(&serial)
@@ -4343,6 +4356,91 @@ mod tests {
         ));
         assert!(!inv.pickup_serials.contains(&9));
         assert_eq!(inv.items(1), vec![(9, item::MEDKIT)]);
+    }
+
+    #[test]
+    fn ordinary_inventory_drop_allows_active_microhid_without_allowing_item_switch() {
+        let mut data = ItemData::default();
+        data.categories.insert(item::MICRO_HID, category::SPECIAL_WEAPON);
+        let mut inv = Inventories::new(data);
+        inv.players.insert(
+            1,
+            PlayerInventory {
+                items: vec![(7, item::MICRO_HID)],
+                current: 7,
+                ..Default::default()
+            },
+        );
+        let mut hid = crate::microhid::Instance::default();
+        hid.equipped = true;
+        hid.phase = crate::microhid::phase::WINDING_UP;
+        inv.microhids.instances.insert(7, hid);
+        let players = Players::test_roster(&[(1, 10)]);
+        let mut world = World::new();
+        let mut server = MirrorServer::new(sl_net::ServerConfig::default());
+
+        assert!(!inv.allow_holster(7));
+        assert!(inv.allow_dropping(7));
+        assert_eq!(
+            inv.release_item(1, 7, &players, &mut world, &mut server, 0.0, item_event::DROP_SCP914),
+            None
+        );
+        assert_eq!(
+            inv.release_item(1, 7, &players, &mut world, &mut server, 0.0, item_event::DROP_VOLUNTARY),
+            Some(item::MICRO_HID)
+        );
+        assert!(inv.items(1).is_empty());
+        assert_eq!(inv.current(1), None);
+        let dropped = inv.microhids.get(7).unwrap();
+        assert_eq!(dropped.phase, crate::microhid::phase::WINDING_DOWN);
+        assert!(!dropped.equipped);
+    }
+
+    #[test]
+    fn candy_bag_does_not_count_toward_category_overflow() {
+        let mut data = ItemData::default();
+        // PB2 item catalog category for the candy bag and other SCP items.
+        for item_type in [item::SCP330, item::SCP500, item::SCP268, item::SCP207] {
+            data.categories.insert(item_type, category::SCP_ITEM);
+        }
+        let mut inv = Inventories::new(data);
+        inv.players.insert(
+            1,
+            PlayerInventory {
+                items: vec![(1, item::SCP500), (2, item::SCP330), (3, item::SCP268)],
+                ..Default::default()
+            },
+        );
+        inv.dirty_capacity.insert(1);
+        assert!(inv.take_capacity_overflow()[0].1.is_empty());
+        inv.players.get_mut(&1).unwrap().items.push((4, item::SCP207));
+        inv.dirty_capacity.insert(1);
+        assert_eq!(inv.take_capacity_overflow()[0].1, [4]);
+    }
+
+    #[test]
+    fn coin_primary_action_and_usage_blocks_do_not_consume_flip_cooldown() {
+        let mut inv = Inventories::new(ItemData::default());
+        inv.players.insert(
+            1,
+            PlayerInventory {
+                items: vec![(7, item::COIN)],
+                current: 7,
+                ..Default::default()
+            },
+        );
+        let mut cmd = NetworkWriter::new();
+        crate::firearms::write_autosync(&mut cmd, 7, item::COIN, &[]);
+        for ctx in [
+            OwnerContext { item_primary_action_blocked: true, ..Default::default() },
+            OwnerContext { item_usage_blocked: true, ..Default::default() },
+        ] {
+            inv.on_autosync_with_context(1, cmd.as_bytes(), &ctx, 1.0).unwrap();
+            assert!(inv.take_outbox().is_empty());
+            assert!(!inv.coin_flips.contains_key(&7));
+        }
+        inv.on_autosync(1, cmd.as_bytes(), 1.1).unwrap();
+        assert_eq!(inv.take_outbox().len(), 1);
     }
 
     #[test]

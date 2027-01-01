@@ -85,7 +85,8 @@ impl Session {
             item_primary_action_blocked: self.scp3114_blocks_primary(conn)
                 || self.scp106.get(&conn).is_some_and(|s| s.stalk_active)
                 || self.scp953_grappled(conn)
-                || self.rappelling(conn),
+                || self.rappelling(conn)
+                || self.effects.scp956_target_affected(conn, self.simulation_now),
         }
     }
 
