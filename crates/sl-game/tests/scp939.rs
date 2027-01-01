@@ -1157,6 +1157,16 @@ fn focus_enables_the_lunge_against_normal_and_dummy() {
             assert!(f.session.on_fpc_from_client(1, follow.as_bytes()));
             now += 1.0 / 60.0;
             f.update(now);
+            let motion = f.session.fpc_state(1).unwrap();
+            let states = f.rpcs(1, f.params.lunge, now);
+            assert!(
+                states
+                    .iter()
+                    .all(|a| a.as_slice() == [sl_game::scp939::lunge_state::TRIGGERED]),
+                "lunge changed before contact: states={states:?}, grounded={}, pos={:?}",
+                motion.grounded,
+                f.session.role(1).unwrap().position
+            );
         }
         let pos = f.session.role(1).unwrap().position;
         assert!(pos[2] >= 1.1, "actual lunge travel: {pos:?}");
@@ -1170,14 +1180,23 @@ fn focus_enables_the_lunge_against_normal_and_dummy() {
             .waypoints
             .relative(target_position)
             .write(&mut payload);
+        let owner_state = f.session.fpc_state(1).unwrap();
+        let target_state = f.session.fpc_state(target).unwrap();
+        let owner_rel = f.session.waypoints.relative(pos);
+        let target_rel = f.session.waypoints.relative(target_position);
         f.command(1, f.params.lunge, payload.as_bytes(), now + 0.001);
+        let states = f.rpcs(1, f.params.lunge, now + 0.001);
         assert_eq!(
             f.session.role(target).unwrap().role,
             role::SPECTATOR,
-            "lunge: dummy={dummy}"
+            "lunge: dummy={dummy}, owner={pos:?}, target={target_position:?}, owner_grounded={}, target_grounded={}, owner_rel={owner_rel:?}, target_rel={target_rel:?}, tolerance={}, bottom={}, states={states:?}",
+            owner_state.grounded,
+            target_state.grounded,
+            f.params.overall_tolerance,
+            f.params.bottom_tolerance
         );
         assert!(
-            f.rpcs(1, f.params.lunge, now + 0.001)
+            states
                 .iter()
                 .any(|a| a.as_slice() == [sl_game::scp939::lunge_state::LAND_HIT])
         );
