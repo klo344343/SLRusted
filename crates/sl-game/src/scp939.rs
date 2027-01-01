@@ -500,6 +500,9 @@ impl Scp939 {
         self.lunge_pitch = pitch;
         self.lunge_was_airborne = false;
         self.lunge_state = lunge_state::TRIGGERED;
+        if Self::lunge_trace_enabled() {
+            eprintln!("scp939 lunge QA: motor-triggered, owner={position:?}");
+        }
         Some((speed, self.lunge_rpc(p)))
     }
 
@@ -729,8 +732,12 @@ impl Scp939 {
 
     /// Optional local QA of an ordinary original-client lunge. No account or
     /// connection identifiers, raw message bytes, or authorization information.
+    fn lunge_trace_enabled() -> bool {
+        std::env::var_os("SLRUSTED_SCP939_LUNGE_TRACE").is_some_and(|value| value == "1")
+    }
+
     fn trace_lunge(&self, reason: &str, me: &Me, target: Option<Vec3>) {
-        if std::env::var_os("SLRUSTED_SCP939_LUNGE_TRACE").is_some_and(|value| value == "1") {
+        if Self::lunge_trace_enabled() {
             eprintln!(
                 "scp939 lunge QA: {reason}, state={}, grounded={}, owner={:?}, target={target:?}",
                 self.lunge_state, me.grounded, me.position
@@ -1051,8 +1058,9 @@ impl Scp939 {
         }
         // Scp939LungeAbility.OnGrounded: the landing is a grounded transition,
         // not an already-grounded frame while the jump is being established.
-        if self.lunge_state == lunge_state::TRIGGERED && !me.grounded {
+        if self.lunge_state == lunge_state::TRIGGERED && !me.grounded && !self.lunge_was_airborne {
             self.lunge_was_airborne = true;
+            self.trace_lunge("airborne", me, None);
         }
         if self.lunge_state == lunge_state::TRIGGERED && self.lunge_was_airborne && me.grounded {
             let harsh = me.position[1] < self.lunge_trigger_pos[1] - p.harsh_landing_height;
@@ -1061,6 +1069,7 @@ impl Scp939 {
             } else {
                 lunge_state::LAND_REGULAR
             };
+            self.trace_lunge("landed", me, None);
             out.push(self.lunge_rpc(p));
         }
         // OnFocusStateChanged: the lunge resets when the focus drops.
