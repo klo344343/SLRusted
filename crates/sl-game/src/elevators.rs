@@ -589,6 +589,29 @@ pub(crate) struct ChamberFrame {
     pub destination: usize,
 }
 
+/// Authored live bounds and stop metadata for a Surface sequence chamber.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MiniwaveFrame {
+    pub group: i32,
+    pub phase: Sequence,
+    pub destination: usize,
+    pub reset_level: usize,
+    pub spawn_level: usize,
+    pub origin: Vec3,
+    pub rotation: [f32; 4],
+    pub extents: Vec3,
+    pub priority_position: Vec3,
+    pub padding: f32,
+    pub height_offset: f32,
+}
+
+impl MiniwaveFrame {
+    pub fn contains(self, point: Vec3) -> bool {
+        let local = rotate(crate::geometry::conjugate(self.rotation), crate::geometry::sub(point, self.origin));
+        (0..3).all(|i| local[i].abs() < self.extents[i])
+    }
+}
+
 impl Elevators {
     pub fn new(data: ElevatorData) -> Self {
         Self {
@@ -992,6 +1015,36 @@ impl Elevators {
             .iter()
             .find(|c| c.group == group)
             .map(|c| c.next_level())
+    }
+
+    pub(crate) fn miniwave_frame(&self, group: i32) -> Option<MiniwaveFrame> {
+        let c = self.chambers.iter().find(|c| c.group == group && c.data.chamber_kind == MINIWAVE)?;
+        let reset_level = c.data.reset_destination_level?;
+        let spawn_level = c.data.spawnpoint_destination_level?;
+        let padding = c.data.spawnpoint_padding?;
+        let height_offset = c.data.spawnpoint_height_offset?;
+        if reset_level == spawn_level || !padding.is_finite() || padding <= 0.0 || !height_offset.is_finite() {
+            return None;
+        }
+        c.doors.get(reset_level)?;
+        c.doors.get(spawn_level)?;
+        let extents = c.bounds_size.map(|size| size * 0.5);
+        if extents.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+            return None;
+        }
+        Some(MiniwaveFrame {
+            group,
+            phase: c.sequence,
+            destination: c.destination,
+            reset_level,
+            spawn_level,
+            origin: add(c.position, rotate(c.rotation, c.data.bounds_center)),
+            rotation: c.rotation,
+            extents,
+            priority_position: c.doors.last()?.target,
+            padding,
+            height_offset,
+        })
     }
 
     /// The group's floor doors: (net id, stop position).

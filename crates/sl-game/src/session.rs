@@ -316,6 +316,7 @@ mod marshmallow;
 mod metal_gate;
 mod microhid;
 mod movement;
+mod miniwave;
 mod objectives;
 mod outlines;
 pub(crate) use outlines::AdminOutline;
@@ -966,6 +967,8 @@ pub struct Session {
     /// Health of living players.
     pub(crate) health: HashMap<ConnectionId, Health>,
     pub(crate) elevators: Elevators,
+    miniwave_sequences: HashMap<i32, miniwave::ActiveSequence>,
+    miniwave_force_reset_hold_reported: bool,
     pub(crate) lockers: Lockers,
     locker_waypoints: std::collections::BTreeMap<(u32, usize), ActiveLockerWaypoint>,
     locker_waypoint_ids: HashMap<(u32, usize), u8>,
@@ -1247,6 +1250,8 @@ impl Session {
             door_targets: HashMap::new(),
             health: HashMap::new(),
             elevators: Elevators::default(),
+            miniwave_sequences: HashMap::new(),
+            miniwave_force_reset_hold_reported: false,
             decontamination: None,
             decontamination_events: Vec::new(),
             decontamination_check: 0.0,
@@ -2396,6 +2401,8 @@ impl Session {
 
     /// Enables elevators (their chambers are spawned already).
     pub fn set_elevators(&mut self, elevators: Elevators) {
+        self.miniwave_sequences.clear();
+        self.miniwave_force_reset_hold_reported = false;
         self.elevators = elevators;
     }
 
@@ -7003,7 +7010,7 @@ impl Session {
         server: &mut MirrorServer,
         ready_clients: &[(ConnectionId, String)],
         now: f64,
-        _owner_doors: Option<&mut Doors>,
+        mut owner_doors: Option<&mut Doors>,
     ) -> Vec<Log> {
         if self.summary.as_ref().is_some_and(|s| !s.end.playing()) {
             return Vec::new();
@@ -7033,7 +7040,7 @@ impl Session {
                 Scenario::CuffedClassD => (Wave::Ntf, -10.0),
                 Scenario::CuffedScientist => (Wave::Chaos, -20.0),
             };
-            let committed = self.change_role_inner(
+            let committed = self.change_role_inner_with_doors(
                 conn,
                 role,
                 players,
@@ -7045,6 +7052,7 @@ impl Session {
                 crate::roles::spawn_flags::ALL,
                 "escape",
                 "scenario",
+                owner_doors.as_deref_mut(),
                 |_, accepted, _, server| {
                     if accepted == role {
                         server.send_packed(conn, &scenario.message(alive_time), RELIABLE, now);
@@ -7296,7 +7304,7 @@ impl Session {
         server: &mut MirrorServer,
         ready_clients: &[(ConnectionId, String)],
         now: f64,
-        _owner_doors: Option<&mut Doors>,
+        mut owner_doors: Option<&mut Doors>,
     ) -> usize {
         let mut rng = rand::thread_rng();
         let mut ranked: Vec<_> = ready_clients
@@ -7339,17 +7347,20 @@ impl Session {
         let flags = wave.spawn_flags(self.ntf_ropes_deployed(now));
         let mut committed = 0;
         for ((conn, _), role) in ranked.into_iter().zip(wave.roles(count)) {
-            if !self.set_role_with_flags_and_context(
+            if !self.change_role_inner_with_doors(
                 conn,
                 role,
-                flags,
                 players,
                 world,
                 server,
                 now,
                 &mut rng,
+                false,
+                flags,
                 "wave",
                 wave.as_str(),
+                owner_doors.as_deref_mut(),
+                |_, _, _, _| {},
             ) {
                 continue;
             }
@@ -7475,6 +7486,7 @@ impl Session {
         );
         let log = match event {
             Some(respawn::Event::Trigger(wave)) => {
+                self.invalidate_miniwave_sequences(wave);
                 if wave == Wave::Chaos {
                     self.start_chaos_car_arrival(now);
                 }
@@ -8238,6 +8250,9 @@ impl Session {
             }
         }
         logs.extend(self.update_round_end(world, server, now));
+        if let Some(owner_doors) = doors.owner() {
+            self.update_miniwave_sequences(players, world, owner_doors, server, now);
+        }
         logs.extend(self.update_waves(players, world, server, ready_clients, now, doors.owner()));
         self.tick_chaos_car_arrival(now);
         logs.extend(self.update_deadman(players, world, server, now, simulation_dt));
@@ -8696,6 +8711,27 @@ impl Session {
         reason: &'static str,
         before_commit: impl FnOnce(&mut Self, i8, &mut World, &mut MirrorServer),
     ) -> bool {
+        self.change_role_inner_with_doors(conn, r, players, world, server, now, rng,
+            keep_escaped_items, spawn_flags, source, reason, None, before_commit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn change_role_inner_with_doors(
+        &mut self,
+        conn: ConnectionId,
+        r: i8,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+        rng: &mut impl Rng,
+        keep_escaped_items: bool,
+        spawn_flags: u8,
+        source: &'static str,
+        reason: &'static str,
+        owner_doors: Option<&mut Doors>,
+        before_commit: impl FnOnce(&mut Self, i8, &mut World, &mut MirrorServer),
+    ) -> bool {
         let requested = r;
         let trace_note = std::mem::replace(&mut self.trace_note, "none");
         let previous = self.role(conn).unwrap_or_default();
@@ -8897,7 +8933,24 @@ impl Session {
             } else {
                 None
             };
+        let conditional_spawn = if use_spawnpoint && ntf_spawn.is_none() {
+            let code = if source == "escape" {
+                Some(crate::roles::change_reason::ESCAPED)
+            } else if source == "wave" && self.active_wave.is_some_and(Wave::is_mini) {
+                Some(crate::roles::change_reason::RESPAWN_MINIWAVE)
+            } else {
+                None
+            };
+            code.zip(owner_doors).and_then(|(code, doors)| {
+                self.conditional_elevator_spawn(conn, r, code, players, world, doors, server, now, rng)
+            })
+        } else {
+            None
+        };
         if let Some((position, _)) = ntf_spawn {
+            state.position = position;
+            state.yaw = 0.0;
+        } else if let Some(position) = conditional_spawn {
             state.position = position;
             state.yaw = 0.0;
         } else if use_spawnpoint
