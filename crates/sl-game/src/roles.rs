@@ -509,7 +509,7 @@ pub fn write_role_pack(
 /// Default `team_respawn_queue`.
 pub const DEFAULT_TEAM_QUEUE: &str = "4034134031441404134041434414";
 /// `ScpSpawner.MaxSpawnableScps`: the ISpawnableScp roles.
-const MAX_SPAWNABLE_SCPS: usize = 7;
+const MAX_SPAWNABLE_SCPS: usize = crate::scp_spawner::SPAWNABLE_SCPS.len();
 
 /// `HumanSpawner.RoleHistory`: the last five round start roles of a user.
 #[derive(Default)]
@@ -760,6 +760,42 @@ mod tests {
         let mut humans: Vec<i8> = three.roles[1..].iter().map(|(_, r)| *r).collect();
         humans.sort();
         assert_eq!(humans, vec![role::CLASS_D, role::SCIENTIST]);
+    }
+
+    #[test]
+    fn pb2_scp_overflow_starts_at_the_eighth_catalog_role() {
+        let players: Vec<_> = (0..10).map(|id| (format!("user{id}"), None)).collect();
+        let mut assigner = RoleAssigner::default();
+        assigner.set_scp953_available(true);
+        let mut rng = rand::thread_rng();
+        let before = assigner.assign(
+            &players[..7],
+            "0000000004",
+            false,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(before.scp_slots, 7);
+        assert!(!before.scps_overflowing);
+        let capped = assigner.assign(
+            &players,
+            "0000000004",
+            false,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(capped.scp_slots, 8);
+        assert!(capped.scps_overflowing);
+        assert_eq!(capped.scp_shield_overflow_bonus, 3.0_f32 * 0.05);
+        let allowed = assigner.assign(
+            &players,
+            "0000000004",
+            true,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(allowed.scp_slots, 9);
+        assert!(!allowed.scps_overflowing);
     }
 
     #[test]
