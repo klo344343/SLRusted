@@ -5731,7 +5731,7 @@ impl Session {
     }
 
     /// `Scp1576SpectatorWarningHandler.SendMessage`: the warning is only for clients whose
-    /// current role is `SpectatorRole`, not for the headset owner or other living players.
+    /// current role derives from `SpectatorRole`, including Overwatch.
     fn send_spectator_warning(&self, is_stop: bool, server: &mut MirrorServer, now: f64) {
         let message = crate::scp1576::spectator_warning_message(is_stop);
         for &conn in &self.order {
@@ -5740,7 +5740,7 @@ impl Session {
                 && self
                     .roles
                     .get(&conn)
-                    .is_some_and(|r| r.role == role::SPECTATOR)
+                    .is_some_and(|r| matches!(r.role, role::SPECTATOR | role::OVERWATCH))
             {
                 server.send_packed(conn, &message, RELIABLE, now);
             }
@@ -11885,6 +11885,43 @@ mod view_yaw_tests {
             self.session
                 .drain_pending_events(&mut self.server, &self.players);
             assert_eq!(std::mem::take(&mut *self.phases.lock().unwrap()), phases);
+        }
+    }
+
+    #[test]
+    fn scp1576_warnings_reach_ready_spectators_and_overwatch_only() {
+        let mut session = test_session();
+        let mut server = MirrorServer::new(sl_net::ServerConfig::default());
+        for (conn, role, ready) in [
+            (1, role::SPECTATOR, true),
+            (2, role::OVERWATCH, true),
+            (3, role::CLASS_D, true),
+            (4, role::OVERWATCH, false),
+            (5, role::FILMMAKER, true),
+        ] {
+            session.on_player_added(conn);
+            session.roles.get_mut(&conn).unwrap().role = role;
+            server.on_connected(conn, 0.0);
+            if ready {
+                server.set_ready(conn);
+            }
+        }
+        let warning_id = mirror_proto::message_id(crate::scp1576::WARNING);
+        for (now, is_stop) in [(1.0, false), (2.0, true)] {
+            session.send_spectator_warning(is_stop, &mut server, now);
+            server.flush(now);
+            let mut recipients = Vec::new();
+            while let Some(tx) = server.poll_transmit() {
+                for message in mirror_proto::unbatch(&tx.data).unwrap().1 {
+                    let (id, payload) = mirror_proto::unpack(message).unwrap();
+                    if id == warning_id {
+                        assert_eq!(payload, [u8::from(is_stop)]);
+                        recipients.push(tx.conn);
+                    }
+                }
+            }
+            recipients.sort_unstable();
+            assert_eq!(recipients, [1, 2]);
         }
     }
 
