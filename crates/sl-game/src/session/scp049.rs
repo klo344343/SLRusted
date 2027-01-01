@@ -142,6 +142,14 @@ impl Session {
             .map_or_default(|r| CorpseFlags {
                 dead_zombie: r.dead_zombie,
                 consumed: r.consumed,
+                scp3114_conflict: self
+                    .ragdolls
+                    .info(net_id)
+                    .is_some_and(|info| info.handler.is_skin_steal())
+                    || self.scp3114.values().any(|s| {
+                        s.pending_disguise_ref().is_some_and(|(id, _)| id == net_id)
+                            || (!s.skeleton_idle() && s.identity_ragdoll() == Some(net_id))
+                    }),
             })
     }
 
