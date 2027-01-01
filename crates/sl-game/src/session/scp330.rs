@@ -1687,13 +1687,16 @@ mod tests {
         assert!(session.set_role_with_flags(
             1,
             role::CLASS_D,
-            0,
+            crate::roles::spawn_flags::ASSIGN_INVENTORY,
             &players,
             &mut world,
             &mut server,
             0.0,
             &mut rng,
         ));
+        // A stock role spawn assigns its loadout and establishes the inventory owner.
+        // Otherwise this synthetic session has no inventory and cannot take candy.
+        assert!(session.inventories().unwrap().candy_room(1) > 0);
         for now in [0.2, 0.4] {
             session.interact_candy_bowl(1, bowl_id, 1, &players, &mut world, &mut server, now);
         }
@@ -1702,7 +1705,7 @@ mod tests {
         assert!(session.set_role_with_flags(
             1,
             role::SPECTATOR,
-            0,
+            crate::roles::spawn_flags::ASSIGN_INVENTORY,
             &players,
             &mut world,
             &mut server,
@@ -1713,7 +1716,7 @@ mod tests {
         assert!(session.set_role_with_flags(
             1,
             role::CLASS_D,
-            0,
+            crate::roles::spawn_flags::ASSIGN_INVENTORY,
             &players,
             &mut world,
             &mut server,
