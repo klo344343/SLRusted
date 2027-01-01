@@ -20,6 +20,7 @@ SCRIPT_EFFECTS = "PlayerEffectsController"
 SCRIPT_COLLIDER = "Interactables.InteractableCollider"
 SCRIPT_ELEVATOR_PANEL = "Interactables.Interobjects.ElevatorPanel"
 SCRIPT_EVENT_OPENER = "Interactables.Interobjects.DoorUtils.DoorEventOpenerExtension"
+SCRIPT_DOOR_CRUSHER = "Interactables.Interobjects.DoorUtils.DoorCrusherExtension"
 SCRIPT_DECONTAMINATION = "LightContainmentZoneDecontamination.DecontaminationController"
 ALARM_SYNC = "MapGeneration.Decoration.EnvironmentalAlarmSync"
 ALARM_COMPONENT = "MapGeneration.Decoration.EnvironmentalAlarm"
@@ -111,6 +112,41 @@ def _alarm_trigger_settings(ex, go):
         return {}
     return {marker: True for script, marker in ALARM_TRIGGERS.items()
             if scripts.count(script) == 1}
+
+
+def _door_crusher_settings(ex, door, go):
+    """Project the enabled PB2 crusher's exact same-object trigger and bound door."""
+    import math
+
+    members = [c.component.deref() for c in go.m_Component]
+    extensions = [
+        c for c in members
+        if c.type.name == "MonoBehaviour" and c.get_raw_data()[12] == 1
+        and ex.script_name(c) == SCRIPT_DOOR_CRUSHER
+    ]
+    if len(extensions) != 1:
+        return None
+    extension = extensions[0]
+    tree = ex.typetree(extension, SCRIPT_DOOR_CRUSHER)
+    if tree is None or not all((tree.get(key) or {}).get("m_PathID") for key in ("TargetDoor", "DeathCollider")):
+        return None
+    target = ex.pptr(extension, tree["TargetDoor"]).deref()
+    collider = ex.pptr(extension, tree["DeathCollider"]).deref()
+    same = lambda a, b: a.assets_file is b.assets_file and a.path_id == b.path_id
+    if not same(door, target) or collider.type.name != "BoxCollider" or not any(same(collider, c) for c in members):
+        return None
+    box = collider.read_typetree()
+    if not box.get("m_IsTrigger"):
+        return None
+    center = [box["m_Center"][axis] for axis in "xyz"]
+    size = [box["m_Size"][axis] for axis in "xyz"]
+    minimum, maximum, damage = (tree[name] for name in (
+        "MinCrushThreshold", "MaxCrushThreshold", "ScpCrushDamage"))
+    if (not all(math.isfinite(v) for v in [*center, *size, minimum, maximum, damage])
+            or not 0 <= minimum < maximum <= 1 or damage < 0 or any(v <= 0 for v in size)):
+        return None
+    return {"center": center, "size": size, "min": minimum, "max": maximum,
+            "damage": damage, "ignore_scps": bool(tree["IgnoreScps"])}
 
 
 def _open_on_prying(tree, script: str, path: str) -> bool:
@@ -327,6 +363,10 @@ def _behaviours(ex, info: Behaviours, root_go) -> list[dict]:
                     }
                     if anim is not None:
                         entry["door"]["animation"] = anim
+                    if path == root_go.m_Name:
+                        crusher = _door_crusher_settings(ex, reader, go)
+                        if crusher is not None:
+                            entry["settings"]["crusher"] = crusher
                     sequence = tree.get("<SequenceCtrl>k__BackingField")
                     if isinstance(sequence, dict):
                         # CheckpointDoor: its sequence timings and sub doors (by object name).

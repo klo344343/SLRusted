@@ -16,6 +16,7 @@ use sl_proto::{ObjectTemplate, Schema};
 use crate::geometry::Vec3;
 
 // The roller evaluator is not yet connected to live collision ownership.
+pub(crate) mod crusher;
 mod emergency;
 #[cfg(test)]
 mod roller;
@@ -766,6 +767,7 @@ pub struct Doors {
     colliders: HashMap<u32, Vec<Collider>>,
     templates: HashMap<u32, ObjectTemplate>,
     releases: HashMap<u32, emergency::Release>,
+    crushers: BTreeMap<(u32, usize), crusher::DoorCrusher>,
     checkpoints: HashMap<(u32, usize), Checkpoint>,
     hash: u16,
     /// How many animation visits `update` has performed. Diagnostic for the idle regression test.
@@ -1074,6 +1076,7 @@ impl Doors {
             colliders: HashMap::new(),
             templates: HashMap::new(),
             releases: HashMap::new(),
+            crushers: BTreeMap::new(),
             checkpoints: HashMap::new(),
             hash: function_hash(CMD_SERVER_INTERACT),
             door_update_steps: 0,
@@ -1349,6 +1352,7 @@ impl Doors {
                     roller_timing,
                 },
             );
+            self.register_crusher((net_id, i), b, world_position, world_rotation, t.local_scale);
             if !d.sub_doors.is_empty() {
                 let prefix = format!("{}/", b.path);
                 let sub_doors = d
@@ -4026,6 +4030,83 @@ mod tests {
         assert_eq!(
             doors.apply_damage(&mut world, id, 0, 10.0, damage_type::WEAPON),
             DoorDamageResult::Destroyed
+        );
+    }
+
+    #[test]
+    fn authored_door_crusher_only_hits_new_contacts_in_its_closing_window() {
+        use crate::roles::role;
+        let mut template = roller_template(false);
+        template.behaviours[0].settings.insert(
+            "crusher".into(),
+            serde_json::json!({
+                "min": 0.035, "max": 0.3, "damage": 200.0, "ignore_scps": false,
+                "center": [0.0, 1.5, 0.0], "size": [1.0, 3.0, 0.36]
+            }),
+        );
+        let mut world = World::new();
+        let mut server = MirrorServer::new(ServerConfig::default());
+        let id = world.spawn(
+            &mut server,
+            crate::objects::instantiate(&template),
+            None,
+            0.0,
+        );
+        let mut doors = Doors::new(test_schema());
+        doors.add(
+            id,
+            &template,
+            [4.0, 0.0, 0.0],
+            crate::geometry::yaw_rotation(90.0),
+        );
+        let key = (id, 0);
+        let player = |conn, role, center| crusher::PlayerCapsule {
+            conn,
+            role,
+            center,
+            life: 1,
+            radius: 0.25,
+            height: 1.5,
+        };
+        let mut players = [
+            player(1, role::CLASS_D, [4.0, 1.1, 0.4]),
+            player(2, role::SCP_173, [4.0, 1.1, 0.0]),
+            player(3, role::SCP_106, [4.0, 1.1, 0.0]),
+            player(4, role::CLASS_D, [4.5, 1.1, 0.0]),
+        ];
+
+        assert!(doors.has_crushers());
+        for boundary in [0.035, 0.3] {
+            doors.doors.get_mut(&key).unwrap().progress = boundary;
+            assert!(doors.crusher_entries(&world, &players).is_empty());
+        }
+        let leaf = doors.doors.get_mut(&key).unwrap();
+        leaf.progress = 0.15;
+        leaf.target = true;
+        assert!(doors.crusher_entries(&world, &players).is_empty());
+        let leaf = doors.doors.get_mut(&key).unwrap();
+        leaf.target = false;
+        leaf.is_being_pried = true;
+        assert!(doors.crusher_entries(&world, &players).is_empty());
+        doors.doors.get_mut(&key).unwrap().is_being_pried = false;
+        assert_eq!(
+            doors.crusher_entries(&world, &players),
+            vec![(1, crate::damage::KILL), (2, 200.0)]
+        );
+        assert!(doors.crusher_entries(&world, &players).is_empty());
+
+        // The reused connection's new life can enter even if it starts in the same box.
+        players[0].life += 1;
+        assert_eq!(
+            doors.crusher_entries(&world, &players),
+            vec![(1, crate::damage::KILL)]
+        );
+        doors.doors.get_mut(&key).unwrap().progress = 0.0;
+        assert!(doors.crusher_entries(&world, &players).is_empty());
+        doors.doors.get_mut(&key).unwrap().progress = 0.15;
+        assert_eq!(
+            doors.crusher_entries(&world, &players),
+            vec![(1, crate::damage::KILL), (2, 200.0)]
         );
     }
 
