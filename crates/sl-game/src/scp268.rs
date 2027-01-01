@@ -77,6 +77,10 @@ pub struct Scp268 {
 }
 
 impl Scp268 {
+    pub(crate) fn is_using_serial(&self, conn: ConnectionId, serial: u16) -> bool {
+        self.uses.get(&conn).is_some_and(|usage| usage.serial == serial)
+    }
+
     pub fn configure(&mut self, use_time: f64, cancel_time: f64) {
         self.use_time = use_time;
         self.cancel_time = cancel_time;

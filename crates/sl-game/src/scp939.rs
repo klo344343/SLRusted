@@ -317,6 +317,7 @@ pub enum Action {
 #[derive(Clone, Debug)]
 pub struct Scp939 {
     pub(crate) mimicry: crate::scp939_mimicry::Mimicry,
+    pub(crate) hearing_footsteps: HashMap<ConnectionId, f64>,
     /// `Scp939ClawAbility` (`ScpAttackAbilityBase`).
     claw_cooldown: AbilityCooldown,
     claw_triggered: bool,
@@ -434,6 +435,7 @@ impl Scp939 {
     pub fn spawn(now: f64) -> Self {
         Self {
             mimicry: Default::default(),
+            hearing_footsteps: HashMap::new(),
             claw_cooldown: AbilityCooldown::default(),
             claw_triggered: false,
             claw_result: attack_result::NONE,

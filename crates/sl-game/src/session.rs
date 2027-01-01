@@ -785,6 +785,7 @@ pub struct Session {
     /// SCP-939's prefab data, when roles.json has it; without it SCP-939 has no abilities.
     scp939_params: Option<crate::scp939::Scp939Params>,
     scp939: HashMap<ConnectionId, crate::scp939::Scp939>,
+    scp939_last_seen: HashMap<ConnectionId, f64>,
     /// The Amnestic Cloud Hazard prefab and the spawned cloud objects by owner.
     scp939_cloud_template: Option<ObjectTemplate>,
     scp939_cloud_ids: HashMap<ConnectionId, u32>,
@@ -1125,6 +1126,7 @@ impl Session {
             scp1509_save_at: HashMap::new(),
             scp939_params: None,
             scp939: HashMap::new(),
+            scp939_last_seen: HashMap::new(),
             scp939_cloud_template: None,
             scp939_cloud_ids: HashMap::new(),
             detached_scp939_clouds: Vec::new(),
@@ -6389,7 +6391,9 @@ impl Session {
         self.scp953_queue_gone_disconnect(conn, net_id);
         self.scp953.remove(&conn);
         self.detach_scp939_cloud(conn);
+        self.scp939_last_seen.remove(&conn);
         for state in self.scp939.values_mut() {
+            state.hearing_footsteps.remove(&conn);
             state.mimicry.forget(conn);
             if let Some(cloud) = &mut state.cloud {
                 cloud.forget_player(conn);
@@ -8130,12 +8134,16 @@ impl Session {
         }));
         let submerged = self.scp106_hidden_pairs(players, now);
         let mut hidden = std::mem::take(&mut self.runtime.hidden_targets);
+        let mut last_seen = std::mem::take(&mut self.scp939_last_seen);
         self.hidden_targets(
             ready_clients,
             &self.runtime.position_targets,
             &submerged,
             &mut hidden,
+            &mut last_seen,
+            now,
         );
+        self.scp939_last_seen = last_seen;
         let targets = &self.runtime.position_targets;
         let row = |ordinal: usize| &hidden[ordinal * targets.len()..][..targets.len()];
         if let Some(preparation) = preparation.filter(|executor| {
@@ -8260,6 +8268,7 @@ impl Session {
         self.scp3114_initial_ragdolls_done = false;
         // `Scp3114History.SpawnObject` clears the static list on a new round.
         self.scp3114_history = Default::default();
+        self.scp939_last_seen.clear();
         self.flamingo_spawner = scp1507::FlamingoSpawner::default();
         self.start_decontamination(world, now);
         self.waves.begin(now);
