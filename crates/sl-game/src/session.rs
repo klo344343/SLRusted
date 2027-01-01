@@ -2393,6 +2393,29 @@ impl Session {
             .set_destination(&schema, world, group, level, allow_queueing);
     }
 
+    /// Owner-side atomic reset. This requires mutable map doors rather than
+    /// deferring their SyncVars until after the role-spawn transaction.
+    pub fn force_reset_miniwave_elevator(
+        &mut self,
+        group: i32,
+        world: &mut World,
+        doors: &mut Doors,
+        server: &mut MirrorServer,
+        now: f64,
+    ) -> bool {
+        if let Some(dynamics) = self.physics.as_mut().and_then(PhysicsWorld::dynamics_mut) {
+            self.searches.sync_bodies(dynamics, world, &self.waypoints);
+        }
+        let frames: Vec<_> = self.elevators.chamber_frames().collect();
+        if !self.elevators.force_reset_miniwave(&self.schema, world, doors, &mut self.waypoints, server, group, now) {
+            return false;
+        }
+        self.move_elevator_passengers(&frames);
+        self.pose_chambers();
+        self.sync_door_physics(world, doors);
+        true
+    }
+
     /// `ElevatorChamber.DynamicAdminLock` setter (`ElevatorLockCommand`).
     pub fn set_elevator_dynamic_lock(
         &mut self,
