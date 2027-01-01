@@ -1155,6 +1155,233 @@ fn focus_reaches_lunge_readiness_on_every_owner_frame_cadence() {
     }
 }
 
+/// Repeated ordinary jumps on one uninterrupted role generation. The local
+/// client model uses the authored pitch curves and stock flat-floor gravity;
+/// it never reads the authoritative pose to steer itself during a flight.
+#[test]
+fn same_scp939_repeats_focus_takeoff_landing_and_release_at_three_cadences() {
+    use sl_game::scp939::lunge_state::{LAND_REGULAR, NONE, TRIGGERED};
+
+    let mut f = fixture().expect("admitted SCP-939 gameplay fixture");
+    let y = lunge_floor(&mut f);
+    assert!(f.session.teleport(1, [0.0, y, 0.0], &mut f.server, 0.8));
+    let target_y = sl_game::spawnpoints::base_role(&f.roles, i32::from(role::CLASS_D))
+        .unwrap()
+        .movement
+        .as_ref()
+        .unwrap()
+        .height
+        * 0.5;
+    assert!(
+        f.session
+            .teleport(2, [10.0, target_y, 0.0], &mut f.server, 0.9)
+    );
+    let mut now = 1.0;
+    f.update(now);
+    let _ = f.messages(now);
+    let life = f.players.get(1).unwrap().player_id;
+    let jump_speed = sl_mapgen::curve::AnimationCurve::new(&f.params.jump_speed_over_pitch)
+        .unwrap()
+        .evaluate(0.0);
+    let forward_speed = sl_mapgen::curve::AnimationCurve::new(&f.params.forward_speed_over_pitch)
+        .unwrap()
+        .evaluate(0.0);
+    let gravity = sl_game::motor::GRAVITY;
+    let override_id =
+        message_id("PlayerRoles.FirstPersonControl.NetworkMessages.FpcPositionOverrideMessage");
+
+    // Drain both game-state and ordinary movement-correction messages, instead
+    // of discarding all but the lunge RPC (which would hide a rollback).
+    fn collect(
+        f: &mut Fixture,
+        now: f64,
+        override_id: u16,
+        states: &mut Vec<u8>,
+        overrides: &mut usize,
+    ) {
+        let lunge_index = f.params.lunge;
+        let owner_id = f.players.get(1).unwrap().player_id;
+        for (conn, bytes) in f.messages(now) {
+            if conn != 1 {
+                continue;
+            }
+            let (id, body) = unpack(&bytes).unwrap();
+            if id == override_id {
+                *overrides += 1;
+            }
+            if id == message_id(SUBROUTINE_MESSAGE) {
+                let m = SubroutineMessage::read(&mut NetworkReader::new(body)).unwrap();
+                if m.target == owner_id && m.role == role::SCP_939 && m.index == lunge_index {
+                    assert_eq!(m.payload.len(), 1);
+                    states.push(m.payload[0]);
+                }
+            }
+        }
+    }
+
+    for (attempt, cadence) in [
+        vec![1.0 / 60.0],
+        vec![1.0 / 120.0],
+        vec![0.004, 0.012, 0.007, 0.021],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(f.players.get(1).unwrap().player_id, life);
+        assert_eq!(f.session.role(1).unwrap().role, role::SCP_939);
+        assert!(f.session.fpc_state(1).unwrap().grounded);
+        let start = f.session.role(1).unwrap().position;
+        let direction = if attempt % 2 == 0 { 1.0 } else { -1.0 };
+        let yaw = if direction > 0.0 { 0.0 } else { 180.0 };
+        let mut look = NetworkWriter::new();
+        SyncData {
+            movement_state: state::WALKING,
+            position: Some(f.session.waypoints.relative(start)),
+            rotation: Some((sl_game::roles::sync_horizontal(yaw), 32768)),
+            custom: false,
+        }
+        .write(&mut look);
+        assert!(f.session.on_fpc_from_client(1, look.as_bytes()));
+        let mut hold = NetworkWriter::new();
+        hold.write_bool(true);
+        f.command(1, f.params.focus_key, hold.as_bytes(), now);
+        let focus_end = now + 2.2;
+        let mut frame = 0;
+        let mut states = Vec::new();
+        let mut overrides = 0;
+        while now < focus_end {
+            now = (now + cadence[frame % cadence.len()]).min(focus_end);
+            frame += 1;
+            f.update(now);
+            collect(&mut f, now, override_id, &mut states, &mut overrides);
+        }
+        assert!(
+            states.is_empty(),
+            "attempt {attempt}: focus must not spontaneously start a lunge: {states:?}"
+        );
+        assert!(f.session.fpc_state(1).unwrap().grounded);
+        let launch_pos = f.session.role(1).unwrap().position;
+        let launch_time = now;
+        let mut client = launch_pos;
+        let mut vertical_velocity = jump_speed;
+        let mut client_grounded = false;
+        let mut server_landed_at = None;
+        let mut client_landed_at = None;
+        let mut peak = launch_pos[1];
+        let mut last_z = launch_pos[2];
+        let mut max_horizontal_error = 0.0_f32;
+        let mut max_vertical_error = 0.0_f32;
+        for flight_frame in 0..256 {
+            let dt = cadence[frame % cadence.len()];
+            frame += 1;
+            now += dt;
+            if !client_grounded {
+                client[2] += direction * forward_speed * dt as f32;
+                let half_g = 0.5 * gravity * dt as f32;
+                vertical_velocity -= half_g;
+                client[1] += vertical_velocity * dt as f32;
+                vertical_velocity -= half_g;
+                if client[1] <= launch_pos[1] && vertical_velocity < 0.0 {
+                    client[1] = launch_pos[1];
+                    client_grounded = true;
+                    client_landed_at = Some(now);
+                }
+            }
+            let mut input = NetworkWriter::new();
+            SyncData {
+                movement_state: state::WALKING,
+                position: Some(f.session.waypoints.relative(client)),
+                rotation: None,
+                custom: flight_frame == 0,
+            }
+            .write(&mut input);
+            assert!(f.session.on_fpc_from_client(1, input.as_bytes()));
+            f.update(now);
+            collect(&mut f, now, override_id, &mut states, &mut overrides);
+            let actual = f.session.role(1).unwrap().position;
+            let grounded = f.session.fpc_state(1).unwrap().grounded;
+            if flight_frame == 0 {
+                assert!(
+                    !grounded,
+                    "attempt {attempt}: grounded Space must launch immediately at {cadence:?}"
+                );
+            }
+            if grounded && server_landed_at.is_none() {
+                server_landed_at = Some(now);
+            }
+            peak = peak.max(actual[1]);
+            assert!(
+                (actual[2] - last_z) * direction >= -0.01,
+                "attempt {attempt}: forward motion rolled back {last_z} -> {}",
+                actual[2]
+            );
+            last_z = actual[2];
+            max_horizontal_error = max_horizontal_error.max((actual[2] - client[2]).abs());
+            max_vertical_error = max_vertical_error.max((actual[1] - client[1]).abs());
+            if grounded && client_grounded {
+                break;
+            }
+        }
+        let actual_land = server_landed_at.expect("server must physically land");
+        let client_land = client_landed_at.expect("local client flight must physically land");
+        assert!(
+            (actual_land - client_land).abs() <= 0.05,
+            "attempt {attempt}: landing phase server={actual_land:.4}, client={client_land:.4}"
+        );
+        assert!((actual_land - launch_time - 2.0 * f64::from(jump_speed / gravity)).abs() <= 0.05);
+        assert!(
+            peak > launch_pos[1] + 0.5,
+            "attempt {attempt}: actual airborne arc has no apex: {peak}"
+        );
+        assert!(
+            max_horizontal_error <= 0.05 && max_vertical_error <= 0.05,
+            "attempt {attempt}: flat flight deviation xz={max_horizontal_error:.4} y={max_vertical_error:.4}"
+        );
+        let landed_pos = f.session.role(1).unwrap().position;
+        assert!(
+            (landed_pos[2] - launch_pos[2]) * direction > 5.0,
+            "attempt {attempt}: lunge must move forward, not stand still"
+        );
+        assert!(f.session.fpc_state(1).unwrap().grounded);
+        let mut release = NetworkWriter::new();
+        release.write_bool(false);
+        f.command(1, f.params.focus_key, release.as_bytes(), now);
+        let normal_end = now + 2.3;
+        while now < normal_end {
+            now = (now + cadence[frame % cadence.len()]).min(normal_end);
+            frame += 1;
+            f.update(now);
+            collect(&mut f, now, override_id, &mut states, &mut overrides);
+            assert!(
+                f.session.fpc_state(1).unwrap().grounded,
+                "attempt {attempt}: unsolicited new takeoff"
+            );
+        }
+        assert_eq!(
+            states,
+            vec![TRIGGERED, LAND_REGULAR, NONE],
+            "attempt {attempt}: lunge lifecycle at {cadence:?}"
+        );
+        assert_eq!(
+            overrides, 0,
+            "attempt {attempt}: ordinary movement correction occurred"
+        );
+        let ended = f.session.role(1).unwrap().position;
+        assert!(
+            (ended[2] - landed_pos[2]).abs() <= 0.05,
+            "attempt {attempt}: rollback after landing"
+        );
+        eprintln!(
+            "repeat SCP939 attempt={attempt} cadence={cadence:?} flight={:.4}s peak={peak:.4} horizontal={max_horizontal_error:.4} vertical={max_vertical_error:.4} events={states:?} corrections={overrides}",
+            actual_land - launch_time
+        );
+    }
+    assert!(
+        f.session.role(1).unwrap().position[2] > 5.0,
+        "three alternating jumps should finish on the positive half of the same lane"
+    );
+}
+
 #[test]
 fn grounded_focus_jump_starts_lunge_before_following_fast_client_positions() {
     let Some(mut f) = fixture() else { return };
