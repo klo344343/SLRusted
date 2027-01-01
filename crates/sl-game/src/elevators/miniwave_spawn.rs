@@ -82,7 +82,7 @@ pub struct Candidate {
     pub group: i32,
     pub ownership: Ownership,
     pub ready: bool,
-    pub room: usize,
+    pub room: Option<usize>,
     pub position: Vec3,
 }
 
@@ -115,7 +115,7 @@ fn priority(candidate: Candidate, faction: i32, other_players: &[Occupant]) -> f
     let mut count = 0;
     for player in other_players
         .iter()
-        .filter(|player| player.faction != faction && player.room == Some(candidate.room))
+        .filter(|player| player.faction != faction && player.room.is_some() && player.room == candidate.room)
     {
         distance += crate::geometry::sqr_distance(player.position, candidate.position).sqrt();
         count += 1;
@@ -218,14 +218,14 @@ mod tests {
                 group: 10,
                 ownership: Default::default(),
                 ready: true,
-                room: 0,
+                room: Some(0),
                 position: [0.0; 3],
             },
             Candidate {
                 group: 11,
                 ownership: Default::default(),
                 ready: true,
-                room: 0,
+                room: Some(0),
                 position: [10.0, 0.0, 0.0],
             },
         ];
@@ -256,6 +256,24 @@ mod tests {
         candidates[0].ownership.reset();
         assert_eq!(candidates[0].ownership.started, 2.0);
     }
+    #[test]
+    fn absent_door_room_has_zero_priority_without_matching_roomless_players() {
+        let roomless = Candidate {
+            group: 14,
+            ownership: Default::default(),
+            ready: true,
+            room: None,
+            position: [0.0; 3],
+        };
+        let enemy = Occupant {
+            room: None,
+            faction: 2,
+            position: [10.0, 0.0, 0.0],
+        };
+        assert_eq!(priority(roomless, 1, &[enemy]), 0.0);
+        assert!(!choose(&[roomless], 1, &[enemy], &mut rand::thread_rng()).unwrap().force_reset);
+    }
+
     #[test]
     fn lifecycle_requires_acknowledged_owner_actions_and_resets_only_when_empty() {
         use super::super::Sequence::*;

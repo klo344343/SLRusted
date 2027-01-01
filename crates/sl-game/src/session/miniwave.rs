@@ -52,10 +52,12 @@ impl Session {
         let candidates: Vec<_> = frames
             .iter()
             .map(|frame| {
-                let room = self
-                    .rooms
-                    .room_at(frame.priority_position, self.physics.as_ref())?;
-                Some(Candidate {
+                // DoorVariant.RegisterRooms probes the four WorldDirections in
+                // this order. A null FirstOrDefault room is legal in vanilla.
+                let room = [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+                    .into_iter()
+                    .find_map(|offset| self.rooms.room_at(crate::geometry::add(frame.priority_position, offset), self.physics.as_ref()));
+                Candidate {
                     group: frame.group,
                     ownership: self
                         .miniwave_sequences
@@ -64,9 +66,9 @@ impl Session {
                     ready: frame.phase == Sequence::Ready && frame.destination == frame.reset_level,
                     room,
                     position: frame.priority_position,
-                })
+                }
             })
-            .collect::<Option<_>>()?;
+            .collect();
         let other_players: Vec<_> = self
             .roles
             .iter()

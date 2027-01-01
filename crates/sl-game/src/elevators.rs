@@ -312,6 +312,8 @@ fn panel_display_for(
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FloorDoor {
     net_id: u32,
+    /// The actual door transform, separate from the chamber stop.
+    position: Vec3,
     /// World positions of the chamber's stop and the shaft's ends, and the door's rotation.
     target: Vec3,
     top: Vec3,
@@ -653,6 +655,7 @@ impl Elevators {
             };
             let door = FloorDoor {
                 net_id,
+                position,
                 target: at(e.target_position),
                 top: at(e.top_position),
                 bottom: at(e.bottom_position),
@@ -1041,7 +1044,10 @@ impl Elevators {
             origin: add(c.position, rotate(c.rotation, c.data.bounds_center)),
             rotation: c.rotation,
             extents,
-            priority_position: c.doors.last()?.target,
+            // Native sequence handler chooses the highest actual door transform.
+            priority_position: c.doors.iter().reduce(|highest, door| {
+                if door.position[1] > highest.position[1] { door } else { highest }
+            })?.position,
             padding,
             height_offset,
         })
@@ -1582,6 +1588,7 @@ mod chamber_motion_tests {
     fn floor_door(y: f32, rotation: [f32; 4], local_scale: Vec3) -> FloorDoor {
         FloorDoor {
             net_id: 0,
+            position: [0.0, y, 0.0],
             target: [0.0, y, 0.0],
             top: [8.0, y + 8.0, 0.0],
             bottom: [-8.0, y - 8.0, 0.0],
