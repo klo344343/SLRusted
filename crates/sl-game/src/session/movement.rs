@@ -132,6 +132,10 @@ pub(crate) struct Motor {
     sent_stamina: u8,
     vertical: Vertical,
     frame_velocity: Vec3,
+    /// The jump controller entered a jump, not merely an ungrounded fall.
+    pub(super) jumping: bool,
+    /// Resolved `FirstPersonMovementModule.MaxMovementSpeed` for sensory ping tolerance.
+    pub(super) max_movement_speed: f32,
     /// `_fallDamageImmunity` was started at this time.
     immunity_since: f64,
     /// `_lastOverrideTime`, expressed as the shared planning `Cooldown`.
@@ -186,6 +190,8 @@ impl Motor {
             crouch: Crouch::default(),
             vertical: Vertical::default(),
             frame_velocity: [0.0; 3],
+            jumping: false,
+            max_movement_speed: 0.0,
             immunity_since: now,
             // FpcMotor constructs a running Stopwatch, so the first correction is also delayed.
             override_cooldown: Cooldown::from_last_use(OVERRIDE_COOLDOWN, now),
@@ -207,6 +213,7 @@ impl Motor {
         self.noclip_exit_anchor = None;
         self.position_epoch = self.position_epoch.wrapping_add(1);
         self.vertical.reset();
+        self.jumping = false;
         self.frame_velocity = [0.0; 3];
         self.footstep_phase = 0.0;
         self.flamingo_relocation = None;
@@ -377,6 +384,10 @@ struct MotorSolveOutput {
     position: Vec3,
     vertical: Vertical,
     landed: Option<f32>,
+    jumped: bool,
+    /// Intended velocity before sweep/clamp: `FpcMotor.MoveDirection` can still point
+    /// into a pane when the collider prevents actual displacement.
+    move_direction: Vec3,
 }
 
 fn matching_motor_result(
@@ -445,11 +456,14 @@ fn solve_motor(
     // it once so a later refactor cannot make the two passes disagree about the step height.
     let step = capsule.step_offset(rise, jump_speed);
     let walkable = slope_limit.to_radians().cos();
+    let mut move_direction = [0.0; 3];
     let followed = target.map_or(Follow::Moved(start), |target| {
         let limit = jump_speed.max(vertical.speed_for(rise));
         follow(start, target, max_speed, limit, dt, |from, mut to| {
             // FpcMotor.UpdatePosition projects DesiredMove on the support plane before
             // normalizing it. GetFrameMove then limits each horizontal axis to the claim.
+            let delta = [target[0] - from[0], 0.0, target[2] - from[2]];
+            move_direction = scale(normalized(delta), max_speed);
             if let Some(hit) = physics.sphere_cast(
                 from,
                 capsule.radius,
@@ -458,9 +472,10 @@ fn solve_motor(
                 ground_solid,
             ) && (hit.normal[0] != 0.0 || hit.normal[2] != 0.0)
             {
-                let delta = [target[0] - from[0], 0.0, target[2] - from[2]];
                 let projected = sub(delta, scale(hit.normal, dot(delta, hit.normal)));
-                let movement = scale(normalized(projected), max_speed * dt);
+                let projected = normalized(projected);
+                move_direction = scale(projected, max_speed);
+                let movement = scale(projected, max_speed * dt);
                 for axis in [0, 2] {
                     let remaining = delta[axis].abs();
                     to[axis] = from[axis] + movement[axis].clamp(-remaining, remaining);
@@ -602,11 +617,14 @@ fn solve_motor(
         },
     );
     position[1] = step.y + center;
+    move_direction[1] = vertical.velocity;
     MotorSolveOutput {
         follow: followed,
         position,
         vertical,
         landed: step.landed,
+        jumped: step.jumped,
+        move_direction,
     }
 }
 
@@ -1619,14 +1637,15 @@ impl Session {
         } else {
             f32::MAX
         };
+        motor.max_movement_speed = role_speed.min(
+            inv_speed_limit
+                .min(status_mobility.movement_speed_limit)
+                .min(scp953_limit),
+        );
         let max_horiz_speed = if lock_grace || strangle_locked {
             0.0
         } else {
-            role_speed.min(
-                inv_speed_limit
-                    .min(status_mobility.movement_speed_limit)
-                    .min(scp953_limit),
-            )
+            motor.max_movement_speed
         };
         let jump_speed = scp096_jump
             .or(scp939_jump)
@@ -1639,6 +1658,7 @@ impl Session {
         let mut position = start;
         let mut rejected = false;
         let mut landing = None;
+        let mut breakneck_direction = None;
         if noclip {
             // `FpcNoclip.UpdateNoclip`: the server's copy lerps straight to the received
             // position, with no collision and no gravity.
@@ -1667,6 +1687,7 @@ impl Session {
                 ];
             }
             motor.update_noclip(now);
+            motor.jumping = false;
         } else if let (Some(physics), Some(mask)) = (&self.physics, player_mask) {
             let capsule = Capsule {
                 radius,
@@ -1822,7 +1843,13 @@ impl Session {
                 }
             }
             position = solved.position;
+            if scp173.is_some_and(|(_, breakneck)| breakneck) {
+                breakneck_direction = Some(solved.move_direction);
+            }
             motor.vertical = solved.vertical;
+            if was_grounded || solved.jumped {
+                motor.jumping = solved.jumped;
+            }
             fpc.grounded = motor.vertical.grounded;
             landing = solved
                 .landed
@@ -2022,6 +2049,9 @@ impl Session {
                 );
             }
         }
+        if let Some(direction) = breakneck_direction {
+            self.scp173_breakneck_glass(conn, position, direction, stats.radius, world);
+        }
         if stamina_changed && let Some(target) = players.get(conn) {
             let stat = StatValues {
                 sync_id: STAMINA_SYNC_ID,
@@ -2090,6 +2120,58 @@ impl Session {
         }
     }
 
+    /// `Scp173MovementModule.UpdateGlassBreaking` after the ordinary motor move.
+    /// Only the first Glass-layer collider is tried; a child without a BreakableGlass
+    /// component must not be reinterpreted as a hit on its parent.
+    fn scp173_breakneck_glass(
+        &mut self,
+        owner: ConnectionId,
+        position: Vec3,
+        direction: Vec3,
+        radius: f32,
+        world: &mut World,
+    ) {
+        if direction == [0.0; 3] {
+            return;
+        }
+        let Some(physics) = self.physics.as_mut() else {
+            return;
+        };
+        let Some(glass) = physics.layers().index("Glass") else {
+            return;
+        };
+        let Some(hit) = physics.raycast(position, direction, radius + 0.3, 1u32 << glass) else {
+            return;
+        };
+        let Some(window) = self
+            .windows
+            .windows
+            .get(&hit.group)
+            .filter(|window| !window.broken)
+        else {
+            return;
+        };
+        let Some(collider) = physics.instance(hit.instance) else {
+            return;
+        };
+        let Some(component) = window.template.behaviours.get(window.component) else {
+            return;
+        };
+        if !super::pickup_glass::same_component_object(&collider.path, &component.path) {
+            return;
+        }
+        let health = window.health;
+        self.windows.apply_damage_by(
+            hit.group,
+            health,
+            true,
+            Some(owner),
+            &self.schema,
+            world,
+            Some(physics),
+        );
+    }
+
     /// `FirstPersonMovementModule.ServerOverrideRotation`: zeroes the victim's look angles
     /// (`TryOverrideRotation(Vector3.zero)`) and sends the `FpcRotationOverrideMessage`.
     pub(super) fn rotation_override(
@@ -2153,6 +2235,78 @@ fn write_fall_damage(
 mod tests {
     use super::*;
     use crate::motor::sweep;
+
+    #[test]
+    fn breakneck_glass_cast_respects_exact_object_and_scp_protection() {
+        use sl_physics::data::{ColliderFile, WorldBuilder};
+        use sl_proto::{BehaviourTemplate, ObjectTemplate};
+
+        let mut session = super::super::view_yaw_tests::test_session();
+        for (path, protected, distance, direction, expected) in [
+            ("Room/Pane", false, 0.55, [0.0, 0.0, 1.0], true),
+            ("Room/Pane/Child", false, 0.55, [0.0, 0.0, 1.0], false),
+            ("Room/Pane", true, 0.55, [0.0, 0.0, 1.0], false),
+            ("Room/Pane", false, 0.75, [0.0, 0.0, 1.0], false),
+            ("Room/Pane", false, 0.55, [0.0, 0.0, -1.0], false),
+            ("Room/Pane", false, 0.55, [0.0, 0.0, 0.0], false),
+        ] {
+            let mut world = World::new();
+            let mut server = MirrorServer::new(sl_net::ServerConfig::default());
+            let json = serde_json::json!({
+                "layers": ["Default", "Glass"],
+                "collision_matrix": [3, 3],
+                "meshes": [], "terrains": [],
+                "prefabs": { "room:glass": [{
+                    "layer": 1,
+                    "matrix": [1.0, 0.0, 0.0, 0.0,
+                               0.0, 1.0, 0.0, 0.0,
+                               0.0, 0.0, 1.0, 0.0],
+                    "path": path, "shape": "box", "center": [0.0, 0.0, 0.0],
+                    "size": [2.0, 2.0, 0.02]
+                }] }
+            });
+            let data: ColliderFile = serde_json::from_value(json).unwrap();
+            let rotation = [0.0, 0.0, 0.0, 1.0];
+            let position = [0.0, 0.0, distance];
+            let template = ObjectTemplate {
+                scene_id: 0,
+                asset_id: 1,
+                server_only: false,
+                object: "Pane".into(),
+                local_scale: [1.0; 3],
+                local_position: position,
+                local_rotation: rotation,
+                net_id_waypoint: false,
+                colliders: Vec::new(),
+                behaviours: vec![BehaviourTemplate {
+                    path: "Pane".into(),
+                    script: "MapGeneration.Spawnables.BreakableGlass".into(),
+                    enabled: true,
+                    state: Default::default(),
+                    custom_serialize: None,
+                    unset: Vec::new(),
+                    sync_vars: vec![("_isBroken".into(), "System.Boolean".into())],
+                    effects: Vec::new(),
+                    settings: [("_preventScpDamage".into(), protected.into())].into(),
+                    door: None,
+                    blast: None,
+                    elevator: None,
+                    airlock: None,
+                    decontamination: Vec::new(),
+                }],
+            };
+            let window = world.spawn(&mut server, crate::objects::instantiate(&template), None, 0.0);
+            session.windows = Default::default();
+            assert!(session.windows.add_from_template(window, &template, position, rotation));
+            let mut builder = WorldBuilder::new(&data);
+            assert!(builder.add_prefab("room:glass", position, rotation, 101, |_| window).unwrap());
+            session.set_physics(builder.build(), &world);
+
+            session.scp173_breakneck_glass(12, [0.0; 3], direction, 0.36, &mut world);
+            assert_eq!(session.windows.is_broken(window), expected, "{path} {direction:?}");
+            assert_eq!(session.windows.windows[&window].last_attacker, expected.then_some(12));
+        }
+    }
 
     #[test]
     fn scp3114_disguise_holds_movement_until_cancel() {
@@ -2866,6 +3020,7 @@ mod tests {
             let actual = job.output.unwrap();
             let rise = target[1] - input.start[1];
             let step = input.capsule.step_offset(rise, input.jump_speed);
+            let mut expected_direction = [0.0; 3];
             let expected_follow = follow(
                 input.start,
                 target,
@@ -2873,6 +3028,10 @@ mod tests {
                 input.jump_speed.max(input.vertical.speed_for(rise)),
                 input.dt,
                 |from, to| {
+                    expected_direction = scale(
+                        normalized([target[0] - from[0], 0.0, target[2] - from[2]]),
+                        input.max_speed,
+                    );
                     sweep(
                         from,
                         to,
@@ -2919,13 +3078,16 @@ mod tests {
                 },
             );
             position[1] = step.y + input.center;
+            expected_direction[1] = vertical.velocity;
             assert_eq!(
                 actual,
                 MotorSolveOutput {
                     follow: expected_follow,
                     position,
                     vertical,
-                    landed: step.landed
+                    landed: step.landed,
+                    jumped: step.jumped,
+                    move_direction: expected_direction,
                 }
             );
             let owner = QueryOwner::new(1, 1);

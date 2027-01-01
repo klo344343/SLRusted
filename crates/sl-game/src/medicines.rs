@@ -64,6 +64,10 @@ pub fn status_message(serial: u16, start: bool) -> Vec<u8> {
 }
 
 impl Medicines {
+    pub(crate) fn is_using_serial(&self, conn: ConnectionId, serial: u16) -> bool {
+        self.active.get(&conn).is_some_and(|usage| usage.serial == serial)
+    }
+
     pub fn add_regeneration(
         &mut self,
         conn: ConnectionId,

@@ -136,6 +136,10 @@ pub struct Scp1576 {
 }
 
 impl Scp1576 {
+    pub(crate) fn is_using_serial(&self, conn: ConnectionId, serial: u16) -> bool {
+        self.uses.get(&conn).is_some_and(|usage| usage.serial == serial)
+    }
+
     pub fn configure(&mut self, use_time: f64) {
         self.use_time = use_time;
     }

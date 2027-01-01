@@ -1531,6 +1531,51 @@ struct TrackedRagdoll {
     info: RagdollInfo,
     start_relative: RelativePosition,
     start_relative_rotation: [f32; 4],
+    flamingo_revival: Option<FlamingoRevival>,
+}
+
+/// `Scp1507Ragdoll` tracks the latest eligible vocalization, not just the death time.
+struct FlamingoRevival {
+    progress: f32,
+    last_reset: f64,
+    already_revived: bool,
+    /// Behaviour index and stock SyncVar indices for progress, prior revival, and timestamp.
+    wire: Option<(usize, [usize; 3])>,
+}
+
+impl FlamingoRevival {
+    fn vocalize(&mut self, now: f64, alpha: bool, distance_squared: f32) -> bool {
+        if self.already_revived
+            || now - self.last_reset > 12.0
+            || !distance_squared.is_finite()
+            || distance_squared > 15.0
+        {
+            return false;
+        }
+        let increment = 1.0 / 12.0;
+        self.last_reset = now;
+        self.progress += if alpha { increment * 2.0 } else { increment };
+        true
+    }
+
+    fn sync(&self, object: &mut sl_net::world::NetObject) {
+        let Some((component, [progress, already_revived, last_reset])) = self.wire else {
+            return;
+        };
+        let Some(component) = object.components.get_mut(component) else {
+            return;
+        };
+        let state = component.state_mut();
+        state
+            .sync_vars
+            .set(progress, self.progress.to_le_bytes().to_vec());
+        state
+            .sync_vars
+            .set(already_revived, vec![self.already_revived as u8]);
+        state
+            .sync_vars
+            .set(last_reset, self.last_reset.to_le_bytes().to_vec());
+    }
 }
 
 /// Ragdoll prefabs by role.
@@ -1598,7 +1643,7 @@ impl Ragdolls {
         kill: &DamageHandler,
         now: f64,
     ) -> Option<u32> {
-        self.spawn_with_unit_name(world, server, waypoints, dead, kill, now, 0, None)
+        self.spawn_with_unit_name(world, server, waypoints, dead, kill, now, 0, None, false)
     }
 
     /// `ServerSpawnRagdoll` with the owner's `UnitNameId` and, for SCP-3114's own ragdoll,
@@ -1614,11 +1659,12 @@ impl Ragdolls {
         now: f64,
         unit_name_id: u8,
         disguise_role: Option<i8>,
+        flamingo_already_revived: bool,
     ) -> Option<u32> {
         let data = self.by_role.get(&dead.role)?.1.clone();
         let position = add(dead.position, data.local_position);
         let rotation = multiply(yaw_rotation(dead.yaw), data.local_rotation);
-        self.spawn_at(
+        self.spawn_at_with_revival(
             world,
             server,
             waypoints,
@@ -1635,6 +1681,7 @@ impl Ragdolls {
                 disguise_role,
             },
             now,
+            flamingo_already_revived,
         )
     }
 
@@ -1648,6 +1695,18 @@ impl Ragdolls {
         waypoints: &Waypoints,
         spawn: SpawnRagdoll<'_>,
         now: f64,
+    ) -> Option<u32> {
+        self.spawn_at_with_revival(world, server, waypoints, spawn, now, false)
+    }
+
+    fn spawn_at_with_revival(
+        &mut self,
+        world: &mut World,
+        server: &mut MirrorServer,
+        waypoints: &Waypoints,
+        spawn: SpawnRagdoll<'_>,
+        now: f64,
+        flamingo_already_revived: bool,
     ) -> Option<u32> {
         let (template, data) = self.by_role.get(&spawn.role)?.clone();
         let serial = self.next_serial();
@@ -1692,6 +1751,30 @@ impl Ragdolls {
                 .sync_vars
                 .set(index, vec![disguise as u8]);
         }
+        let flamingo_revival = template
+            .behaviour_index("PlayerRoles.PlayableScps.Scp1507.Scp1507Ragdoll")
+            .map(|component| {
+                let wire = (|| {
+                    let behaviour = template.behaviours.get(component)?;
+                    Some((
+                        component,
+                        [
+                            behaviour.sync_var_index("_revivalProgress")?,
+                            behaviour.sync_var_index("_hasAlreadyRevived")?,
+                            behaviour.sync_var_index("_lastResetTime")?,
+                        ],
+                    ))
+                })();
+                FlamingoRevival {
+                    progress: 0.0,
+                    last_reset: now,
+                    already_revived: flamingo_already_revived,
+                    wire,
+                }
+            });
+        if let Some(revival) = &flamingo_revival {
+            revival.sync(&mut object);
+        }
         let net_id = world.spawn(server, object, None, now);
         self.alive.insert(
             net_id,
@@ -1711,9 +1794,39 @@ impl Ragdolls {
                 },
                 start_relative: relative,
                 start_relative_rotation: relative_rotation,
+                flamingo_revival,
             },
         );
         Some(net_id)
+    }
+
+    /// Return whether a valid vocalization reached full progress. The server has
+    /// the moving waypoint's start pose, not the client's linked ragdoll bones.
+    pub fn vocalize_flamingo(
+        &mut self,
+        net_id: u32,
+        now: f64,
+        alpha: bool,
+        vocalizer: [f32; 3],
+        waypoints: &Waypoints,
+        world: &mut World,
+    ) -> bool {
+        let Some(ragdoll) = self.alive.get_mut(&net_id) else {
+            return false;
+        };
+        let Some(state) = ragdoll.flamingo_revival.as_mut() else {
+            return false;
+        };
+        let Some(object) = world.get_mut(net_id) else {
+            return false;
+        };
+        let distance_squared =
+            crate::geometry::sqr_distance(vocalizer, waypoints.world(&ragdoll.start_relative));
+        if !state.vocalize(now, alpha, distance_squared) {
+            return false;
+        }
+        state.sync(object);
+        state.progress >= 1.0
     }
 
     /// `Scp3114RagdollToBonesConverter.ServerConvertNew`: rewrite `NetworkInfo` with the
@@ -1800,6 +1913,28 @@ fn ragdoll_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flamingo_revival_renews_the_window_and_rejects_revived_lives() {
+        let mut revival = FlamingoRevival {
+            progress: 0.0,
+            last_reset: 0.0,
+            already_revived: false,
+            wire: None,
+        };
+        assert!(!revival.vocalize(1.0, true, 15.01));
+        assert_eq!(revival.last_reset, 0.0);
+        for now in [5.0, 10.0, 15.0, 20.0, 25.0, 30.0] {
+            assert!(revival.vocalize(now, true, 15.0));
+            assert_eq!(revival.last_reset, now);
+        }
+        assert!(revival.progress >= 1.0);
+        assert!(!revival.vocalize(42.01, true, 1.0));
+        assert_eq!(revival.last_reset, 30.0);
+        revival.already_revived = true;
+        assert!(!revival.vocalize(31.0, true, 1.0));
+        assert_eq!(revival.last_reset, 30.0);
+    }
 
     #[test]
     fn ragdoll_wire_pose_preserves_the_original_movable_anchor_through_bones_conversion() {

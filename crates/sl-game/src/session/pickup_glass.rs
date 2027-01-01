@@ -36,7 +36,7 @@ fn contacted_window(contact: MapContact, glass_layer: u8) -> Option<u32> {
 /// The exported component path is relative to its prefab identity; the
 /// collision path includes the room. Unity's TryGetComponent is on the SAME
 /// GameObject, not a component on a parent or sibling of that collider.
-fn same_component_object(collider_path: &str, component_path: &str) -> bool {
+pub(super) fn same_component_object(collider_path: &str, component_path: &str) -> bool {
     !component_path.is_empty()
         && (collider_path == component_path
             || collider_path

@@ -206,6 +206,8 @@ pub struct CorpseFlags {
     pub dead_zombie: bool,
     /// A zombie already consumed this corpse (`ConsumedRagdolls`).
     pub consumed: bool,
+    /// SCP-3114 is putting on this skin, wears it, or already stole it.
+    pub scp3114_conflict: bool,
 }
 
 /// What the session does for SCP-049.
@@ -544,8 +546,8 @@ impl Scp049 {
         out.push(self.call_rpc(p));
     }
 
-    /// `Scp049ResurrectAbility.CheckBeginConditions` (without the SCP-3114 conflicts, which are
-    /// not ported). `flags` are the session's per-corpse records; `resurrections` is
+    /// `Scp049ResurrectAbility.CheckBeginConditions`. `flags` are the session's
+    /// per-corpse records; `resurrections` is
     /// `GetResurrectionsNumber(owner)`.
     #[allow(clippy::too_many_arguments)]
     fn check_begin_conditions(
@@ -580,7 +582,7 @@ impl Scp049 {
             if !is_human(corpse.role) && !crate::roles::is_flamingo(corpse.role) {
                 return resurrect_error::TARGET_INVALID;
             }
-            if corpse.owner.is_none() {
+            if corpse.owner.is_none() || flags.scp3114_conflict {
                 return resurrect_error::TARGET_NULL;
             }
             if !owner_spawnable {
@@ -619,7 +621,7 @@ impl Scp049 {
         }
         owner_spawnable(owner)
             && resurrections(owner) < MAX_RESURRECTIONS
-            && !corpse_flags(net_id).consumed_by_3114()
+            && !corpse_flags(net_id).scp3114_conflict
     }
 
     /// `RagdollAbilityBase.ServerProcessCmd` and `Scp049ResurrectAbility.ServerValidateBegin`.
@@ -922,13 +924,6 @@ impl Scp049 {
             )?;
         }
         Ok(out)
-    }
-}
-
-impl CorpseFlags {
-    /// `AnyConflicts`: SCP-3114 is not ported, so no corpse is held by it.
-    fn consumed_by_3114(self) -> bool {
-        false
     }
 }
 
@@ -1417,7 +1412,7 @@ mod tests {
         assert!(!out.is_empty());
         let flags = |_: u32| CorpseFlags {
             dead_zombie: true,
-            consumed: false,
+            ..Default::default()
         };
         let out = s
             .on_command(
@@ -1435,6 +1430,48 @@ mod tests {
             .unwrap();
         assert!(s.resurrect_in_progress());
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn scp3114_skin_conflict_refuses_or_cancels_resurrection() {
+        let p = params();
+        let mut s = Scp049::spawn();
+        let corpses = [corpse(90, 5, role::CLASS_D, 0.0)];
+        let conflict = |id| CorpseFlags {
+            scp3114_conflict: id == 90,
+            ..Default::default()
+        };
+        for (now, flags) in [
+            (1.0, &conflict as &dyn Fn(u32) -> CorpseFlags),
+            (2.0, &no_flags as &dyn Fn(u32) -> CorpseFlags),
+        ] {
+            s.on_command(
+                &p,
+                &ctx(now),
+                p.resurrect,
+                &payload_empty_resurrect(90),
+                &me(),
+                &[],
+                &corpses,
+                flags,
+                &no_resurrections,
+                &spawnable,
+            )
+            .unwrap();
+            assert_eq!(s.resurrect_in_progress(), now == 2.0);
+        }
+        let out = s.update(
+            &p,
+            &ctx(3.0),
+            &me(),
+            &[],
+            &corpses,
+            &conflict,
+            &no_resurrections,
+            &spawnable,
+        );
+        assert!(!s.resurrect_in_progress());
+        assert!(!out.iter().any(|a| matches!(a, Action::Revive { .. })));
     }
 
     #[test]

@@ -171,6 +171,12 @@ impl Session {
         true
     }
 
+    pub(super) fn visor_is_using(&self, conn: ConnectionId, serial: u16) -> bool {
+        self.scp1344.active.get(&conn).is_some_and(|visor| {
+            visor.serial == serial && visor.phase == Phase::Using
+        })
+    }
+
     pub(super) fn on_visor_use(
         &mut self,
         conn: ConnectionId,

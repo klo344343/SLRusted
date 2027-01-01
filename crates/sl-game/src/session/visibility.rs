@@ -1,7 +1,7 @@
 //! Who is sent whose position: `FpcServerPositionDistributor.WriteAll` with the
 //! `VisibilityController` of both roles.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sl_net::ConnectionId;
 
@@ -15,6 +15,20 @@ use crate::voice::{VISIBILITY_RANGE_SQR, VISIBILITY_SURFACE_RANGE_SQR, invisibil
 
 /// `Scp096VisibilityController.RageRangeBuffer`.
 const RAGE_RANGE_BUFFER: f32 = 10.0;
+
+// Authored 15.0 PB2 values: resources.assets ordinary/Halloween Scp939VisibilityController
+// (path ids 81414 and 79565). The normal/holiday HumanVoiceModule FirstProxPlayback
+// AudioSources use 22 m, including the two faction-aligned flamingos.
+const SCP939_BASE_RANGE: f32 = 2.0;
+const SCP939_RECENT_FOOTSTEP_MULTIPLIER: f32 = 3.0;
+const SCP939_RECENT_FOOTSTEP_TIME: f64 = 2.0;
+const SCP939_FOCUS_MULTIPLIER: f32 = 2.0;
+const SCP939_EXHAUSTION_MULTIPLIER: f32 = 0.5;
+const SCP939_PING_TOLERANCE: f32 = 0.2;
+const SCP939_SUSTAIN: f64 = 1.5;
+const SCP939_SPRINT_OR_JUMP_RANGE: f32 = 8.0;
+const HUMAN_PROXIMITY_AUDIO_MAX_DISTANCE: f32 = 22.0;
+const USABLE_AUDIO_MAX_DISTANCE: f32 = 15.0;
 
 /// A player as everyone else's controllers see them.
 struct Seen {
@@ -50,6 +64,8 @@ impl Session {
         targets: &[(ConnectionId, i32, FpcState)],
         submerged: &HashSet<(ConnectionId, ConnectionId)>,
         out: &mut Vec<bool>,
+        last_seen: &mut HashMap<ConnectionId, f64>,
+        now: f64,
     ) {
         out.clear();
         out.reserve(receivers.len() * targets.len());
@@ -61,13 +77,22 @@ impl Session {
             for target in &seen {
                 let hidden = submerged.contains(&(*receiver, target.conn))
                     || match (&observer, &target.body) {
-                        (Some(observer), Some(body)) if *receiver != target.conn => !self
-                            .validates(*receiver, observer, target.conn, body, || {
+                        (Some(observer), Some(body)) if *receiver != target.conn => {
+                            !self.validates(*receiver, observer, target.conn, body, || {
                                 *on_surface.get_or_insert_with(|| {
                                     self.rooms.zone_at(observer.position, self.physics.as_ref())
                                         == crate::zones::zone::SURFACE
                                 })
-                            }),
+                            }) || (observer.role == role::SCP_939
+                                && !self.scp939_hears(
+                                    *receiver,
+                                    observer,
+                                    target.conn,
+                                    body,
+                                    now,
+                                    last_seen,
+                                ))
+                        }
                         _ => false,
                     };
                 out.push(hidden);
@@ -118,8 +143,97 @@ impl Session {
         (normal.max(heard), surface.max(heard))
     }
 
-    /// `VisibilityController.ValidateVisibility(target)` of the observer's role. The senses of
-    /// SCP-939 are left to its client, which hides whoever it does not sense by itself.
+    /// Shared FPC visibility and role exceptions preceding SCP-939's sensory filter.
+    fn scp939_hears(
+        &self,
+        receiver: ConnectionId,
+        observer: &Body,
+        target: ConnectionId,
+        body: &Body,
+        now: f64,
+        last_seen: &mut HashMap<ConnectionId, f64>,
+    ) -> bool {
+        if !crate::roles::is_enemy(observer.team, body.team)
+            || self.warhead.as_ref().is_some_and(|w| w.detonated())
+            || self.last_human_target.is_some()
+        {
+            return true;
+        }
+        let scp = self.scp939.get(&receiver);
+        let motor = self.motors.get(&receiver);
+        let focus = if self
+            .effects
+            .active(receiver, Effect::FocusedVision, self.simulation_now)
+        {
+            1.0
+        } else {
+            scp.map_or(0.0, |s| s.focus_state)
+        };
+        let stamina = motor.map_or(1.0, |m| m.stamina());
+        let stamina_factor =
+            SCP939_EXHAUSTION_MULTIPLIER + (1.0 - SCP939_EXHAUSTION_MULTIPLIER) * stamina;
+        let mut range = (SCP939_BASE_RANGE + SCP939_BASE_RANGE * SCP939_FOCUS_MULTIPLIER * focus)
+            * stamina_factor;
+        if scp
+            .and_then(|s| s.hearing_footsteps.get(&target))
+            .is_some_and(|&last| now - last < SCP939_RECENT_FOOTSTEP_TIME)
+        {
+            range *= SCP939_RECENT_FOOTSTEP_MULTIPLIER;
+        }
+        // 15.0 reads _lastShotSound but never populates it. A shot's own ripple remains
+        // separate from ValidateVisibility.
+        if self
+            .fpc
+            .get(&target)
+            .is_some_and(|f| f.movement_state == crate::motor::state::SPRINTING)
+            || self.motors.get(&target).is_some_and(|m| m.jumping)
+        {
+            range = SCP939_SPRINT_OR_JUMP_RANGE;
+        }
+        let speed = motor.map_or(0.0, |m| m.max_movement_speed);
+        let range = range.max(self.scp939_sound_range(target, body.role, now))
+            + speed * SCP939_PING_TOLERANCE;
+        if sqr_distance(body.position, observer.position) <= range * range {
+            last_seen.insert(target, now);
+            return true;
+        }
+        last_seen
+            .get(&target)
+            .is_some_and(|&last| now - last < SCP939_SUSTAIN)
+    }
+
+    fn scp939_sound_range(&self, conn: ConnectionId, id: i8, now: f64) -> f32 {
+        let voice = if (crate::roles::is_human(id)
+            || matches!(id, role::NTF_FLAMINGO | role::CHAOS_FLAMINGO))
+            && self.voice.is_sending(conn, now)
+        {
+            HUMAN_PROXIMITY_AUDIO_MAX_DISTANCE
+        } else {
+            0.0
+        };
+        let item = self
+            .inventories
+            .as_ref()
+            .and_then(|inv| {
+                let (serial, kind) = inv.current(conn)?;
+                use crate::inventory::item;
+                if kind == item::MICRO_HID {
+                    let phase = inv.microhids.get(serial)?.phase;
+                    inv.microhids.template.as_ref()?.sound_emission_range(phase)
+                } else {
+                    let using = match kind {
+                        item::SCP268 => self.scp268.is_using_serial(conn, serial),
+                        item::SCP1576 => self.scp1576.is_using_serial(conn, serial),
+                        item::SCP1344 => self.visor_is_using(conn, serial),
+                        _ => self.medicines.is_using_serial(conn, serial),
+                    };
+                    using.then_some(USABLE_AUDIO_MAX_DISTANCE)
+                }
+            })
+            .unwrap_or(0.0);
+        f32::max(voice, item)
+    }
+
     fn validates(
         &self,
         receiver: ConnectionId,
@@ -253,13 +367,78 @@ mod tests {
     }
 
     #[test]
+    fn scp939_position_visibility_tracks_footsteps_sustain_and_voice() {
+        let mut session = pair(role::SCP_939, role::CLASS_D, [5.0, 0.0, 0.0]);
+        let roles: Vec<crate::spawnpoints::HumanRoleData> =
+            serde_json::from_value(serde_json::json!([
+                { "role": role::SCP_939, "team": 0, "object": "Scp939", "active": true },
+                { "role": role::CLASS_D, "team": 4, "object": "ClassD", "active": true },
+            ]))
+            .unwrap();
+        session.spawnpoints = crate::spawnpoints::RoleSpawnpoints::new(
+            &roles,
+            &Default::default(),
+            &mut rand::thread_rng(),
+        );
+        session.scp939.insert(1, crate::scp939::Scp939::spawn(0.0));
+        let targets = [1, 2].map(|conn| (conn, conn, FpcState::default()));
+        let mut last_seen = HashMap::new();
+        let hidden = |session: &Session, last_seen: &mut _, now| {
+            let mut out = Vec::new();
+            session.hidden_targets(
+                &[(1, String::new())],
+                &targets,
+                &HashSet::new(),
+                &mut out,
+                last_seen,
+                now,
+            );
+            out[1]
+        };
+
+        assert!(
+            hidden(&session, &mut last_seen, 0.0),
+            "quiet at five metres"
+        );
+        let players = crate::players::Players::test_roster(&[(1, 11), (2, 22)]);
+        let mut server = sl_net::MirrorServer::new(sl_net::ServerConfig::default());
+        session.on_player_footstep_sound(2, 6.0, &players, &mut server, 0.1);
+        assert!(!hidden(&session, &mut last_seen, 0.1));
+        assert!(!hidden(&session, &mut last_seen, 2.0));
+        assert!(
+            !hidden(&session, &mut last_seen, 3.49),
+            "last seen is sustained"
+        );
+        assert!(hidden(&session, &mut last_seen, 3.5));
+
+        session.roles.get_mut(&2).unwrap().position = [20.0, 0.0, 0.0];
+        assert!(session.voice.check_rate_limit(2, 4.0));
+        session
+            .voice
+            .set_channel(2, crate::voice::Channel::Proximity, 4.0);
+        assert!(!hidden(&session, &mut last_seen, 4.01));
+        session.effects.activate_for_test(2, Effect::Invisible);
+        assert!(
+            hidden(&session, &mut last_seen, 4.02),
+            "base invisibility still applies"
+        );
+    }
+
+    #[test]
     fn whoever_only_watches_gets_everyone() {
         let mut session = pair(role::CLASS_D, role::SCIENTIST, [500.0, 0.0, 0.0]);
         session.effects.activate_for_test(2, Effect::Invisible);
         let targets = [1, 2].map(|conn| (conn, conn, FpcState::default()));
         let row = |session: &Session, submerged: &HashSet<_>| {
             let mut out = Vec::new();
-            session.hidden_targets(&[(1, String::new())], &targets, submerged, &mut out);
+            session.hidden_targets(
+                &[(1, String::new())],
+                &targets,
+                submerged,
+                &mut out,
+                &mut HashMap::new(),
+                0.0,
+            );
             out
         };
         assert_eq!(row(&session, &HashSet::new()), [false, true]);

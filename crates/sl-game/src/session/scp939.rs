@@ -105,7 +105,8 @@ impl Session {
         players: &Players,
         server: &mut MirrorServer,
     ) {
-        for event in &self.runtime.physics_events.movement {
+        for item in 0..self.runtime.physics_events.movement.len() {
+            let event = self.runtime.physics_events.movement[item];
             let source = event.connection;
             if crate::roles::is_flamingo(event.role) {
                 let Some(profile) = self.spawnpoints.flamingo_relocation(event.role) else {
@@ -142,7 +143,7 @@ impl Session {
             ) else {
                 continue;
             };
-            if footstep_played(event, profile, stats.speeds, &mut motor.footstep_phase) {
+            if footstep_played(&event, profile, stats.speeds, &mut motor.footstep_phase) {
                 // AnimatedCharacterModel.SprintingLoudnessMultiplier = 2.
                 let range = if event.movement_state == crate::motor::state::SPRINTING {
                     profile.range * 2.0
@@ -1121,13 +1122,27 @@ impl Session {
     /// Delivers an actual player footstep sound to interested listeners.
     /// `range` is the sound's maximum audible distance, in metres.
     pub fn on_player_footstep_sound(
-        &self,
+        &mut self,
         source: ConnectionId,
         range: f32,
         players: &Players,
         server: &mut MirrorServer,
         now: f64,
     ) {
+        if range.is_finite() && range > 0.0 && self.fpc.contains_key(&source) {
+            let position = self.position_of(source);
+            let source_team = self.team_of(source);
+            for (&owner, state) in &mut self.scp939 {
+                // Both 939 prefabs belong to Team.SCPs.
+                if crate::roles::is_enemy(i32::from(crate::roles::team::SCPS), source_team)
+                    && self.roles.get(&owner).is_some_and(|r| {
+                        sqr_distance(r.position, position) <= range * range
+                    })
+                {
+                    state.hearing_footsteps.insert(source, now);
+                }
+            }
+        }
         let Some(index) = self.scp939_params.as_ref().and_then(|p| p.footstep_ripple) else {
             return;
         };
