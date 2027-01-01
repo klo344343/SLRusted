@@ -10204,25 +10204,17 @@ impl Session {
         if !is_enemy(attacker_team, victim_team) {
             return;
         }
-        // HumanKillObjective.IsValidEnemy and reward constants.
-        let reward = match victim_team as u8 {
-            team::SCPS if self.roles[&victim].role == role::SCP_049_2 => (5.0, 0.0),
-            team::SCPS => (10.0, 15.0),
-            team::FOUNDATION_FORCES | team::CHAOS_INSURGENCY => (4.0, 1.0),
-            team::SCIENTISTS | team::CLASS_D
-                if self
-                    .inventories
-                    .as_ref()
-                    .is_some_and(|i| i.holds_weapon(victim)) =>
-            {
-                (4.0, 1.0)
-            }
-            _ => return,
-        };
-        self.waves.reward(wave, reward.0, reward.1);
         let Some(victim_role) = self.roles.get(&victim).map(|r| r.role) else {
             return;
         };
+        let Some(reward) = crate::objectives::human_kill_reward(
+            victim_team as u8,
+            victim_role,
+            self.inventories.as_ref().is_some_and(|i| i.holds_weapon(victim)),
+        ) else {
+            return;
+        };
+        self.waves.reward(wave, reward.0, reward.1);
         self.send_objective(
             crate::objectives::Completion::Kill {
                 actor: crate::objectives::HubFootprint::new(
