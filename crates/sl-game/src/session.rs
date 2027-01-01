@@ -298,6 +298,7 @@ mod decontamination;
 mod deployment;
 pub mod dialogs;
 mod disarming;
+mod door_crusher;
 mod dummies;
 #[cfg(test)]
 mod emergency_generator_qa;

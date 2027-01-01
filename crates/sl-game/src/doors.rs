@@ -16,6 +16,7 @@ use sl_proto::{ObjectTemplate, Schema};
 use crate::geometry::Vec3;
 
 // The roller evaluator is not yet connected to live collision ownership.
+pub(crate) mod crusher;
 mod emergency;
 #[cfg(test)]
 mod roller;
@@ -573,8 +574,7 @@ impl Door {
             // mismatch here prevents a destroyed closed door from staying active forever.
             return self.anim_cooldown > 0.0
                 || self.denied_cooldown > 0.0
-                || self.pry_cooldown > 0.0
-                || self.is_being_pried;
+                || self.pry_cooldown > 0.0;
         }
         let target = self.anim_target.unwrap_or(self.target);
         let goal = self
@@ -584,7 +584,6 @@ impl Door {
         self.anim_cooldown > 0.0
             || self.denied_cooldown > 0.0
             || self.pry_cooldown > 0.0
-            || self.is_being_pried
             || self.pry_elapsed.is_some()
             || self.anim_pending
             || self.closing_trigger
@@ -768,6 +767,7 @@ pub struct Doors {
     colliders: HashMap<u32, Vec<Collider>>,
     templates: HashMap<u32, ObjectTemplate>,
     releases: HashMap<u32, emergency::Release>,
+    crushers: BTreeMap<(u32, usize), crusher::DoorCrusher>,
     checkpoints: HashMap<(u32, usize), Checkpoint>,
     hash: u16,
     /// How many animation visits `update` has performed. Diagnostic for the idle regression test.
@@ -1076,6 +1076,7 @@ impl Doors {
             colliders: HashMap::new(),
             templates: HashMap::new(),
             releases: HashMap::new(),
+            crushers: BTreeMap::new(),
             checkpoints: HashMap::new(),
             hash: function_hash(CMD_SERVER_INTERACT),
             door_update_steps: 0,
@@ -1351,6 +1352,7 @@ impl Doors {
                     roller_timing,
                 },
             );
+            self.register_crusher((net_id, i), b, world_position, world_rotation, t.local_scale);
             if !d.sub_doors.is_empty() {
                 let prefix = format!("{}/", b.path);
                 let sub_doors = d
@@ -1495,37 +1497,31 @@ impl Doors {
         let key = (net_id, component);
         if let Some(sub_doors) = self.checkpoints.get(&key).map(|c| c.sub_doors.clone()) {
             let mut any_damaged = false;
-            let mut min_remaining = f32::MAX;
-            for sub in sub_doors {
-                match self.apply_damage_leaf(world, (net_id, sub), damage, damage_type) {
-                    DoorDamageResult::Ignored => {}
-                    DoorDamageResult::Damaged { remaining } => {
-                        any_damaged = true;
-                        min_remaining = min_remaining.min(remaining);
-                    }
-                    DoorDamageResult::Destroyed => {
-                        any_damaged = true;
-                        min_remaining = 0.0;
-                    }
-                }
+            for &sub in &sub_doors {
+                any_damaged |= self.apply_damage_leaf(world, (net_id, sub), damage, damage_type)
+                    != DoorDamageResult::Ignored;
             }
             if !any_damaged {
                 return DoorDamageResult::Ignored;
             }
-            let all_destroyed = self.checkpoints[&key]
-                .sub_doors
+            if sub_doors
                 .iter()
-                .all(|&sub| self.destroyed(world, (net_id, sub)));
-            return if all_destroyed {
-                DoorDamageResult::Destroyed
-            } else {
-                DoorDamageResult::Damaged {
-                    remaining: if min_remaining == f32::MAX {
-                        0.0
-                    } else {
-                        min_remaining
-                    },
-                }
+                .all(|&sub| self.destroyed(world, (net_id, sub)))
+            {
+                return DoorDamageResult::Destroyed;
+            }
+            // CheckpointDoor.RemainingHealth averages every damageable child, not just
+            // the doors hit by this damage source. Destroyed leaves retain overkill.
+            let (total, count) = sub_doors
+                .into_iter()
+                .filter_map(|sub| {
+                    let child = (net_id, sub);
+                    let max = self.doors.get(&child)?.max_health?;
+                    Some(self.remaining_health.get(&child).copied().unwrap_or(max))
+                })
+                .fold((0.0, 0), |(sum, count), hp| (sum + hp, count + 1));
+            return DoorDamageResult::Damaged {
+                remaining: total / count as f32,
             };
         }
         self.apply_damage_leaf(world, key, damage, damage_type)
@@ -1560,7 +1556,7 @@ impl Doors {
                 .remaining_health
                 .entry(key)
                 .or_insert_with(|| max_health);
-            *hp = (*hp - damage).max(0.0);
+            *hp -= damage;
             *hp
         };
         let peer = self.mirrors.get(&key).copied();
@@ -2031,7 +2027,7 @@ impl Doors {
             return false;
         };
         door.pry_cooldown = duration;
-        door.is_being_pried = duration > 0.0;
+        door.is_being_pried = true;
         if open {
             self.set_target_state(world, key, true);
         } else if !door.destroyed
@@ -3051,9 +3047,13 @@ impl Doors {
             // because the animation has settled.
             d.anim_cooldown = (d.anim_cooldown - dt).max(0.0);
             d.denied_cooldown = (d.denied_cooldown - dt).max(0.0);
-            d.pry_cooldown = (d.pry_cooldown - dt).max(0.0);
-            if d.pry_cooldown == 0.0 {
-                d.is_being_pried = false;
+            // PryableDoor.Update only clears the flag when a positive cooldown expires.
+            // A zero-duration pry still sets the flag, but it does not keep animation active.
+            if d.pry_cooldown > 0.0 {
+                d.pry_cooldown = (d.pry_cooldown - dt).max(0.0);
+                if d.pry_cooldown == 0.0 {
+                    d.is_being_pried = false;
+                }
             }
             if let Some(t) = &mut d.open_for {
                 *t += dt;
@@ -3991,6 +3991,125 @@ mod tests {
         (doors, world, id, (id, 0))
     }
 
+    #[test]
+    fn checkpoint_damage_uses_mean_including_destroyed_and_ignored_leaves() {
+        let mut template = test_template();
+        let mut left = template.behaviours[0].clone();
+        let mut right = left.clone();
+        let root = template.behaviours[0].door.as_mut().unwrap();
+        root.max_health = None;
+        root.damageable = false;
+        root.sub_doors = vec!["Left".into(), "Right".into()];
+        left.path = "Door/Left".into();
+        right.path = "Door/Right".into();
+        let right_data = right.door.as_mut().unwrap();
+        right_data.max_health = Some(80.0);
+        right_data.ignored_damage_sources = u32::from(damage_type::GRENADE);
+        template.behaviours.extend([left, right]);
+        let mut world = World::new();
+        let mut server = MirrorServer::new(ServerConfig::default());
+        let id = world.spawn(
+            &mut server,
+            crate::objects::instantiate(&template),
+            None,
+            0.0,
+        );
+        let mut doors = Doors::new(test_schema());
+        doors.add(id, &template, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+
+        assert_eq!(
+            doors.apply_damage(&mut world, id, 0, 40.0, damage_type::GRENADE),
+            DoorDamageResult::Damaged { remaining: 70.0 }
+        );
+        assert_eq!(
+            doors.apply_damage(&mut world, id, 0, 70.0, damage_type::WEAPON),
+            DoorDamageResult::Damaged { remaining: 0.0 }
+        );
+        assert!(doors.destroyed(&world, (id, 1)));
+        assert!(!doors.destroyed(&world, (id, 2)));
+        assert_eq!(
+            doors.apply_damage(&mut world, id, 0, 10.0, damage_type::WEAPON),
+            DoorDamageResult::Destroyed
+        );
+    }
+
+    #[test]
+    fn authored_door_crusher_only_hits_new_contacts_in_its_closing_window() {
+        use crate::roles::role;
+        let mut template = roller_template(false);
+        template.behaviours[0].settings.insert(
+            "crusher".into(),
+            serde_json::json!({
+                "min": 0.035, "max": 0.3, "damage": 200.0, "ignore_scps": false,
+                "center": [0.0, 1.5, 0.0], "size": [1.0, 3.0, 0.36]
+            }),
+        );
+        let mut world = World::new();
+        let mut server = MirrorServer::new(ServerConfig::default());
+        let id = world.spawn(
+            &mut server,
+            crate::objects::instantiate(&template),
+            None,
+            0.0,
+        );
+        let mut doors = Doors::new(test_schema());
+        doors.add(
+            id,
+            &template,
+            [4.0, 0.0, 0.0],
+            crate::geometry::yaw_rotation(90.0),
+        );
+        let key = (id, 0);
+        let player = |conn, role, center| crusher::PlayerCapsule {
+            conn,
+            role,
+            center,
+            life: 1,
+            radius: 0.25,
+            height: 1.5,
+        };
+        let mut players = [
+            player(1, role::CLASS_D, [4.0, 1.1, 0.4]),
+            player(2, role::SCP_173, [4.0, 1.1, 0.0]),
+            player(3, role::SCP_106, [4.0, 1.1, 0.0]),
+            player(4, role::CLASS_D, [4.5, 1.1, 0.0]),
+        ];
+
+        assert!(doors.has_crushers());
+        for boundary in [0.035, 0.3] {
+            doors.doors.get_mut(&key).unwrap().progress = boundary;
+            assert!(doors.crusher_entries(&world, &players).is_empty());
+        }
+        let leaf = doors.doors.get_mut(&key).unwrap();
+        leaf.progress = 0.15;
+        leaf.target = true;
+        assert!(doors.crusher_entries(&world, &players).is_empty());
+        let leaf = doors.doors.get_mut(&key).unwrap();
+        leaf.target = false;
+        leaf.is_being_pried = true;
+        assert!(doors.crusher_entries(&world, &players).is_empty());
+        doors.doors.get_mut(&key).unwrap().is_being_pried = false;
+        assert_eq!(
+            doors.crusher_entries(&world, &players),
+            vec![(1, crate::damage::KILL), (2, 200.0)]
+        );
+        assert!(doors.crusher_entries(&world, &players).is_empty());
+
+        // The reused connection's new life can enter even if it starts in the same box.
+        players[0].life += 1;
+        assert_eq!(
+            doors.crusher_entries(&world, &players),
+            vec![(1, crate::damage::KILL)]
+        );
+        doors.doors.get_mut(&key).unwrap().progress = 0.0;
+        assert!(doors.crusher_entries(&world, &players).is_empty());
+        doors.doors.get_mut(&key).unwrap().progress = 0.15;
+        assert_eq!(
+            doors.crusher_entries(&world, &players),
+            vec![(1, crate::damage::KILL), (2, 200.0)]
+        );
+    }
+
     /// Direct replacement of the whole `SyncVars` value: no generated setter, no dirty bit.
     fn replace_sync_vars(world: &mut World, id: u32, target: u8, destroyed: u8) {
         let vars = SyncVars::new(vec![3], vec![vec![target], vec![0, 0], vec![destroyed]]);
@@ -4504,6 +4623,26 @@ mod tests {
             1.0,
             crate::roles::role::SCP_096
         ));
+    }
+
+    #[test]
+    fn zero_duration_pry_retains_server_state_without_scheduling_animation() {
+        let (mut doors, mut world, _id, key) = fixture();
+        let mut server = MirrorServer::new(ServerConfig::default());
+
+        assert_eq!(doors.doors[&key].pry_anim_duration, 0.0);
+        assert!(doors.try_pry_gate(
+            &mut world,
+            &mut server,
+            key,
+            1.0,
+            crate::roles::role::SCP_096,
+        ));
+        assert!(doors.doors[&key].is_being_pried);
+        doors.update(&mut world, 1.0);
+        assert!(doors.doors[&key].is_being_pried);
+        assert_eq!(doors.doors[&key].pry_cooldown, 0.0);
+        assert!(!doors.active_doors.contains(&key));
     }
 
     /// `PryableDoor._preventedRoles` refuses outright; `_openOnPrying` opens on success.
