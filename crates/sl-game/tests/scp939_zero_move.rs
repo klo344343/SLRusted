@@ -220,12 +220,16 @@ fn pb2_scp939_stationary_blocked_jump_releases_focus_and_refocuses_while_key_hel
         send(&mut session, yaw90, true);
         now += dt;
         session.update(&players, &mut world, &mut server, &ready, now);
-        let (_, rpc) = rpc_events(&mut server, now, &params);
-        assert!(
-            rpc.contains(&lunge_state::TRIGGERED),
-            "valid lunge after refocus {hz}"
-        );
         assert!(!session.fpc_state(1).unwrap().grounded);
         assert!(session.role(1).unwrap().position[1] > ground_y + 0.001);
+        // Simulation takeoff is immediate; Mirror may flush its RPC on a later frame.
+        let (_, mut rpc) = rpc_events(&mut server, now, &params);
+        let deadline = now + 0.1;
+        while !rpc.contains(&lunge_state::TRIGGERED) && now < deadline {
+            now += dt;
+            session.update(&players, &mut world, &mut server, &ready, now);
+            rpc.extend(rpc_events(&mut server, now, &params).1);
+        }
+        assert!(rpc.contains(&lunge_state::TRIGGERED), "valid lunge after refocus {hz}");
     }
 }
