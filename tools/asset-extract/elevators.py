@@ -128,11 +128,15 @@ def _chamber(ex, owner, ref) -> dict:
     )
     spawnpoint_destination_level = None
     reset_destination_level = None
+    spawnpoint_padding = None
+    spawnpoint_height_offset = None
     if "_spawnHandler" in tree:
         handler = ex.pptr(reader, tree["_spawnHandler"]).deref()
         settings = ex.typetree(handler, ex.script_name(handler))
         spawnpoint_destination_level = settings["<SpawnpointDestinationLevel>k__BackingField"]
         reset_destination_level = settings.get("<ResetDestinationLevel>k__BackingField")
+        spawnpoint_padding = settings.get("<SpawnpointPadding>k__BackingField")
+        spawnpoint_height_offset = settings.get("<SpawnpointHeightOffset>k__BackingField")
     result = {
         "asset_id": asset_id,
         "object": go.m_Name,
@@ -156,6 +160,8 @@ def _chamber(ex, owner, ref) -> dict:
         "bounds_length_scale": tree.get("_boundsLengthScale"),
         "spawnpoint_destination_level": spawnpoint_destination_level,
         "reset_destination_level": reset_destination_level,
+        "spawnpoint_padding": spawnpoint_padding,
+        "spawnpoint_height_offset": spawnpoint_height_offset,
         "auto_return_destination_level": auto_return_destination_level,
     }
     if go.m_Name == "DiagonalCargoElevator_GateB" and script == "Interactables.Interobjects.DiagonalCargoElevatorChamber":

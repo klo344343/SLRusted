@@ -36,6 +36,18 @@ pub struct RoomSpawnpointData {
 pub struct SpawnpointHandlerData {
     pub script: String,
     pub spawnpoints: Vec<RoomSpawnpointData>,
+    #[serde(default)]
+    pub conditional_spawnpoints: Vec<ConditionalSpawnpointData>,
+}
+
+/// Conditional role-reason metadata from the role prefab; older extracts contain
+/// only standard points. Do not invent a sequence when a pack omits the metadata.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ConditionalSpawnpointData {
+    pub reason: u8,
+    pub elevator_groups: Vec<i32>,
+    pub bulkhead_names: Vec<String>,
+    pub helicopter_count: usize,
 }
 
 /// A human role prefab (`roles.json` from `tools/asset-extract`).
@@ -592,6 +604,7 @@ pub struct SpawnpointHandler {
     spawnpoints: Vec<RoomSpawnpoint>,
     /// `RoundConsistentSpawnpointHandler`: the room picked for the round.
     consistent: Option<(usize, usize)>,
+    conditional: Vec<ConditionalSpawnpointData>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -623,6 +636,7 @@ impl SpawnpointHandler {
             kind,
             spawnpoints,
             consistent: None,
+            conditional: data.conditional_spawnpoints.clone(),
         }
     }
 
@@ -730,6 +744,20 @@ pub struct RoleSpawnpoints {
 }
 
 impl RoleSpawnpoints {
+    /// Authored candidates for this role/reason only. A missing entry is a standard
+    /// spawn (or an old extract); no synthetic Surface sequence is admitted.
+    pub fn conditional_spawnpoints(
+        &self,
+        role: i32,
+        reason: u8,
+    ) -> Option<&ConditionalSpawnpointData> {
+        self.handlers
+            .get(&role)?
+            .conditional
+            .iter()
+            .find(|row| row.reason == reason)
+    }
+
     pub fn new(roles: &[HumanRoleData], facility: &Facility, rng: &mut impl Rng) -> Self {
         let mut handlers = HashMap::new();
         let mut teams = HashMap::new();
@@ -1000,5 +1028,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod conditional_data_tests {
+    use super::*;
+    #[test]
+    fn conditional_spawn_data_preserves_reason_and_group_order() {
+        let data: SpawnpointHandlerData = serde_json::from_value(serde_json::json!({
+            "script":"ConditionalSpawnpointHandler",
+            "spawnpoints":[],
+            "conditional_spawnpoints":[
+                {"reason":5,"elevator_groups":[21,22],"bulkhead_names":[],"helicopter_count":0},
+                {"reason":3,"elevator_groups":[],"bulkhead_names":[],"helicopter_count":1}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(data.conditional_spawnpoints[0].reason, 5);
+        assert_eq!(data.conditional_spawnpoints[0].elevator_groups, [21, 22]);
+        assert_eq!(data.conditional_spawnpoints[1].helicopter_count, 1);
+        let old: SpawnpointHandlerData = serde_json::from_value(serde_json::json!({
+            "script":"ConditionalSpawnpointHandler", "spawnpoints":[]
+        }))
+        .unwrap();
+        assert!(old.conditional_spawnpoints.is_empty());
     }
 }

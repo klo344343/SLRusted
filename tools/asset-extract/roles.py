@@ -68,6 +68,16 @@ def _handler(ex, obj, ref) -> dict | None:
     handler_tree = ex.typetree(reader, handler_script) or {}
     return {
         "script": handler_script,
+        # Authored ConditionalSpawnpointHandler entries, kept separately from standard poses.
+        "conditional_spawnpoints": [
+            {
+                "reason": entry["Condition"],
+                "elevator_groups": [sp["_fGroup"] for sp in entry.get("ElevatorSpawnpoints", [])],
+                "bulkhead_names": [sp["_fDoorName"] for sp in entry.get("BulkheadSpawnpoints", [])],
+                "helicopter_count": len(entry.get("HelicopterSpawnpoints", [])),
+            }
+            for entry in handler_tree.get("_conditionalSpawnpoints", [])
+        ],
         # StandardSpawnpointHandler lists spawnpoints; ScpStandardSpawnpoint has a single one.
         "spawnpoints": [_spawnpoint(sp) for sp in handler_tree.get("Spawnpoints") or []]
         + ([_spawnpoint(handler_tree["_roomSpawnpoint"])] if "_roomSpawnpoint" in handler_tree else []),

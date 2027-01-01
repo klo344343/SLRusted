@@ -180,6 +180,10 @@ pub struct ChamberData {
     pub spawnpoint_destination_level: Option<usize>,
     #[serde(default)]
     pub reset_destination_level: Option<usize>,
+    #[serde(default)]
+    pub spawnpoint_padding: Option<f32>,
+    #[serde(default)]
+    pub spawnpoint_height_offset: Option<f32>,
     /// `ElevatorAutoReturn._destination` on enabled chamber components only.
     #[serde(default)]
     auto_return_destination_level: Option<usize>,
