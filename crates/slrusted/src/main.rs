@@ -4976,12 +4976,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                     let mut los = tick_runtime
                         .as_mut()
                         .and_then(|runtime| runtime.query_executor(&runtime_owner));
-                    for l in session.update_with_doors_and_los(
+                    for l in session.update_owner_with_doors_and_los(
                         &players,
                         &mut world,
                         &mut driver.mirror,
                         &ready_clients,
-                        Some(&doors),
+                        &mut doors,
                         los.as_mut()
                             .map(|worker| worker as &mut dyn sl_game::session::LineOfSightBatch),
                         now,
