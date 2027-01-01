@@ -6,7 +6,7 @@
 //! remaining item behaviour is implemented in the item modules (`medicines`
 //! consumables, `grenades` throwables, SCP usable items) and wired in `session`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mirror_proto::{NetworkReader, NetworkWriter, RemoteCall, function_hash};
 use serde::Deserialize;
@@ -1085,6 +1085,7 @@ pub struct Inventories {
     single_use: HashMap<u16, f32>,
     /// `KeycardItem.StartInspectTimes`, indexed by item serial.
     card_inspections: HashMap<u16, (i32, f64)>,
+    chaos_snakes: BTreeMap<u16, crate::keycards::snake::DisplayState>,
     item_messages: Vec<Vec<u8>>,
     radios: HashMap<u16, crate::item_states::RadioState>,
     radio_sent: HashMap<ConnectionId, Vec<u8>>,
@@ -1192,6 +1193,7 @@ impl Inventories {
             card_states: HashMap::new(),
             single_use: HashMap::new(),
             card_inspections: HashMap::new(),
+            chaos_snakes: BTreeMap::new(),
             item_messages: Vec::new(),
             radios: HashMap::new(),
             radio_sent: HashMap::new(),
@@ -2819,6 +2821,12 @@ impl Inventories {
         Some((0, item_type, w.into_bytes()))
     }
 
+    /// `ChaosKeycardItem.ServerOnNewPlayerConnected`: a template-only snapshot.
+    pub(crate) fn chaos_snake_snapshot(&self) -> Option<(u16, i32, Vec<u8>)> {
+        let payload = crate::keycards::snake::snapshot(self.chaos_snakes.iter())?;
+        Some((0, item::KEYCARD_CHAOS_INSURGENCY, payload))
+    }
+
     /// `KeycardItem.OnUsed`: notify every client about the currently held card.
     pub fn on_keycard_permission_used(
         &mut self,
@@ -2910,6 +2918,9 @@ impl Inventories {
         if category == category::ARMOR {
             self.dirty_capacity.insert(conn);
         }
+        // ChaosKeycardItem.OnRemoved ends the visual session even if the pickup
+        // survives and its item serial is reused by the next owner.
+        self.chaos_snakes.remove(&serial);
         // Firearms, Micro-HIDs, Jailbirds, Marshmallows and SCP-1509 stay in their
         // serial-indexed registries while on the ground.
         self.send(conn, players, world, server, now);
@@ -2972,6 +2983,7 @@ impl Inventories {
         self.release_pickup_serial(serial);
         self.custom_items.on_item_destroyed(serial);
         self.card_inspections.remove(&serial);
+        self.chaos_snakes.remove(&serial);
         self.single_use.remove(&serial);
         self.tape_uses.remove(&serial);
         self.firearms.on_removed(serial);
@@ -3134,6 +3146,29 @@ impl Inventories {
         now: f64,
     ) -> Result<(), mirror_proto::ReadError> {
         let (serial, item_type, data) = crate::firearms::read_autosync(payload)?;
+        if item_type == item::KEYCARD_CHAOS_INSURGENCY
+            && let [crate::keycards::autosync::CUSTOM, body @ ..] = data.as_slice()
+        {
+            if self.item_by_serial(conn, serial) != Some(item_type) {
+                return Ok(());
+            }
+            use crate::keycards::snake::Command;
+            match Command::read(body)? {
+                Command::Ignore => return Ok(()),
+                Command::Move(_) => {}
+                command => self.chaos_snakes.entry(serial).or_default().apply(command),
+            }
+            self.push_effects(
+                conn,
+                serial,
+                item_type,
+                vec![Effect::Rpc {
+                    to: crate::firearms::To::All,
+                    payload: data,
+                }],
+            );
+            return Ok(());
+        }
         if is_keycard(item_type) && data.first() == Some(&crate::keycards::autosync::INSPECT) {
             let [_, state @ (0 | 1)] = data.as_slice() else {
                 return Err(mirror_proto::ReadError::InvalidData(
@@ -4570,6 +4605,42 @@ mod tests {
             level_permissions(3, 3, 3),
             16 | 32 | 64 | 128 | 256 | 512 | 1 | 4 | 2 | 8
         );
+    }
+
+    #[test]
+    fn chaos_keycard_relays_snake_and_snapshots_the_visible_board() {
+        let mut inv = Inventories::new(ItemData::default());
+        let kind = item::KEYCARD_CHAOS_INSURGENCY;
+        inv.players.insert(
+            1,
+            PlayerInventory {
+                items: vec![(7, kind)],
+                current: 7,
+                ..Default::default()
+            },
+        );
+        let reset = [0, 0, 11, 0, 0, 11, 7];
+        let movement = [0, 2, 1, 0];
+        let step = [0, 0, 1, 1, 0];
+        for body in [&reset[..], &movement[..], &step[..]] {
+            let mut cmd = NetworkWriter::new();
+            crate::firearms::write_autosync(&mut cmd, 7, kind, body);
+            inv.on_autosync(1, cmd.as_bytes(), 0.0).unwrap();
+            let relayed = inv.take_outbox();
+            assert_eq!(relayed.len(), 1);
+            assert_eq!(relayed[0].serial, 7);
+            assert!(matches!(&relayed[0].effect,
+                Effect::Rpc { to: crate::firearms::To::All, payload } if payload == body
+            ));
+        }
+        let (serial, item_type, snapshot) = inv.chaos_snake_snapshot().unwrap();
+        assert_eq!((serial, item_type), (0, kind));
+        // Full sync: custom headers, item serial, food flag, zero movement,
+        // food cell, then the five remaining body cells after the first step.
+        assert_eq!(snapshot, [0, 1, 7, 0, 2, 0, 0, 11, 7, 5, 9, 5, 8, 5, 7, 5, 6, 5, 5, 5]);
+
+        inv.on_disconnected(1);
+        assert_eq!(inv.chaos_snake_snapshot().unwrap().2, [0, 1]);
     }
 
     #[test]
