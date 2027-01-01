@@ -21,6 +21,35 @@ pub const SQR_AUDIBLE_RANGE: f32 = 110.0;
 pub const EFFECT_DURATION: f32 = 32.0;
 /// `Scp1576Item.EquipUpdate` ignores the first 1.1 s of a use (`HornReturnDelay`).
 pub const WARNING_GATE: f64 = 1.1;
+const HORN_RETURN_SPEED: f32 = 0.4;
+pub(crate) const PICKUP: &str = "InventorySystem.Items.Usables.Scp1576.Scp1576Pickup";
+pub(crate) const PICKUP_HORN: &str = "_syncHorn";
+
+/// Server-owned horn position survives retirement of the current use.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Horn(f32);
+
+impl Horn {
+    pub(crate) fn from_pickup(value: u8) -> Self {
+        Self(f32::from(value) / 255.0)
+    }
+
+    pub(crate) fn pickup_byte(self) -> u8 {
+        (self.0 * 255.0).round_ties_even().clamp(0.0, 255.0) as u8
+    }
+
+    pub(crate) fn apply(&mut self, movement: HornMotion) {
+        self.0 = match movement {
+            HornMotion::Retract(dt) => (self.0 - dt * HORN_RETURN_SPEED).max(0.0),
+            HornMotion::Position(pos) => pos.clamp(0.0, 1.0),
+        };
+    }
+}
+
+pub(crate) enum HornMotion {
+    Retract(f32),
+    Position(f32),
+}
 /// `Scp1576Item.WarningDuration`: the spectator warning starts this long before the use ends.
 pub const WARNING_DURATION: f64 = 2.0;
 
@@ -225,15 +254,40 @@ impl Scp1576 {
     /// `Scp1576Item.EquipUpdate` / `OnHolstered`: the use completes into the effect, and the
     /// transmission ends after `TransmissionDuration` or when the item leaves the hands.
     pub fn advance(&mut self, held: &HashMap<ConnectionId, (u16, i32)>, now: f64) -> Vec<Event> {
+        self.advance_with_horn(held, now, 0.0, |_, _| {})
+    }
+
+    pub(crate) fn advance_with_horn(
+        &mut self,
+        held: &HashMap<ConnectionId, (u16, i32)>,
+        now: f64,
+        delta_time: f32,
+        mut update_horn: impl FnMut(u16, HornMotion),
+    ) -> Vec<Event> {
         let mut out = Vec::new();
         // StaticUnityMethods.OnUpdate sends a scheduled stop on the following frame.
         if std::mem::take(&mut self.warning_stop_pending) {
             out.push(Event::WarningStop);
         }
         for (&conn, u) in &mut self.uses {
+            let elapsed = now - u.start;
+            let equipped = held.get(&conn) == Some(&(u.serial, item::SCP1576));
+            let complete_at = self.use_time + TRANSMISSION_DURATION;
+            // EquipUpdate changes the held horn only. Manual cancellation and holstering
+            // keep its last position; natural expiry puts it at 1 before stopping.
+            if !u.stopping && equipped && elapsed >= f64::from(WARNING_GATE as f32) {
+                let movement = if elapsed >= complete_at {
+                    HornMotion::Position(1.0)
+                } else if elapsed >= self.use_time {
+                    HornMotion::Position((elapsed - self.use_time) as f32 / complete_at as f32)
+                } else {
+                    HornMotion::Retract(delta_time)
+                };
+                update_horn(u.serial, movement);
+            }
             let stop = u.stopping
-                || held.get(&conn) != Some(&(u.serial, item::SCP1576))
-                || (u.transmitting && now >= u.start + self.use_time + TRANSMISSION_DURATION);
+                || !equipped
+                || (u.transmitting && now >= u.start + complete_at);
             if stop {
                 Self::trigger_stop(
                     &mut self.warning_serials,
@@ -243,7 +297,6 @@ impl Scp1576 {
                 out.push(Event::Stop(conn, u.serial));
                 continue;
             }
-            let elapsed = now - u.start;
             if !u.warning_triggered
                 && elapsed >= WARNING_GATE
                 && elapsed < self.use_time
@@ -321,6 +374,37 @@ impl Scp1576 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_horn_moves_only_in_its_authored_use_phases() {
+        let mut module = Scp1576::default();
+        module.configure(4.0);
+        let held = HashMap::from([(1, (9, item::SCP1576))]);
+        let mut horn = Horn::from_pickup(204);
+        let advance = |module: &mut Scp1576, horn: &mut Horn, now, dt| {
+            module.advance_with_horn(&held, now, dt, |serial, movement| {
+                assert_eq!(serial, 9);
+                horn.apply(movement);
+            })
+        };
+        let request = |status| [status, 9, 0];
+        module.request(1, &request(0), held.get(&1).copied(), 0.0).unwrap();
+        advance(&mut module, &mut horn, 1.09, 0.1);
+        assert_eq!(horn.pickup_byte(), 204);
+        advance(&mut module, &mut horn, 1.2, 0.5);
+        assert_eq!(horn.pickup_byte(), 153);
+        advance(&mut module, &mut horn, 4.0, 0.01);
+        assert_eq!(horn.pickup_byte(), 0);
+        advance(&mut module, &mut horn, 21.0, 0.01);
+        assert_eq!(horn.pickup_byte(), 128); // RoundToInt ties to even.
+        module.request(1, &request(1), held.get(&1).copied(), 21.1).unwrap();
+        advance(&mut module, &mut horn, 21.1, 0.1);
+        assert_eq!(horn.pickup_byte(), 128);
+        module.request(1, &request(0), held.get(&1).copied(), 30.0).unwrap();
+        advance(&mut module, &mut horn, 34.0, 0.01);
+        advance(&mut module, &mut horn, 64.0, 0.01);
+        assert_eq!(horn.pickup_byte(), 255);
+    }
 
     fn hubs() -> Vec<Hub> {
         vec![
