@@ -2620,7 +2620,7 @@ fn wave_spawn(args: &[&str], sender: &Sender, ctx: &mut Ctx) -> Outcome {
             .map(|c| (c, ctx.auth.user_id(c).unwrap_or_default().to_owned()))
             .collect();
         ctx.session
-            .force_spawn_wave(wave, ctx.players, ctx.world, ctx.server, &ready, ctx.now);
+            .force_spawn_wave_with_doors(wave, ctx.players, ctx.world, ctx.server, &ready, ctx.now, Some(ctx.doors));
         let text = format!("{} force spawned {class}.", ctx.log_name(sender));
         game_changing(ctx, &text);
         return (

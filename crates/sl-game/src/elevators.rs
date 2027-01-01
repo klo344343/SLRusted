@@ -23,6 +23,7 @@ use crate::objects::{instantiate, set_sync_var};
 use crate::waypoints::Waypoints;
 
 pub(crate) mod gate_b_animation;
+pub mod miniwave_spawn;
 
 const CHAMBER: &str = "Interactables.Interobjects.ElevatorChamber";
 const MINIWAVE: &str = "Interactables.Interobjects.MiniwaveElevatorChamber";
@@ -180,6 +181,10 @@ pub struct ChamberData {
     pub spawnpoint_destination_level: Option<usize>,
     #[serde(default)]
     pub reset_destination_level: Option<usize>,
+    #[serde(default)]
+    pub spawnpoint_padding: Option<f32>,
+    #[serde(default)]
+    pub spawnpoint_height_offset: Option<f32>,
     /// `ElevatorAutoReturn._destination` on enabled chamber components only.
     #[serde(default)]
     auto_return_destination_level: Option<usize>,
@@ -1024,6 +1029,112 @@ impl Elevators {
         }
     }
 
+    /// Native ServerSetDestinationInstantly for the Surface spawn sequence.
+    /// Caller owns map mutation and must consume the relocation before any gameplay
+    /// movement queries; this is intentionally separate from an ordinary level request.
+    pub(crate) fn force_reset_miniwave(
+        &mut self,
+        schema: &Schema,
+        world: &mut World,
+        doors: &mut Doors,
+        waypoints: &mut Waypoints,
+        server: &mut MirrorServer,
+        group: i32,
+        now: f64,
+    ) -> bool {
+        let Some(c) = self
+            .chambers
+            .iter_mut()
+            .find(|c| c.group == group && c.data.chamber_kind == MINIWAVE)
+        else {
+            return false;
+        };
+        let Some(level) = c.data.reset_destination_level else {
+            // Do not guess missing authored reset geometry.
+            return false;
+        };
+        let Some(floor) = c.doors.get(level).copied() else {
+            return false;
+        };
+        // The native reset uses a sequence-clock-dependent rotation sampler.
+        // This primitive currently admits only same-rotation shafts, where the
+        // sampled value is independent of that clock and pickups need translation only.
+        if c.doors.iter().any(|d| {
+            let dot: f32 = d
+                .rotation
+                .iter()
+                .zip(floor.rotation)
+                .map(|(a, b)| a * b)
+                .sum();
+            (dot.abs() - 1.0).abs() > 0.0001
+        }) {
+            return false;
+        }
+        let Some(component) =
+            chamber_script(&c.template).and_then(|script| c.template.behaviour_index(script))
+        else {
+            return false;
+        };
+        let Some(object) = world.get_mut(c.net_id) else {
+            return false;
+        };
+        if set_sync_var(
+            schema,
+            &c.template,
+            object,
+            MINIWAVE,
+            "_syncDestinationLevel",
+            json!(level),
+        )
+        .is_err()
+        {
+            return false;
+        }
+
+        let old_position = c.position;
+        // The native reset reaches the arrival endpoint synchronously, then starts
+        // DoorOpening. Miniwave's own SetInnerDoor keeps its staging door closed.
+        let prior = c.doors[c.last_arrived.unwrap_or(c.destination)];
+        let going_up = prior.target[1] < floor.target[1];
+        (c.position, c.rotation) = c.data.travel_pose(prior, floor, going_up, true, 1.0);
+        c.destination = level;
+        c.last_set = Some(level);
+        c.last_arrived = Some(level);
+        c.queued = None;
+        c.pending_relocation = false;
+        c.sequence = Sequence::DoorOpening;
+        c.started = now;
+        c.door_progress = c.inner_door_progress(0.0);
+
+        object.position = c.position;
+        object.rotation = c.rotation;
+        doors.set_open(world, floor.net_id, true);
+        c.sync_dynamic_lock(world, doors);
+        waypoints.set_movable(
+            c.waypoint,
+            c.position,
+            c.rotation,
+            c.data.bounds_center,
+            c.bounds_size,
+        );
+        self.relocations.push(ChamberRelocation {
+            net_id: c.net_id,
+            offset: std::array::from_fn(|i| c.position[i] - old_position[i]),
+        });
+
+        let mut writer = mirror_proto::NetworkWriter::new();
+        writer.write_i32(level as i32);
+        world.send_rpc(server, mirror_proto::RemoteCall {
+            net_id: c.net_id,
+            component_index: component as u8,
+            function_hash: mirror_proto::function_hash(
+                "System.Void Interactables.Interobjects.ElevatorChamber::ServerSetDestinationInstantly(System.Int32)"
+            ),
+            payload: writer.into_bytes(),
+        }, true, sl_net::server::RELIABLE, now);
+        true
+    }
+
     /// The start of `UpdateDestination`: a queued level is taken once the chamber is ready.
     pub fn apply_queued(&mut self, schema: &Schema, world: &mut World) {
         for i in 0..self.chambers.len() {
@@ -1444,6 +1555,184 @@ mod chamber_motion_tests {
             pre_infinity: 2,
             post_infinity: 2,
         }
+    }
+
+    #[test]
+    fn miniwave_reset_is_atomic_and_keeps_native_door_opening_phase() {
+        use mirror_proto::{
+            Message,
+            component::{ComponentState, SyncVars},
+            messages::Spawn,
+            unbatch,
+        };
+        use rand::rngs::mock::StepRng;
+        use sl_net::{ConnectionId, ServerConfig, world::NetObject};
+        use sl_proto::templates::BehaviourTemplate;
+
+        fn join(server: &mut MirrorServer, world: &mut World, conn: ConnectionId, now: f64) {
+            server.on_connected(conn, now);
+            world
+                .add_player(server, conn, NetObject::new(0, 100, vec![]), now)
+                .unwrap();
+        }
+
+        fn chamber_spawns(
+            server: &mut MirrorServer,
+            chamber_id: u32,
+            now: f64,
+        ) -> Vec<(ConnectionId, Spawn)> {
+            server.flush(now);
+            let mut spawns = Vec::new();
+            while let Some(transmit) = server.poll_transmit() {
+                for frame in unbatch(&transmit.data).unwrap().1 {
+                    if let Some(Message::Spawn(spawn)) = Message::decode(frame).unwrap()
+                        && spawn.net_id == chamber_id
+                    {
+                        spawns.push((transmit.conn, spawn));
+                    }
+                }
+            }
+            spawns
+        }
+
+        let mut world = World::new();
+        let mut server = MirrorServer::new(ServerConfig::default());
+        let schema = std::sync::Arc::new(Schema {
+            game_version: None,
+            messages: Vec::new(),
+            behaviours: Vec::new(),
+            writers: [(
+                "byte".into(),
+                "Mirror.NetworkWriterExtensions::WriteByte".into(),
+            )]
+            .into(),
+            generated_writers: Default::default(),
+            status_effects: Default::default(),
+            central_master_key_pem: None,
+            enums: Vec::new(),
+        });
+        let mut doors = Doors::new(schema.clone());
+        let mut waypoints = Waypoints::default();
+        let script = MINIWAVE;
+        let template = ObjectTemplate {
+            scene_id: 0,
+            asset_id: 7,
+            server_only: false,
+            object: "test chamber".into(),
+            local_scale: [1.0; 3],
+            local_position: [5.0, -20.0, 5.0],
+            local_rotation: [0.0, 0.0, 0.0, 1.0],
+            net_id_waypoint: false,
+            colliders: Vec::new(),
+            behaviours: vec![BehaviourTemplate {
+                script: script.into(),
+                path: "test chamber".into(),
+                enabled: true,
+                state: ComponentState::new(SyncVars::new(vec![3], vec![vec![0]; 3]), 0),
+                custom_serialize: None,
+                unset: Vec::new(),
+                sync_vars: ["AssignedGroup", "_syncDestinationLevel", "_waypointId"]
+                    .map(|name| (name.into(), "byte".into()))
+                    .to_vec(),
+                effects: Vec::new(),
+                settings: Default::default(),
+                door: None,
+                blast: None,
+                elevator: None,
+                airlock: None,
+                decontamination: Vec::new(),
+            }],
+        };
+
+        // NetworkServer.Spawn comes before the chamber first applies its floor pose.
+        let mut data = chamber_data();
+        data.asset_id = template.asset_id;
+        data.chamber_kind = script.into();
+        data.reset_destination_level = Some(0);
+        data.spawnpoint_destination_level = Some(1);
+        let mut elevators = Elevators::new(ElevatorData {
+            default: data,
+            custom: Vec::new(),
+        });
+        let floor_rotation = [0.0, 1.0, 0.0, 0.0];
+        let first = floor_door(20.0, floor_rotation, [1.0; 3]);
+        let second = floor_door(60.0, floor_rotation, [1.0; 3]);
+        let group = group::SZ_MINIWAVE_SPAWN_01;
+        elevators.doors.insert(group, vec![first, second]);
+
+        join(&mut server, &mut world, 1, 0.0);
+        let templates = Templates {
+            prefabs: [(template.asset_id, template.clone())].into(),
+            ..Default::default()
+        };
+        assert!(
+            elevators
+                .spawn_chambers(
+                    &schema,
+                    &templates,
+                    &mut world,
+                    &mut server,
+                    &mut StepRng::new(0, 0),
+                    0.1,
+                )
+                .is_empty()
+        );
+        let id = elevators.chambers[0].net_id;
+
+        let _ = chamber_spawns(&mut server, id, 0.1);
+        elevators.update(&mut world, &mut doors, &mut waypoints, 1.0);
+        let c = &mut elevators.chambers[0];
+        c.position = [0.0, 60.0, 0.0];
+        c.last_arrived = Some(1);
+        c.last_set = Some(1);
+        c.destination = 1;
+        c.queued = Some(1);
+        c.sequence = Sequence::MovingAway;
+        c.pending_relocation = true;
+
+        assert!(elevators.force_reset_miniwave(
+            &schema,
+            &mut world,
+            &mut doors,
+            &mut waypoints,
+            &mut server,
+            group,
+            2.0
+        ));
+        let c = &elevators.chambers[0];
+        assert_eq!(c.position, first.target);
+        assert_eq!(c.last_arrived, Some(0));
+        assert_eq!(c.last_set, Some(0));
+        assert_eq!(c.queued, None);
+        assert_eq!(c.sequence, Sequence::DoorOpening);
+        assert_eq!(c.door_progress, 0.0);
+        assert!(!c.pending_relocation);
+        assert_eq!(world.get(id).unwrap().position, first.target);
+        let relocations: Vec<_> = elevators.take_relocations().collect();
+        assert_eq!(relocations.len(), 1);
+        assert_eq!(relocations[0].offset, [0.0, -40.0, 0.0]);
+        // Existing clients receive the stock RPC; a new peer sees the reset pose.
+        server.flush(2.0);
+        let mut rpc_seen = false;
+        while let Some(transmit) = server.poll_transmit() {
+            for frame in unbatch(&transmit.data).unwrap().1 {
+                if let Some(Message::Rpc(rpc)) = Message::decode(frame).unwrap() {
+                    if rpc.net_id == id
+                        && rpc.function_hash
+                            == mirror_proto::function_hash(
+                                "System.Void Interactables.Interobjects.ElevatorChamber::ServerSetDestinationInstantly(System.Int32)",
+                            )
+                    {
+                        assert_eq!(rpc.payload, 0_i32.to_le_bytes());
+                        rpc_seen = true;
+                    }
+                }
+            }
+        }
+        assert!(rpc_seen);
+        join(&mut server, &mut world, 2, 2.1);
+        let reset = chamber_spawns(&mut server, id, 2.1);
+        assert_eq!(reset[0].1.position, first.target);
     }
 
     #[test]
