@@ -885,6 +885,101 @@ fn claw_payload(z: f32, targets: &[(i32, f32)]) -> Vec<u8> {
     w.into_bytes()
 }
 
+/// A living dummy is a gameplay target exactly like a connected Class-D,
+/// not a transport recipient. Move the normal human out of the way in the
+/// dummy variant and use the same actual extracted role data in both cases.
+fn melee_target(f: &mut Fixture, dummy: bool, now: f64) -> ConnectionId {
+    if !dummy {
+        return 2;
+    }
+    f.session.set_role(
+        2,
+        role::SPECTATOR,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        now,
+        &mut f.rng,
+    );
+    let (conn, _) = f
+        .players
+        .spawn_dummy(&mut f.world, &mut f.server, "Dummy", now)
+        .unwrap();
+    f.session.on_player_added(conn);
+    f.session.set_role(
+        conn,
+        role::CLASS_D,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        now,
+        &mut f.rng,
+    );
+    assert!(f.players.is_dummy(conn) && !f.players.is_dummy(1));
+    conn
+}
+
+#[test]
+fn claw_contacts_normal_and_dummy_after_entering_hearing_range() {
+    for dummy in [false, true] {
+        let Some(mut f) = fixture() else { return };
+        f.world.on_ready(&mut f.server, 1, 0.6);
+        f.world.on_ready(&mut f.server, 2, 0.6);
+        let target = melee_target(&mut f, dummy, 0.7);
+        assert!(f.session.teleport(1, [0.0, 0.0, 0.0], &mut f.server, 0.8));
+        assert!(
+            f.session
+                .teleport(target, [0.0, 0.0, 12.0], &mut f.server, 0.8)
+        );
+        let target_id = f.players.get(target).unwrap().player_id;
+        let has_position = |f: &mut Fixture, now| {
+            f.messages(now)
+                .into_iter()
+                .filter(|(conn, _)| *conn == 1)
+                .any(|(_, bytes)| {
+                    let (id, payload) = unpack(&bytes).unwrap();
+                    if id != message_id(sl_game::fpc::FPC_POSITION) {
+                        return false;
+                    }
+                    let mut reader = NetworkReader::new(payload);
+                    let count = reader.read_u16().unwrap();
+                    let mut found = false;
+                    for _ in 0..count {
+                        let id = read_player_id(&mut reader).unwrap();
+                        let data = SyncData::read(&mut reader).unwrap();
+                        found |= id == target_id && data.position.is_some();
+                    }
+                    found
+                })
+        };
+        // Flush initial role setup. After approach the position must be refreshed
+        // normally, and the same target must accept an ordinary claw.
+        f.update(1.0);
+        let _ = has_position(&mut f, 1.0);
+        assert!(
+            f.session
+                .teleport(target, [0.0, 0.0, 1.0], &mut f.server, 1.1)
+        );
+        f.update(1.2);
+        assert!(
+            has_position(&mut f, 1.2),
+            "near target position: dummy={dummy}"
+        );
+        let before = f.session.health(target).unwrap().health;
+        f.command(
+            1,
+            f.params.claw,
+            &claw_payload(0.0, &[(target_id, 1.0)]),
+            1.4,
+        );
+        assert_eq!(
+            f.session.health(target).unwrap().health,
+            before - 40.0,
+            "ordinary claw: dummy={dummy}"
+        );
+    }
+}
+
 #[test]
 fn claw_damages_and_kills() {
     let Some(mut f) = fixture() else { return };
@@ -1010,44 +1105,54 @@ fn grounded_focus_jump_starts_lunge_before_following_fast_client_positions() {
 }
 
 #[test]
-fn focus_enables_the_lunge_and_the_lunge_kills() {
-    let Some(mut f) = fixture() else { return };
-    place(&mut f.session, 1, 0.0, 0);
-    place(&mut f.session, 2, 0.5, 32768);
-    f.update(1.0);
-    // Hold the focus key (Ctrl).
-    let mut hold = NetworkWriter::new();
-    hold.write_bool(true);
-    f.command(1, f.params.focus_key, hold.as_bytes(), 1.1);
-    // The focus reaches full after 2 s (transition 0.5/s).
-    let mut now = 1.1;
-    for _ in 0..30 {
-        now += 0.1;
-        f.update(now);
+fn focus_enables_the_lunge_against_normal_and_dummy() {
+    for dummy in [false, true] {
+        let Some(mut f) = fixture() else { return };
+        let target = melee_target(&mut f, dummy, 0.7);
+        place(&mut f.session, 1, 0.0, 0);
+        assert!(
+            f.session
+                .teleport(target, [0.0, 0.0, 0.5], &mut f.server, 0.8)
+        );
+        f.update(1.0);
+        // Hold the focus key (Ctrl).
+        let mut hold = NetworkWriter::new();
+        hold.write_bool(true);
+        f.command(1, f.params.focus_key, hold.as_bytes(), 1.1);
+        // The focus reaches full after 2 s (transition 0.5/s).
+        let mut now = 1.1;
+        for _ in 0..30 {
+            now += 0.1;
+            f.update(now);
+        }
+        // The lunge: the first message triggers it, the second carries the target.
+        let victim_id = f.players.get(target).unwrap().player_id;
+        let mut payload = NetworkWriter::new();
+        RelativePosition {
+            waypoint: 32,
+            x: 0,
+            y: 0,
+            z: 0,
+            out_of_range: false,
+        }
+        .write(&mut payload);
+        write_player_id(&mut payload, victim_id);
+        RelativePosition {
+            waypoint: 32,
+            x: 0,
+            y: 0,
+            z: 128,
+            out_of_range: false,
+        }
+        .write(&mut payload);
+        f.command(1, f.params.lunge, payload.as_bytes(), now + 0.1);
+        // The lunge deals 120 damage: the Class-D (100 HP) dies.
+        assert_eq!(
+            f.session.role(target).unwrap().role,
+            role::SPECTATOR,
+            "lunge: dummy={dummy}"
+        );
     }
-    // The lunge: the first message triggers it, the second carries the target.
-    let victim_id = f.players.get(2).unwrap().player_id;
-    let mut payload = NetworkWriter::new();
-    RelativePosition {
-        waypoint: 32,
-        x: 0,
-        y: 0,
-        z: 0,
-        out_of_range: false,
-    }
-    .write(&mut payload);
-    write_player_id(&mut payload, victim_id);
-    RelativePosition {
-        waypoint: 32,
-        x: 0,
-        y: 0,
-        z: 128,
-        out_of_range: false,
-    }
-    .write(&mut payload);
-    f.command(1, f.params.lunge, payload.as_bytes(), now + 0.1);
-    // The lunge deals 120 damage: the Class-D (100 HP) dies.
-    assert_eq!(f.session.role(2).unwrap().role, role::SPECTATOR);
 }
 
 #[test]
