@@ -1040,6 +1040,7 @@ impl Scp939 {
         // The native Update first advances the state using the previous target,
         // then computes the next target. This is a simulation-frame timer, not
         // a position-distribution timer.
+        let previous_focus_state = self.focus_state;
         self.focus_state = (self.focus_state
             + dt * if self.focus_target() {
                 p.focus_transition_speed
@@ -1047,6 +1048,12 @@ impl Scp939 {
                 -p.focus_transition_speed
             })
         .clamp(0.0, 1.0);
+        if previous_focus_state < 1.0 && self.focus_state == 1.0 && Self::lunge_trace_enabled() {
+            eprintln!(
+                "scp939 lunge QA: focus-ready, now={now:.3}, sim={:.3}, grounded={}",
+                ctx.simulation_now, me.grounded
+            );
+        }
         if self.focus_target() {
             self.focus_frozen_rot = ctx
                 .waypoints
@@ -1068,6 +1075,12 @@ impl Scp939 {
                 self.focus_frozen_at = now;
             }
             self.focus_target = target;
+            if Self::lunge_trace_enabled() {
+                eprintln!(
+                    "scp939 lunge QA: focus-target={target}, now={now:.3}, sim={:.3}, grounded={}",
+                    ctx.simulation_now, me.grounded
+                );
+            }
             self.focus_send_cooldown = AbilityCooldown::default();
         }
         if self.focus_target() {
