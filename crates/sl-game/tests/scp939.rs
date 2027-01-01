@@ -1085,7 +1085,7 @@ fn focus_jump_at_cadence(f: &mut Fixture, y: f32, cadence: &[f64], hold_seconds:
     );
     let mut hold = NetworkWriter::new();
     hold.write_bool(true);
-    f.command(1, f.params.focus_key, hold.as_bytes(), 1.01);
+    f.command(1, f.params.focus_key, hold.as_bytes(), 1.0);
     let mut now = 1.0;
     let mut frame = 0;
     let end = now + hold_seconds;
@@ -1105,13 +1105,31 @@ fn focus_jump_at_cadence(f: &mut Fixture, y: f32, cadence: &[f64], hold_seconds:
     .write(&mut packet);
     assert!(f.session.on_fpc_from_client(1, packet.as_bytes()));
     now += cadence[frame % cadence.len()];
+    frame += 1;
     f.update(now);
-    let actions = f.rpcs(1, f.params.lunge, now);
+    assert!(
+        !f.session.fpc_state(1).unwrap().grounded,
+        "focus jump must take off on the first owner frame: {cadence:?}"
+    );
+    // Mirror batches state RPCs separately from owner simulation. At 120 Hz
+    // the already-triggered jump can precede the next network batch.
+    let mut actions = f.rpcs(1, f.params.lunge, now);
+    let deadline = now + 0.1;
+    while !actions
+        .iter()
+        .any(|a| a.as_slice() == [sl_game::scp939::lunge_state::TRIGGERED])
+        && now < deadline
+    {
+        now += cadence[frame % cadence.len()];
+        frame += 1;
+        f.update(now);
+        actions.extend(f.rpcs(1, f.params.lunge, now));
+    }
     assert!(
         actions
             .iter()
             .any(|a| a.as_slice() == [sl_game::scp939::lunge_state::TRIGGERED]),
-        "grounded focus jump must announce the lunge"
+        "grounded focus jump must announce the lunge: {cadence:?}, {actions:?}"
     );
     now
 }
@@ -1127,8 +1145,8 @@ fn focus_reaches_lunge_readiness_on_every_owner_frame_cadence() {
         let y = lunge_floor(&mut f);
         let now = focus_jump_at_cadence(&mut f, y, &cadence, 2.2);
         assert!(
-            now < 3.25,
-            "two-second focus should not stretch with network cadence: {cadence:?}"
+            now < 3.35,
+            "two-second focus plus bounded network batch should not stretch with network cadence: {cadence:?}"
         );
         assert!(
             !f.session.fpc_state(1).unwrap().grounded,
@@ -1141,7 +1159,7 @@ fn focus_reaches_lunge_readiness_on_every_owner_frame_cadence() {
 fn grounded_focus_jump_starts_lunge_before_following_fast_client_positions() {
     let Some(mut f) = fixture() else { return };
     let y = lunge_floor(&mut f);
-    focus_jump(&mut f, y);
+    let now = focus_jump(&mut f, y);
     let jumped = f.session.role(1).unwrap().position;
     let mut follow = NetworkWriter::new();
     SyncData {
@@ -1156,7 +1174,7 @@ fn grounded_focus_jump_starts_lunge_before_following_fast_client_positions() {
     }
     .write(&mut follow);
     assert!(f.session.on_fpc_from_client(1, follow.as_bytes()));
-    f.update(4.0 + 2.0 / 60.0);
+    f.update(now + 1.0 / 60.0);
     let moved = f.session.role(1).unwrap().position;
     assert!(
         moved[2] > jumped[2] + 0.05,
