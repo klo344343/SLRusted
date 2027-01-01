@@ -3,7 +3,7 @@
 use mirror_proto::{NetworkWriter, message_id, unbatch, unpack};
 use sl_game::{
     fpc::SyncData,
-    geometry::{Vec3, dot, rotate, sub, yaw_rotation},
+    geometry::{Vec3, dot, multiply, rotate, sub, yaw_rotation},
     motor::state,
     player::{PlayerConfig, PlayerFactory},
     players::Players,
@@ -75,7 +75,9 @@ fn scene(frame: &Frame, data: &ColliderFile) -> PhysicsWorld {
     let mut shapes = vec![box_at([0., -0.25, 0.], [48., 0.5, 48.], [0., 0., 0., 1.])];
     let mut meshes = Vec::new();
     match frame.shape.as_str() {
-        "box" | "corner_box" => shapes.push(box_at(point(1.6, 2., 0.), [0.2, 4., 30.], q)),
+        "box" | "corner_box" | "wall_step" | "wall_ramp" => {
+            shapes.push(box_at(point(1.6, 2., 0.), [0.2, 4., 30.], q))
+        }
         "mesh" | "corner_mixed" => {
             let mut verts = Vec::new();
             let mut tris = Vec::new();
@@ -99,6 +101,19 @@ fn scene(frame: &Frame, data: &ColliderFile) -> PhysicsWorld {
     if matches!(frame.shape.as_str(), "corner_box" | "corner_mixed") {
         // Same perpendicular cap as the clean Unity L-junction, at local z=2.0.
         shapes.push(box_at(point(0., 2., 2.1), [12., 4., 0.2], q));
+    }
+    if frame.shape == "wall_step" {
+        // Step surface begins at z=.4 with an 18cm rise, below the authored step offset.
+        shapes.push(box_at(point(0., 0.09, 8.4), [12., 0.18, 16.], q));
+    }
+    if frame.shape == "wall_ramp" {
+        // Match the native 8-degree walkable ramp's top plane and authored box thickness.
+        let angle = 8.0_f32.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        let (sh, ch) = (-0.5 * angle).sin_cos();
+        let rotation = multiply(q, [sh, 0., 0., ch]);
+        let center = point(0., sin * 6. - 0.1 * cos, 0.4 + cos * 6. + 0.1 * sin);
+        shapes.push(box_at(center, [12., 0.2, 12.], rotation));
     }
     PhysicsWorld::new(
         Layers {
@@ -309,7 +324,16 @@ impl OwnerCadence {
 
 /// Both extensions replay the same ordinary movement entry point as the first fixture. Network
 /// I/O remains in memory. All source geometry is synthetic, and there is no second character.
-fn replay_at_owner_cadence(frames: &[Frame], cadences: &[OwnerCadence], corner: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayFamily {
+    Wall,
+    Corner,
+    ElevatedSupport,
+}
+
+fn replay_at_owner_cadence(frames: &[Frame], cadences: &[OwnerCadence], family: ReplayFamily) {
+    let corner = family == ReplayFamily::Corner;
+    let support = family == ReplayFamily::ElevatedSupport;
     let root = PathBuf::from(std::env::var_os("SLRUSTED_TEST_DATA").expect("admitted PB2 data"));
     let schema = Arc::new(sl_proto::Schema::load(&root.join("schema/schema.json")).unwrap());
     assert_eq!(schema.game_version.as_deref(), Some("15.0.0"));
@@ -339,7 +363,8 @@ fn replay_at_owner_cadence(frames: &[Frame], cadences: &[OwnerCadence], corner: 
         );
         // At non-60Hz include all neutral-pitch controls and both ordinary endpoint-pitch
         // oblique slides. Corner fixture runs every case independently.
-        if !corner && first.pitch != 0.0 && !first.case.starts_with("oblique_") {
+        if family == ReplayFamily::Wall && first.pitch != 0.0 && !first.case.starts_with("oblique_")
+        {
             continue;
         }
         let native_land = case
@@ -362,6 +387,16 @@ fn replay_at_owner_cadence(frames: &[Frame], cadences: &[OwnerCadence], corner: 
             assert!(
                 dot(native_land.position, normal) > 1.0 && dot(native_land.position, tangent) > 1.5,
                 "native corner not reached: {}",
+                first.case
+            );
+        }
+        if support {
+            assert!(matches!(first.shape.as_str(), "wall_step" | "wall_ramp"));
+            // Fail closed rather than treating an ordinary floor landing as a support test.
+            assert!(
+                native_land.position[1] > first.before[1] + 0.08
+                    && dot(native_land.position, normal) > 1.0,
+                "native elevated support/side wall not reached: {}",
                 first.case
             );
         }
@@ -498,10 +533,26 @@ fn replay_at_owner_cadence(frames: &[Frame], cadences: &[OwnerCadence], corner: 
             let final_p = session.role(1).unwrap().position;
             let final_d = sub(final_p, native_land.position);
             let final_h = final_d[0].hypot(final_d[2]);
+            let final_y = final_d[1].abs();
+            // Verify actual support, not only a similar y coordinate. For the elevated case
+            // compute the top plane from the synthetic scene and allow authored skin recovery.
+            let support_penetration = if support {
+                let z = dot(final_p, tangent);
+                let top = if first.shape == "wall_step" {
+                    0.18
+                } else {
+                    (z - 0.4) * 8.0_f32.to_radians().tan()
+                };
+                z < 0.4
+                    || final_p[1] - 1.875 / 2.0 < top - 0.065
+                    || !session.fpc_state(1).unwrap().grounded
+            } else {
+                false
+            };
             let flight = launch_at.zip(landed_at).map(|(a, b)| b - a);
             let end_error = landed_at.map(|b| (b - native_land_at).abs());
             let line = format!(
-                "{} {:?}: server_dt_end={:?} native={native_duration:.5} landing_phase={end_error:?} overrides={overrides} penetration={penetration} max_h={max_horizontal_error:.4} max_y={max_vertical_error:.4} final_h={final_h:.4}",
+                "{} {:?}: server_dt_end={:?} native={native_duration:.5} landing_phase={end_error:?} overrides={overrides} penetration={penetration} support_penetration={support_penetration} max_h={max_horizontal_error:.4} max_y={max_vertical_error:.4} final_h={final_h:.4} final_y={final_y:.4}",
                 first.case, cadence, flight
             );
             eprintln!("{line}");
@@ -512,12 +563,14 @@ fn replay_at_owner_cadence(frames: &[Frame], cadences: &[OwnerCadence], corner: 
                 || flight.is_none_or(|t| (t - native_duration).abs() > 0.05)
                 || end_error.is_none_or(|t| t > 0.05)
                 || final_h > 0.35
+                || (support && final_y > 0.12)
+                || support_penetration
             {
                 failures.push(line);
             }
         }
     }
-    let expected = if corner { 6 } else { 7 * 2 };
+    let expected = (if family == ReplayFamily::Wall { 7 } else { 6 }) * cadences.len();
     assert_eq!(tested, expected, "fixture must not silently skip cases");
     assert!(
         failures.is_empty(),
@@ -535,7 +588,7 @@ fn pb2_scp939_ordinary_flight_at_high_and_variable_owner_cadence() {
     replay_at_owner_cadence(
         &frames,
         &[OwnerCadence::Fixed190, OwnerCadence::Jitter190],
-        false,
+        ReplayFamily::Wall,
     );
 }
 
@@ -546,5 +599,33 @@ fn pb2_scp939_ordinary_flight_lands_at_box_and_mixed_wall_corners() {
         std::env::var_os("SLRUSTED_CCT939_CORNER_NATIVE").expect("native corner CSV"),
     ));
     assert_eq!(frames.len(), 600);
-    replay_at_owner_cadence(&frames, &[OwnerCadence::Fixed60], true);
+    replay_at_owner_cadence(&frames, &[OwnerCadence::Fixed60], ReplayFamily::Corner);
+}
+
+#[test]
+#[ignore = "requires admitted PB2 data and the existing native-run18 corner CSV"]
+fn pb2_scp939_ordinary_corner_landing_at_high_and_variable_owner_cadence() {
+    let frames = load_frames(PathBuf::from(
+        std::env::var_os("SLRUSTED_CCT939_CORNER_NATIVE").expect("native-run18 corner CSV"),
+    ));
+    assert_eq!(frames.len(), 600);
+    replay_at_owner_cadence(
+        &frames,
+        &[OwnerCadence::Fixed190, OwnerCadence::Jitter190],
+        ReplayFamily::Corner,
+    );
+}
+
+#[test]
+#[ignore = "requires admitted PB2 data and clean Unity Cct939SupportParity CSV"]
+fn pb2_scp939_ordinary_flight_lands_on_wall_adjacent_step_and_ramp() {
+    let frames = load_frames(PathBuf::from(
+        std::env::var_os("SLRUSTED_CCT939_SUPPORT_NATIVE").expect("native support CSV"),
+    ));
+    assert_eq!(frames.len(), 600);
+    replay_at_owner_cadence(
+        &frames,
+        &[OwnerCadence::Fixed60, OwnerCadence::Jitter190],
+        ReplayFamily::ElevatedSupport,
+    );
 }
