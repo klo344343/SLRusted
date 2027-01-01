@@ -270,6 +270,12 @@ mod tests {
             tick(&mut session, &players, &mut world, &mut server, 2.3);
             expect(&[20]);
             assert_eq!(session.effects.intensity(1, Effect::Invisible), 0);
+            // After a successful cancellation, stock AllowHolster permits the
+            // previously rejected deselection. This also makes the next selection real.
+            assert_eq!(
+                session.on_select_item(1, &[0, 0], &players, &mut world, &mut server, 2.4),
+                Some((0, -1))
+            );
             assert_eq!(
                 session.on_select_item(
                     1,

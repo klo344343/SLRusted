@@ -16171,6 +16171,15 @@ mod pickup_serial_reservation_tests {
             server.on_connected(conn, 0.0);
             server.set_ready(conn);
         }
+        session.inventories_mut().unwrap().grant_loadout(
+            2,
+            role::CLASS_D,
+            &players,
+            &mut world,
+            &mut server,
+            0.0,
+        );
+        assert!(session.inventories().unwrap().can_collect(2, item::SCP1576));
         let serial = session
             .inventories_mut()
             .unwrap()
