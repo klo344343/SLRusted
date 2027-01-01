@@ -16424,7 +16424,8 @@ mod pickup_serial_reservation_tests {
         let mut data = ItemData::default();
         data.categories.insert(item::RADIO, crate::inventory::category::RADIO);
         session.set_inventories(Inventories::new(data));
-        let players = Players::test_roster(&[(1, 10)]);
+        let mut players = Players::test_roster(&[(1, 10)]);
+        players.factory = crate::player::PlayerFactory::test_stub_with_strangled_effect();
         let mut world = World::new();
         let mut server = MirrorServer::new(sl_net::ServerConfig::default());
         let inventory = session.inventories.as_mut().unwrap();
@@ -16433,9 +16434,11 @@ mod pickup_serial_reservation_tests {
         assert!(session.on_item_state_message(1, msg, &[0]));
         assert!(session.inventories.as_ref().unwrap().radio_state(serial).unwrap().enabled);
         session.effects.enable(1, Status::Strangled, 5.0, 0.0, &players, &mut world);
+        assert!(session.effects.active(1, Status::Strangled, session.simulation_now));
         assert!(session.on_item_state_message(1, msg, &[1]));
         assert!(session.inventories.as_ref().unwrap().radio_state(serial).unwrap().enabled);
         session.effects.disable(1, Status::Strangled, &players, &mut world);
+        assert!(!session.effects.active(1, Status::Strangled, session.simulation_now));
         assert!(session.on_item_state_message(1, msg, &[1]));
         assert!(!session.inventories.as_ref().unwrap().radio_state(serial).unwrap().enabled);
     }
