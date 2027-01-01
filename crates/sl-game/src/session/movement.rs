@@ -2823,6 +2823,9 @@ mod tests {
 
         let mut moving = input;
         moving.target = Some([0.08, start[1], 0.0]);
+        // Give the control an already-authorized nonzero vertical limit so the
+        // existing strict follow boundary actually exercises horizontal movement.
+        moving.vertical.velocity = 0.1;
         let mut horizontal = solve_motor(&floor, moving, |_| {});
         let expected = horizontal;
         assert!(expected.vertical.grounded && expected.position[0] > start[0]);
