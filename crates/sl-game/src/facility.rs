@@ -103,6 +103,86 @@ fn gameplay_light_index(object: &Object) -> Option<usize> {
         .then_some(index)
 }
 
+const ESCAPE_BARRIER: &str = "EscapeBarrier";
+
+#[derive(serde::Deserialize)]
+struct EscapeBarrierSettings {
+    center: Vec3,
+    extents: Vec3,
+    chaos_frames: Vec<[i32; 2]>,
+}
+
+struct EscapeBarrier {
+    center: Vec3,
+    extents: Vec3,
+    chaos_frames: Vec<[i32; 2]>,
+}
+
+impl EscapeBarrier {
+    fn new(
+        template: &ObjectTemplate,
+        position: Vec3,
+        rotation: [f32; 4],
+        scale: Vec3,
+    ) -> Option<Self> {
+        let behaviour = &template.behaviours[template.behaviour_index(ESCAPE_BARRIER)?];
+        if !behaviour.enabled || behaviour.sync_var_index("_barrierOpenBitmask").is_none() {
+            return None;
+        }
+        let settings: EscapeBarrierSettings =
+            serde_json::from_value(behaviour.settings.get("escape_barrier")?.clone()).ok()?;
+        if settings.chaos_frames.is_empty()
+            || settings.chaos_frames.len() > u8::BITS as usize
+            || settings
+                .chaos_frames
+                .iter()
+                .any(|[first, last]| *first < 0 || first > last)
+            || !settings
+                .center
+                .iter()
+                .chain(settings.extents.iter())
+                .all(|v| v.is_finite())
+            || settings.extents.iter().any(|v| *v <= 0.0)
+        {
+            return None;
+        }
+        // CullingMath.TransformBounds transforms the center including object scale,
+        // but rotates the serialized bounds size and takes its absolute value.
+        let center = add(
+            position,
+            rotate(
+                rotation,
+                std::array::from_fn(|i| settings.center[i] * scale[i]),
+            ),
+        );
+        let extents = rotate(rotation, settings.extents).map(f32::abs);
+        Some(Self {
+            center,
+            extents,
+            chaos_frames: settings.chaos_frames,
+        })
+    }
+
+    fn mask(&self, roles: &HashMap<ConnectionId, crate::roles::PlayerRole>, car_frame: i32) -> u8 {
+        let civilian_near = roles.values().any(|player| {
+            matches!(
+                player.role,
+                crate::roles::role::CLASS_D | crate::roles::role::SCIENTIST
+            ) && (0..3).all(|i| (player.position[i] - self.center[i]).abs() <= self.extents[i])
+        });
+        self.chaos_frames
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, [first, last])| {
+                if civilian_near || (*first..=*last).contains(&car_frame) {
+                    mask | (1 << i)
+                } else {
+                    mask
+                }
+            })
+    }
+}
+
 #[derive(Default)]
 pub struct FacilityObjects {
     pub objects: HashMap<u32, Object>,
@@ -111,6 +191,7 @@ pub struct FacilityObjects {
     // Registration in map spawn order mirrors the native OnPlayerAdded subscriptions.
     audio_logs: BTreeMap<u32, AudioLog>,
     explosion_alarms: explosion_alarm::ExplosionAlarms,
+    escape_barriers: BTreeMap<u32, EscapeBarrier>,
 }
 
 impl FacilityObjects {
@@ -154,6 +235,17 @@ impl FacilityObjects {
         }
         self.explosion_alarms
             .register(id, template, position, room, world);
+        self.escape_barriers.remove(&id);
+        if template.behaviour_index(ESCAPE_BARRIER).is_some() && !template.server_only {
+            let scale = world.get(id).map_or(template.local_scale, |o| o.scale);
+            if let Some(barrier) = EscapeBarrier::new(template, position, rotation, scale) {
+                self.escape_barriers.insert(id, barrier);
+            } else {
+                eprintln!(
+                    "EscapeBarrier {id}: regenerate identities.json with escape barrier settings"
+                );
+            }
+        }
         self.objects.insert(
             id,
             Object {
@@ -163,6 +255,28 @@ impl FacilityObjects {
                 room,
             },
         );
+    }
+
+    /// EscapeBarrier.ServerUpdateState: retain the client-authored arm motor and send its mask.
+    pub(crate) fn update_escape_barriers(
+        &self,
+        schema: &Schema,
+        world: &mut World,
+        roles: &HashMap<ConnectionId, crate::roles::PlayerRole>,
+        car_frame: i32,
+    ) {
+        for (&id, barrier) in &self.escape_barriers {
+            if let (Some(o), Some(object)) = (self.objects.get(&id), world.get_mut(id)) {
+                let _ = set_sync_var(
+                    schema,
+                    &o.template,
+                    object,
+                    ESCAPE_BARRIER,
+                    "_barrierOpenBitmask",
+                    json!(barrier.mask(roles, car_frame)),
+                );
+            }
+        }
     }
 
     pub fn find_named_near(&self, name: &str, position: Vec3) -> Option<u32> {
@@ -591,6 +705,80 @@ mod tests {
                 decontamination: Vec::new(),
             }],
         }
+    }
+
+    #[test]
+    fn escape_barrier_replicates_civilian_presence_and_each_arrival_arm_window() {
+        use crate::roles::{PlayerRole, role};
+        let schema = serde_json::from_value::<Schema>(json!({
+            "messages": [], "behaviours": [], "generated_writers": {},
+            "writers": {"System.Byte": "Mirror.NetworkWriterExtensions::WriteByte"}
+        }))
+        .unwrap();
+        let mut template = light(false);
+        template.object = "Exit".into();
+        let b = &mut template.behaviours[0];
+        b.script = ESCAPE_BARRIER.into();
+        b.path = template.object.clone();
+        b.state = ComponentState::new(SyncVars::new(vec![1], vec![vec![0]]), 0);
+        b.sync_vars = vec![("_barrierOpenBitmask".into(), "System.Byte".into())];
+        b.settings = [(
+            "escape_barrier".into(),
+            json!({
+                "center": [15.0, -35.0, 0.0], "extents": [7.5, 10.0, 5.0],
+                "chaos_frames": [[180, 350], [550, 670]]
+            }),
+        )]
+        .into();
+        let mut world = World::new();
+        let mut server = MirrorServer::new(Default::default());
+        let id = world.spawn(
+            &mut server,
+            crate::objects::instantiate(&template),
+            None,
+            0.0,
+        );
+        let mut facility = FacilityObjects::default();
+        facility.add(
+            id,
+            &template,
+            [10.0, 35.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            None,
+            &schema,
+            &mut world,
+        );
+        let mut roles = HashMap::new();
+        let at = |r| PlayerRole {
+            role: r,
+            position: [25.0, 0.0, 5.0],
+            ..Default::default()
+        };
+        let check = |world: &mut World, roles: &HashMap<_, _>, frame, mask| {
+            facility.update_escape_barriers(&schema, world, roles, frame);
+            assert_eq!(
+                world.get(id).unwrap().components[0]
+                    .state()
+                    .sync_vars
+                    .get(0),
+                [mask]
+            );
+        };
+        check(&mut world, &roles, 0, 0);
+        roles.insert(1, at(role::FACILITY_GUARD));
+        check(&mut world, &roles, 0, 0);
+        roles.insert(1, at(role::CLASS_D));
+        check(&mut world, &roles, 0, 3);
+        roles.insert(1, at(role::SCIENTIST));
+        check(&mut world, &roles, 179, 3);
+        roles.get_mut(&1).unwrap().position[2] = 5.01;
+        check(&mut world, &roles, 179, 0);
+        check(&mut world, &roles, 180, 1);
+        check(&mut world, &roles, 350, 1);
+        check(&mut world, &roles, 351, 0);
+        check(&mut world, &roles, 550, 2);
+        check(&mut world, &roles, 670, 2);
+        check(&mut world, &roles, 671, 0);
     }
 
     #[test]

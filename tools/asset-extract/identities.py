@@ -204,6 +204,18 @@ def _behaviours(ex, info: Behaviours, root_go) -> list[dict]:
                     "Christmas.Scp2536.Scp2536Controller": ("_minDistanceSqr", "_maxDistanceSqr"),
                 }.get(script, ())
                 entry["settings"] = {key: _jsonable(tree[key]) for key in keys if key in tree}
+                if script == "EscapeBarrier":
+                    bounds = tree["_civilianDetectionRange"]
+                    arms = tree["_barriers"]
+                    entry["settings"]["escape_barrier"] = {
+                        "center": [bounds["m_Center"][axis] for axis in "xyz"],
+                        "extents": [bounds["m_Extent"][axis] for axis in "xyz"],
+                        "chaos_frames": [
+                            [arm["<ChaosCarOpenFrame>k__BackingField"],
+                             arm["<ChaosCarCloseFrame>k__BackingField"]]
+                            for arm in arms
+                        ],
+                    }
                 if script == "RoomLightController":
                     key = "<PreventBlackouts>k__BackingField"
                     if key in tree:
