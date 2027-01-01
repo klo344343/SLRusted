@@ -1033,12 +1033,26 @@ fn late_joiner_receives_the_active_identity() {
 }
 
 #[test]
-fn slap_damages_and_hit_rewards_hume_shield() {
+fn slap_damages_and_only_kills_reward_hume_shield() {
     let Some(mut f) = fixture() else { return };
     f.spawn_roles(0.5);
     place(&mut f.session, 1, 0.0, 0);
     place(&mut f.session, 2, 1.0, 32768);
     f.tick(0.6);
+    // Create more than 175 points of shield headroom by ordinary server damage.
+    // No motor/regen tick is advanced between the subsequent attacks.
+    let full_shield = f.session.health(1).unwrap().hume_shield;
+    f.session.deal_damage(
+        1,
+        sl_game::damage::DamageHandler::universal(200.0, sl_game::damage::translation::UNKNOWN),
+        None,
+        &f.players,
+        &mut f.world,
+        &mut f.server,
+        2.6,
+    );
+    let shield_before = f.session.health(1).unwrap().hume_shield;
+    assert!(full_shield - shield_before >= 175.0, "test requires shield headroom");
     let before = f.session.health(2).unwrap().health;
     // The attack command: owner position, camera quaternion, the target pair.
     let mut payload = NetworkWriter::new();
@@ -1060,13 +1074,32 @@ fn slap_damages_and_hit_rewards_hume_shield() {
         out_of_range: false,
     }
     .write(&mut payload);
-    f.send(1, f.params.slap, payload.into_bytes(), 2.7);
+    let payload = payload.into_bytes();
+    f.send(1, f.params.slap, payload.clone(), 2.7);
     let after = f.session.health(2).unwrap().health;
-    assert!((before - after - 15.0).abs() < 0.5, "{before} -> {after}");
+    assert!((before - after - 20.0).abs() < 0.5, "{before} -> {after}");
+    assert_eq!(
+        f.session.health(1).unwrap().hume_shield,
+        shield_before,
+        "an ordinary slap hit does not reward shield"
+    );
     let messages = received(&mut f.server, 2.7);
     let rpcs = subroutines(&messages, 2, f.params.slap);
     assert!(!rpcs.is_empty());
-    assert_eq!(rpcs.last().unwrap()[0] & 2, 2, "AttackedPlayer");
+    assert_eq!(rpcs.last().unwrap()[0] & 6, 2, "AttackedPlayer only");
+
+    // A fatal slap grants exactly 175 shield, with ample headroom below the cap.
+    assert!(f.session.set_health(2, 10.0, &f.players, &mut f.server, 3.3));
+    f.send(1, f.params.slap, payload, 3.4);
+    assert_eq!(f.session.role(2).unwrap().role, role::SPECTATOR);
+    assert_eq!(
+        f.session.health(1).unwrap().hume_shield,
+        shield_before + 175.0
+    );
+    let messages = received(&mut f.server, 3.4);
+    let rpcs = subroutines(&messages, 2, f.params.slap);
+    assert!(!rpcs.is_empty());
+    assert_eq!(rpcs.last().unwrap()[0] & 6, 6, "KilledPlayer");
 }
 
 #[test]
