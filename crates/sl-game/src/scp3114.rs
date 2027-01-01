@@ -1503,6 +1503,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn damage_processor_models_native_standard_handler_body_hitbox() {
+        use crate::damage::{Hitbox, Kind};
+        let p = params();
+        let scp = Scp3114::spawn(&p, 0.0);
+        // Both actual mutable hitbox variants must be normalized. All other
+        // modeled StandardDamageHandler variants already expose Body by design.
+        for hitbox in [Hitbox::Headshot, Hitbox::Limb] {
+            for kind in [
+                Kind::Firearm {
+                    weapon: 0,
+                    ammo: 0,
+                    hitbox,
+                    direction: [0; 2],
+                    penetration: 0.0,
+                    use_hitbox_multipliers: true,
+                },
+                Kind::CustomReasonFirearm {
+                    translation: 0,
+                    weapon: 0,
+                    ammo: 0,
+                    hitbox,
+                    direction: [0; 2],
+                    penetration: 0.0,
+                    use_hitbox_multipliers: true,
+                },
+            ] {
+                let mut h = DamageHandler {
+                    attacker: None,
+                    damage: 20.0,
+                    kind,
+                };
+                assert_eq!(h.hitbox(false), hitbox);
+                scp.process_damage(&p, &mut h, true);
+                assert_eq!(h.hitbox(false), Hitbox::Body);
+                assert_eq!(h.hitbox(true), Hitbox::Body);
+                assert_eq!(h.damage, 20.0);
+            }
+        }
+        for kind in [
+            Kind::Explosion {
+                force: [0.; 3],
+                explosion_type: 0,
+            },
+            Kind::Universal {
+                translation: 0,
+                cassie: None,
+            },
+            Kind::Scp049 { attack_type: 0 },
+            Kind::Scp1507,
+            Kind::Scp1509 {
+                move_direction: [0.; 3],
+            },
+        ] {
+            let expected = if matches!(kind, Kind::Explosion { .. }) {
+                20.0 * p.explosion_damage_multiplier
+            } else {
+                20.0
+            };
+            let mut h = DamageHandler {
+                attacker: None,
+                damage: 20.0,
+                kind,
+            };
+            assert_eq!(h.hitbox(false), Hitbox::Body);
+            scp.process_damage(&p, &mut h, false);
+            assert_eq!(h.hitbox(false), Hitbox::Body);
+            assert_eq!(h.hitbox(true), Hitbox::Body);
+            assert_eq!(h.damage, expected);
+        }
+    }
+
+    #[test]
     fn slap_has_stock_damage_and_rewards_only_a_kill() {
         let p = params();
         let mut s = Scp3114::spawn(&p, 0.0);
