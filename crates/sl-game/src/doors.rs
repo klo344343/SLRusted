@@ -1352,7 +1352,13 @@ impl Doors {
                     roller_timing,
                 },
             );
-            self.register_crusher((net_id, i), b, world_position, world_rotation, t.local_scale);
+            self.register_crusher(
+                (net_id, i),
+                b,
+                world_position,
+                world_rotation,
+                t.local_scale,
+            );
             if !d.sub_doors.is_empty() {
                 let prefix = format!("{}/", b.path);
                 let sub_doors = d
@@ -4575,6 +4581,67 @@ mod tests {
             central_master_key_pem: None,
             enums: Vec::new(),
         })
+    }
+
+    #[test]
+    fn locked_basic_non_interactable_door_beeps_but_dummy_does_not() {
+        use mirror_proto::{Message, unbatch};
+        use sl_net::world::NetObject;
+
+        let mut schema = pryable_schema();
+        let base = Arc::get_mut(&mut schema).unwrap();
+        let template_behaviour = base.behaviours[1].clone();
+        for (name, parent) in [
+            (
+                "BasicNonInteractableDoor",
+                "Interactables.Interobjects.BasicDoor",
+            ),
+            ("DummyDoor", "Mirror.NetworkBehaviour"),
+        ] {
+            let mut behaviour = template_behaviour.clone();
+            behaviour.name = format!("Interactables.Interobjects.{name}");
+            behaviour.base = Some(parent.into());
+            base.behaviours.push(behaviour);
+        }
+
+        let mut server = MirrorServer::new(ServerConfig::default());
+        let mut world = World::new();
+        server.on_connected(1, 0.0);
+        world.add_player(&mut server, 1, NetObject::new(0, 1, vec![]), 0.0);
+        let mut doors = Doors::new(schema);
+        let mut ids = Vec::new();
+        for name in ["BasicNonInteractableDoor", "DummyDoor"] {
+            let mut template = test_template();
+            template.behaviours[0].script = format!("Interactables.Interobjects.{name}");
+            let id = world.spawn(
+                &mut server,
+                crate::objects::instantiate(&template),
+                None,
+                0.0,
+            );
+            doors.add(id, &template, [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+            let key = (id, 0);
+            doors.change_lock_of(&mut world, key, lock::ADMIN_COMMAND, true);
+            assert_eq!(
+                doors.server_interact(&mut world, &mut server, key, 0, false, false, 1.0),
+                Interaction::Locked(id)
+            );
+            assert!(!doors.target_state(&world, key));
+            ids.push(id);
+        }
+
+        server.broadcast(1.0, |_| vec![]);
+        let mut beeps = Vec::new();
+        while let Some(transmit) = server.poll_transmit() {
+            for message in unbatch(&transmit.data).unwrap().1 {
+                if let Ok(Some(Message::Rpc(call))) = Message::decode(message)
+                    && call.function_hash == function_hash(BEEP)
+                {
+                    beeps.push(call.net_id);
+                }
+            }
+        }
+        assert_eq!(beeps, vec![ids[0]]);
     }
 
     /// `PryableDoor.TryPryGate`: the serialized block mask and the two cooldowns both refuse.
