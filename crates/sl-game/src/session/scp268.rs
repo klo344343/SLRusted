@@ -63,6 +63,7 @@ impl Session {
     ) {
         if let Some(serial) = self.scp268.cancel_pre_worn_use(conn) {
             self.unlock_scp268_use(serial);
+            self.dispatch_item_use_cancelled(conn, serial, crate::inventory::item::SCP268);
             self.broadcast_use(serial, false, server, now);
         }
     }
@@ -258,7 +259,10 @@ mod tests {
                 session.on_select_item(1, &[0, 0], &players, &mut world, &mut server, 2.3),
                 None
             );
-            assert_eq!(session.inventories().unwrap().current(1), Some((serial, item::SCP268)));
+            assert_eq!(
+                session.inventories().unwrap().current(1),
+                Some((serial, item::SCP268))
+            );
             assert!(!session.inventories().unwrap().allow_dropping(serial));
             tick(&mut session, &players, &mut world, &mut server, 2.3);
             expect(&[]);

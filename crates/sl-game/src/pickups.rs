@@ -933,8 +933,11 @@ impl Searches {
                     .sync_var_index("SavedEnabled")
                     .zip(template.behaviours[component].sync_var_index("SavedRange")),
                 ammo_index: template.behaviours[component].sync_var_index("SavedAmmo"),
-                scp1576_horn_index: (template.behaviours[component].script == crate::scp1576::PICKUP)
-                    .then(|| template.behaviours[component].sync_var_index(crate::scp1576::PICKUP_HORN))
+                scp1576_horn_index: (template.behaviours[component].script
+                    == crate::scp1576::PICKUP)
+                    .then(|| {
+                        template.behaviours[component].sync_var_index(crate::scp1576::PICKUP_HORN)
+                    })
                     .flatten(),
                 initial_motion: None,
                 ordinary_inventory_drop: false,
@@ -957,7 +960,8 @@ impl Searches {
         let Some(pickup) = self.pickups.get(&id).filter(|p| p.item == item::SCP1576) else {
             return;
         };
-        let horn = pickup.scp1576_horn_index
+        let horn = pickup
+            .scp1576_horn_index
             .and_then(|index| {
                 world.get(id)?.components[pickup.component]
                     .state()

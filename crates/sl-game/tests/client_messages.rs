@@ -167,9 +167,13 @@ fn scp1344_detects_enemies_in_range_and_clears_after_movement_or_role_change() {
     );
     f.session
         .update(&f.players, &mut f.world, &mut f.server, &[], 1.0);
+    assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 0);
+    // The first Update samples movement; the next Update consumes that state.
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &[], 1.01);
     assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 1);
     assert_eq!(f.session.effect_intensity(1, "Scp1344Detected"), 0);
-    assert!(f.session.teleport(2, [40.0, 0.0, 0.0], &mut f.server, 1.0));
+    assert!(f.session.teleport(2, [40.0, 0.0, 0.0], &mut f.server, 1.02));
     f.session
         .update(&f.players, &mut f.world, &mut f.server, &[], 2.0);
     assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 0);
@@ -218,6 +222,10 @@ fn scp1344_detected_clears_when_the_last_observer_disconnects() {
     );
     f.session
         .update(&f.players, &mut f.world, &mut f.server, &[], 1.0);
+    assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 0);
+    // The first Update samples movement; the next Update consumes that state.
+    f.session
+        .update(&f.players, &mut f.world, &mut f.server, &[], 1.01);
     assert_eq!(f.session.effect_intensity(2, "Scp1344Detected"), 1);
 
     let observer_net_id = f.players.get(1).unwrap().net_id;
