@@ -1463,6 +1463,18 @@ mod tests {
             let mut out = Vec::new();
             s.update(&p, &ctx(now), &me(), &[], 0.1, &mut out);
         }
+        // A newly spawned role's claw timer initially gates focus. Native Update
+        // selects TargetState only after advancing State, so at t=3.0 this
+        // schedule still has just 19 focus increments (0.95).
+        assert!(
+            (s.focus_state - 0.95).abs() < 1e-5,
+            "focus state at t={now}: {}",
+            s.focus_state
+        );
+        assert!(!s.lunge_ready(&p, 0.0));
+        now += 0.1;
+        let mut out = Vec::new();
+        s.update(&p, &ctx(now), &me(), &[], 0.1, &mut out);
         assert!(s.focus_state >= 1.0);
         // The focus slows the speed.
         assert!(s.speed(&p, 4.6, now) < 4.6);
