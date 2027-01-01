@@ -480,6 +480,77 @@ impl Session {
             }
         }
         self.sync_reserve_ammo(players, server, now);
+        logs.extend(self.update_ground_disruptors(players, world, server, now));
+        logs
+    }
+
+    /// Stock dropped Disruptor worldmodel continues the already-started charge.
+    /// No new shot request, owner transform, or owner inventory is involved.
+    fn update_ground_disruptors(
+        &mut self,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) -> Vec<Log> {
+        use crate::firearms::{ArchetypeState, ArchetypeTemplate, disruptor};
+        use crate::geometry::{rotate, normalize_quaternion, normalized};
+        let item = crate::inventory::item::PARTICLE_DISRUPTOR;
+        let Some(inv) = self.inventories.as_ref() else { return Vec::new(); };
+        let ids: Vec<_> = self.searches.pickup_ids()
+            .filter(|&id| self.searches.pickup_item(id) == Some(item)
+                && self.searches.pickup_serial(id).is_some_and(|s| inv.firearms.disruptor_pickup_locked(s)))
+            .collect();
+        let mut logs = Vec::new();
+        for id in ids {
+            let Some(serial) = self.searches.pickup_serial(id) else { continue; };
+            let Some(inv) = self.inventories.as_mut() else { break; };
+            let Some(ArchetypeTemplate::Disruptor(tmpl)) =
+                inv.firearms.templates.get(item).map(|t| t.archetype.clone())
+            else { continue; };
+            let Some(data) = tmpl.ground.as_ref() else { continue; };
+            let Some(ArchetypeState::Disruptor(state)) =
+                inv.firearms.get_mut(serial).map(|f| &mut f.state)
+            else { continue; };
+            let Some(frame) = state.advance_ground(&tmpl, now) else { continue; };
+            let owner = self.searches.previous_owner(id).cloned();
+            if let Some((owner, attacker)) = owner {
+                for firing in frame.shots {
+                    let Some(object) = world.get(id) else { break; };
+                    let solver = self.physics.as_ref().and_then(|p| p.dynamics()).and_then(|d| d.motion(id));
+                    let pose = solver.map(|m| self.waypoints.project_physics(m).0)
+                        .unwrap_or_else(|| sl_physics::dynamics::Motion::at(object.position, object.rotation));
+                    let rotation = normalize_quaternion(pose.rotation);
+                    let origin = add(pose.position, rotate(rotation, data.muzzle));
+                    let forward = normalized(rotate(rotation, data.direction));
+                    let shot = disruptor::State::pickup_shot(&tmpl, serial, firing);
+                    let rpc = disruptor::State::pickup_rpc(&tmpl, serial, firing);
+                    logs.extend(self.fire_ground_disruptor(owner, &shot, origin, forward, rotation, &attacker, players, world, server, now));
+                    self.send_autosync_to(owner, 0, item, To::All, &rpc, players, server, now);
+                    if let Some(solver) = solver {
+                        let rotation = normalize_quaternion(solver.rotation);
+                        let point = add(solver.position, rotate(rotation, data.muzzle));
+                        let force = if firing == disruptor::firing_state::FIRING_SINGLE { data.single_force } else { data.rapid_force };
+                        let impulse = scale(normalized(rotate(rotation, data.direction)), -force);
+                        let torque = rotate(rotation, [force * data.torque, 0.0, 0.0]);
+                        if let Some(dynamics) = self.physics.as_mut().and_then(|p| p.dynamics_mut()) {
+                            dynamics.apply_point_and_angular_impulse(id, impulse, point, torque);
+                        }
+                    }
+                }
+            }
+            if frame.broken {
+                if let Effect::Rpc { payload, .. } = disruptor::State::broken_rpc(serial) {
+                    self.send_autosync_to(HOST_CONNECTION, 0, item, To::All, &payload, players, server, now);
+                }
+            }
+            if frame.unlock {
+                self.searches.set_locked(world, id, false);
+            }
+            if frame.retired {
+                self.plugin_destroy_pickup(id, world, server, now);
+            }
+        }
         logs
     }
 

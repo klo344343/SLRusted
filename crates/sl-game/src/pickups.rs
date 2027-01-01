@@ -390,6 +390,9 @@ impl Searches {
             object.position = motion.position;
         }
         self.register(world, id, &template);
+        if inventories.firearms.disruptor_pickup_locked(serial) {
+            self.set_locked(world, id, true);
+        }
         if item_type == item::SCP330 {
             self.set_pickup_candies(id, inventories.take_candies(serial));
         }

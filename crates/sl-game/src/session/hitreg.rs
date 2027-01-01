@@ -520,30 +520,60 @@ impl Session {
         server: &mut MirrorServer,
         now: f64,
     ) -> Vec<Log> {
-        let Some(state) = self.roles.get(&owner).copied().filter(|r| r.is_alive()) else {
-            return Vec::new();
-        };
-        let Some(attacker) = self.attacker(owner, players) else {
-            return Vec::new();
-        };
-        let lag = server
-            .rtt(owner)
-            .filter(|rtt| rtt.is_finite() && *rtt > 0.0)
-            .unwrap_or_default()
-            / 2.0;
-        let (claimed, rotation) = self.waypoints.shot_frame(
-            &shot.backtrack.owner_position,
-            shot.backtrack.owner_rotation,
-            lag,
-        );
-        let camera_height = self.camera_height(owner, state.role);
-        let position = self.backtrack_shooter(owner, state.position, camera_height, claimed, now);
-        // `ShotBacktrackData.ProcessShot` resolves both origin and camera rotation through
-        // the shooter's waypoint. On a rotated waypoint the wire quaternion is local to it.
-        let rotation = normalize_quaternion(rotation);
-        let forward = normalized(rotate(rotation, [0.0, 0.0, 1.0]));
+        self.fire_with_source(owner, shot, None, players, world, server, now)
+    }
+
+    /// The stock pickup extension runs template hitreg at its actual barrel pose.
+    /// No client claim or equipped owner camera participates in this path.
+    pub(super) fn fire_ground_disruptor(
+        &mut self,
+        owner: ConnectionId,
+        shot: &Shot,
+        origin: Vec3,
+        direction: Vec3,
+        rotation: [f32; 4],
+        attacker: &crate::damage::Attacker,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) -> Vec<Log> {
+        self.fire_with_source(owner, shot, Some((origin, direction, rotation, attacker)), players, world, server, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fire_with_source(
+        &mut self,
+        owner: ConnectionId,
+        shot: &Shot,
+        ground: Option<(Vec3, Vec3, [f32; 4], &crate::damage::Attacker)>,
+        players: &Players,
+        world: &mut World,
+        server: &mut MirrorServer,
+        now: f64,
+    ) -> Vec<Log> {
+        let dropped = ground.is_some();
+        let (attacker, position, state_position, camera_height, rotation, forward, lag) =
+            if let Some((origin, forward, rotation, footprint)) = ground {
+                (footprint.clone(), origin, origin, 0.0, rotation, normalized(forward), 0.0)
+            } else {
+                let Some(state) = self.roles.get(&owner).copied().filter(|r| r.is_alive()) else {
+                    return Vec::new();
+                };
+                let Some(attacker) = self.attacker(owner, players) else {
+                    return Vec::new();
+                };
+                let lag = server.rtt(owner).filter(|rtt| rtt.is_finite() && *rtt > 0.0).unwrap_or_default() / 2.0;
+                let (claimed, rotation) = self.waypoints.shot_frame(&shot.backtrack.owner_position, shot.backtrack.owner_rotation, lag);
+                let height = self.camera_height(owner, state.role);
+                let position = self.backtrack_shooter(owner, state.position, height, claimed, now);
+                let rotation = normalize_quaternion(rotation);
+                (attacker, position, state.position, height, rotation, normalized(rotate(rotation,[0.0,0.0,1.0])), lag)
+            };
         let right = normalized(rotate(rotation, [1.0, 0.0, 0.0]));
         let up = normalized(rotate(rotation, [0.0, 1.0, 0.0]));
+        let attacker_conn = players.get(owner).filter(|p| p.net_id == attacker.net_id).map(|_| owner);
+        let attacker_team = if dropped { self.spawnpoints.team(attacker.role as i32).unwrap_or(crate::roles::team_of(attacker.role) as i32) } else { self.team_of(owner) };
 
         let (local_offset, use_hitbox_multipliers, custom_death_translation) = match &shot.kind {
             ShotKind::Single {
@@ -578,7 +608,7 @@ impl Session {
             .flatten();
         let mut targets: Vec<(ConnectionId, Vec3, f32, f32, i8, f32)> = Vec::new();
         for &conn in &self.order {
-            if conn == HOST_CONNECTION || conn == owner || !self.fpc.contains_key(&conn) {
+            if conn == HOST_CONNECTION || (!dropped && conn == owner) || !self.fpc.contains_key(&conn) {
                 continue;
             }
             let Some(r) = self.roles.get(&conn).filter(|r| r.is_alive()) else {
@@ -618,7 +648,7 @@ impl Session {
             .physics
             .as_ref()
             .and_then(|p| p.layers().index("Glass"));
-        let attacker_is_scp = self.roles.get(&owner).is_some_and(|r| is_scp(r.role));
+        let attacker_is_scp = is_scp(attacker.role);
         let mut rng = rand::thread_rng();
         let mut dealt: Vec<(ConnectionId, f32)> = Vec::new();
         let mut hitmarker = 0.0f32;
@@ -645,7 +675,7 @@ impl Session {
                 crate::firearms::barrel_rays(camera, right, up, shared, shot.bullets, barrels)
             }
             _ => (0..shot.bullets.max(1))
-                .map(|_| (camera, spread(forward, shot.inaccuracy, &mut rng)))
+                .map(|_| (camera, if dropped {forward} else {spread(forward, shot.inaccuracy, &mut rng)}))
                 .collect(),
         };
         // `BuckshotHitreg.DamageAtDistance` divides by the active pattern's `MaxHits`
@@ -697,6 +727,9 @@ impl Session {
                 &targets,
                 primary,
                 &attacker,
+                attacker_conn,
+                attacker_team,
+                dropped,
                 players,
                 world,
                 server,
@@ -804,7 +837,7 @@ impl Session {
                             net_id,
                             damage,
                             point,
-                            state.position,
+                            state_position,
                             owner,
                             &handler,
                             players,
@@ -842,7 +875,7 @@ impl Session {
                             h.group,
                             damage,
                             attacker_is_scp,
-                            Some(owner),
+                            attacker_conn,
                             &self.schema,
                             world,
                             self.physics.as_mut(),
@@ -870,7 +903,7 @@ impl Session {
             };
             if primary.is_some()
                 && Some(victim) != primary
-                && !is_enemy(self.team_of(owner), self.team_of(victim))
+                && !is_enemy(attacker_team, self.team_of(victim))
             {
                 continue;
             }
@@ -915,9 +948,9 @@ impl Session {
                 damage,
                 kind,
             };
-            let enemy = is_enemy(self.team_of(owner), self.team_of(victim));
+            let enemy = is_enemy(attacker_team, self.team_of(victim));
             let (outcome, applied) =
-                self.deal_damage(victim, handler, Some(owner), players, world, server, now);
+                self.deal_damage(victim, handler, attacker_conn, players, world, server, now);
             if outcome == Outcome::Nothing {
                 buckshot_misses += 1;
                 continue;
@@ -982,7 +1015,7 @@ impl Session {
                 }
             }
         };
-        if hitmarker > 0.0 && hitmarker_size > 0.0 {
+        if !dropped && hitmarker > 0.0 && hitmarker_size > 0.0 {
             let mut w = NetworkWriter::new();
             write_hitmarker(&mut w, hitmarker_size);
             server.send_packed(
@@ -1012,6 +1045,9 @@ impl Session {
         targets: &[(ConnectionId, Vec3, f32, f32, i8, f32)],
         primary: Option<ConnectionId>,
         attacker: &crate::damage::Attacker,
+        attacker_conn: Option<ConnectionId>,
+        attacker_team: i32,
+        dropped: bool,
         players: &Players,
         world: &mut World,
         server: &mut MirrorServer,
@@ -1053,7 +1089,7 @@ impl Session {
             .physics
             .as_ref()
             .and_then(|p| p.layers().index("Glass"));
-        let attacker_is_scp = self.roles.get(&owner).is_some_and(|r| is_scp(r.role));
+        let attacker_is_scp = is_scp(attacker.role);
         let damage_at = |distance: f32| -> f32 {
             let beyond = distance - shot.full_damage_distance;
             if beyond <= 0.0 {
@@ -1116,7 +1152,7 @@ impl Session {
             }
             if primary.is_some()
                 && Some(*victim) != primary
-                && !is_enemy(self.team_of(owner), self.team_of(*victim))
+                && !is_enemy(attacker_team, self.team_of(*victim))
             {
                 continue;
             }
@@ -1190,9 +1226,9 @@ impl Session {
                     fly_direction: dir,
                 },
             };
-            let enemy = is_enemy(self.team_of(owner), self.team_of(*victim));
+            let enemy = is_enemy(attacker_team, self.team_of(*victim));
             let (outcome, applied) =
-                self.deal_damage(*victim, handler, Some(owner), players, world, server, now);
+                self.deal_damage(*victim, handler, attacker_conn, players, world, server, now);
             if outcome == Outcome::Nothing {
                 continue;
             }
@@ -1222,7 +1258,7 @@ impl Session {
                     &he,
                     center,
                     crate::damage::explosion_type::DISRUPTOR,
-                    Some(owner),
+                    attacker_conn,
                     attacker,
                     players,
                     world,
@@ -1244,7 +1280,7 @@ impl Session {
                 now,
             );
         }
-        if hitmarker > 0.0 && shot.damage > 0.0 {
+        if !dropped && hitmarker > 0.0 && shot.damage > 0.0 {
             let mut w = NetworkWriter::new();
             write_hitmarker(&mut w, hitmarker / shot.damage);
             server.send_packed(

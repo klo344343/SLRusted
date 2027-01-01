@@ -839,6 +839,18 @@ impl Firearms {
 
     /// `Firearm` subcomponents' `OnRemoved(pickup)`: dropping a firearm resets its flashlight
     /// (`FlashlightAttachment.OnRemoved` sends the enabled state).
+    pub(crate) fn prepare_disruptor_drop(&mut self, serial: u16, now: f64) {
+        let Some(f) = self.instances.get_mut(&serial) else { return; };
+        let Some(tmpl) = self.templates.get(f.item_type) else { return; };
+        if let (ArchetypeTemplate::Disruptor(tmpl), ArchetypeState::Disruptor(state)) = (&tmpl.archetype, &mut f.state) {
+            state.prepare_ground_drop(tmpl, now);
+        }
+    }
+
+    pub(crate) fn disruptor_pickup_locked(&self, serial: u16) -> bool {
+        self.get(serial).is_some_and(|f| matches!(&f.state, ArchetypeState::Disruptor(state) if state.ground.is_some()))
+    }
+
     pub fn on_pickup_removed(&mut self, serial: u16) -> Vec<Effect> {
         let mut out = Vec::new();
         let Some(f) = self.instances.get_mut(&serial) else {
