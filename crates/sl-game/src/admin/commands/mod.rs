@@ -367,8 +367,27 @@ mod tests {
         let handlers = Handlers::new();
         assert_eq!(
             handlers.remote_admin.get("version").unwrap().name,
-            "version"
+            "buildinfo"
         );
+        // Stock RA registers the primary VersionCommand separately, but its
+        // BuildInfo alias wins dispatch; Game Console only has the alias.
+        assert_eq!(
+            handlers
+                .remote_admin
+                .all()
+                .iter()
+                .filter(|command| command.name == "version")
+                .count(),
+            1
+        );
+        assert!(
+            !handlers
+                .game_console
+                .all()
+                .iter()
+                .any(|command| command.name == "version")
+        );
+        assert!(handlers.client.get("version").is_none());
         assert_eq!(
             handlers.game_console.get("version").unwrap().name,
             "buildinfo"
