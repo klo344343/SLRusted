@@ -2239,7 +2239,8 @@ mod tests {
     #[test]
     fn breakneck_glass_cast_respects_exact_object_and_scp_protection() {
         use sl_physics::data::{ColliderFile, WorldBuilder};
-        use sl_proto::{BehaviourTemplate, ObjectTemplate};
+        use mirror_proto::component::{ComponentState, SyncVars};
+        use sl_proto::{ObjectTemplate, templates::BehaviourTemplate};
 
         let mut session = super::super::view_yaw_tests::test_session();
         for (path, protected, distance, direction, expected) in [
@@ -2282,7 +2283,7 @@ mod tests {
                     path: "Pane".into(),
                     script: "MapGeneration.Spawnables.BreakableGlass".into(),
                     enabled: true,
-                    state: Default::default(),
+                    state: ComponentState::new(SyncVars::new(vec![1], vec![vec![0]]), 0),
                     custom_serialize: None,
                     unset: Vec::new(),
                     sync_vars: vec![("_isBroken".into(), "System.Boolean".into())],
