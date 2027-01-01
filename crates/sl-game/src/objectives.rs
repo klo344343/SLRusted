@@ -4,6 +4,55 @@ use mirror_proto::{NetworkWriter, message_id, pack};
 
 pub const COMPLETION_MESSAGE: &str = "Respawning.ObjectiveCompletionMessage";
 
+/// Timer reduction (positive seconds) and influence in `HumanKillObjective.OnKill`.
+/// The caller checks attacker faction and whether the victim is an enemy.
+pub(crate) fn human_kill_reward(
+    victim_team: u8,
+    victim_role: i8,
+    holds_weapon: bool,
+) -> Option<(f64, f32)> {
+    use crate::roles::{role, team};
+
+    match victim_team {
+        team::SCPS if victim_role == role::SCP_049_2 => Some((5.0, 0.0)),
+        team::SCPS => Some((10.0, 15.0)),
+        team::FOUNDATION_FORCES | team::CHAOS_INSURGENCY => Some((4.0, 2.0)),
+        team::SCIENTISTS | team::CLASS_D if holds_weapon => Some((4.0, 2.0)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::roles::{role, team};
+
+    #[test]
+    fn pb2_human_kill_objective_uses_stock_influence_rewards() {
+        for (faction, victim) in [
+            (team::FOUNDATION_FORCES, role::NTF_PRIVATE),
+            (team::CHAOS_INSURGENCY, role::CHAOS_MARAUDER),
+        ] {
+            assert_eq!(human_kill_reward(faction, victim, false), Some((4.0, 2.0)));
+        }
+        for (faction, victim) in [
+            (team::CLASS_D, role::CLASS_D),
+            (team::SCIENTISTS, role::SCIENTIST),
+        ] {
+            assert_eq!(human_kill_reward(faction, victim, true), Some((4.0, 2.0)));
+            assert_eq!(human_kill_reward(faction, victim, false), None);
+        }
+        assert_eq!(
+            human_kill_reward(team::SCPS, role::SCP_173, false),
+            Some((10.0, 15.0))
+        );
+        assert_eq!(
+            human_kill_reward(team::SCPS, role::SCP_049_2, false),
+            Some((5.0, 0.0))
+        );
+    }
+}
+
 /// `FactionInfluenceManager.Objectives` initialization order in game version 14.2.9.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]

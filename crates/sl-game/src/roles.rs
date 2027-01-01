@@ -1,7 +1,7 @@
 //! Player roles: assignment at round start (`RoleAssigner`, `HumanSpawner`) and the role sync
 //! messages (`RoleSyncInfo`, `RoleSyncInfoPack`) with their spawn data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mirror_proto::NetworkWriter;
 use rand::Rng;
@@ -509,7 +509,7 @@ pub fn write_role_pack(
 /// Default `team_respawn_queue`.
 pub const DEFAULT_TEAM_QUEUE: &str = "4034134031441404134041434414";
 /// `ScpSpawner.MaxSpawnableScps`: the ISpawnableScp roles.
-const MAX_SPAWNABLE_SCPS: usize = 7;
+const MAX_SPAWNABLE_SCPS: usize = crate::scp_spawner::SPAWNABLE_SCPS.len();
 
 /// `HumanSpawner.RoleHistory`: the last five round start roles of a user.
 #[derive(Default)]
@@ -518,11 +518,78 @@ struct RoleHistory {
     history: [Option<i8>; 5],
 }
 
+/// PersistentOverwatchTracker is server-lifetime state. Authenticated users
+/// keep their request across reconnects; unauthenticated players only retain
+/// it for the same live transport connection.
+pub(crate) struct PersistentOverwatch {
+    enabled: bool,
+    accounts: HashSet<String>,
+    local_connections: HashSet<sl_net::ConnectionId>,
+}
+
+impl Default for PersistentOverwatch {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            accounts: HashSet::new(),
+            local_connections: HashSet::new(),
+        }
+    }
+}
+
+impl PersistentOverwatch {
+    pub fn configure(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.accounts.clear();
+            self.local_connections.clear();
+        }
+    }
+
+    pub fn tracks(&self, conn: sl_net::ConnectionId, user_id: Option<&str>) -> bool {
+        self.enabled
+            && match user_id {
+                Some(id) => self.accounts.contains(id),
+                None => self.local_connections.contains(&conn),
+            }
+    }
+
+    pub fn on_disconnected(&mut self, conn: sl_net::ConnectionId) {
+        self.local_connections.remove(&conn);
+    }
+
+    pub fn on_role_change(
+        &mut self,
+        conn: sl_net::ConnectionId,
+        user_id: Option<&str>,
+        previous: i8,
+        next: i8,
+        round_start: bool,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if previous == role::OVERWATCH && !matches!(next, role::NONE | role::DESTROYED) {
+            match user_id {
+                Some(id) => self.accounts.remove(id),
+                None => self.local_connections.remove(&conn),
+            };
+        } else if next == role::OVERWATCH && !round_start {
+            match user_id {
+                Some(id) => self.accounts.insert(id.to_owned()),
+                None => self.local_connections.insert(conn),
+            };
+        }
+    }
+}
+
 /// Round start role assignment.
 #[derive(Default)]
 pub struct RoleAssigner {
     history: HashMap<String, RoleHistory>,
     scps: ScpSpawner,
+    human_queue: Vec<i8>,
+    human_queue_cursor: usize,
 }
 
 /// The result of an assignment.
@@ -547,6 +614,13 @@ impl RoleAssigner {
         self.scps.set_scp953_available(available);
     }
 
+    /// `HumanSpawner.NextHumanRoleToSpawn`, shared by initial and late human assignments.
+    pub(crate) fn next_human_role(&mut self) -> Option<i8> {
+        let role = *self.human_queue.get(self.human_queue_cursor)?;
+        self.human_queue_cursor = (self.human_queue_cursor + 1) % self.human_queue.len();
+        Some(role)
+    }
+
     /// `RoleAssigner.OnRoundStarted` for the eligible players (`CheckPlayer`): user ids and SCP
     /// preferences in `AllHubs` order. Returns indices into `players`.
     pub fn assign(
@@ -562,7 +636,17 @@ impl RoleAssigner {
             .filter_map(|c| c.checked_sub(b'0'))
             .filter(|t| *t <= 7)
             .collect();
-        let humans: Vec<u8> = total.iter().copied().filter(|t| *t != team::SCPS).collect();
+        self.human_queue = total
+            .iter()
+            .copied()
+            .filter(|&t| t != team::SCPS)
+            .map(|t| match t {
+                team::FOUNDATION_FORCES => role::FACILITY_GUARD,
+                team::SCIENTISTS => role::SCIENTIST,
+                _ => role::CLASS_D,
+            })
+            .collect();
+        self.human_queue_cursor = 0;
         if total.is_empty() {
             return Assignment::default();
         }
@@ -597,21 +681,10 @@ impl RoleAssigner {
                 result.unserved_scps.push(scp);
             }
         }
-        if humans.is_empty() {
-            return result;
-        }
-        // HumanSpawner.SpawnHumans for everyone still without a role.
-        let mut clock = 0;
-        let mut next_role = || {
-            let t = humans[clock % humans.len()];
-            clock += 1;
-            match t {
-                team::FOUNDATION_FORCES => role::FACILITY_GUARD,
-                team::SCIENTISTS => role::SCIENTIST,
-                _ => role::CLASS_D,
-            }
-        };
-        let mut roles: Vec<i8> = (0..unassigned.len()).map(|_| next_role()).collect();
+        // HumanSpawner.SpawnHumans samples the queue before shuffling the roles.
+        let mut roles: Vec<i8> = (0..unassigned.len())
+            .map_while(|_| self.next_human_role())
+            .collect();
         roles.shuffle(rng);
         for r in roles {
             // AssignHumanRoleToRandomPlayer: among those who had this role least recently.
@@ -755,6 +828,70 @@ mod tests {
     }
 
     #[test]
+    fn pb2_scp_overflow_starts_at_the_eighth_catalog_role() {
+        let players: Vec<_> = (0..10).map(|id| (format!("user{id}"), None)).collect();
+        let mut assigner = RoleAssigner::default();
+        assigner.set_scp953_available(true);
+        let mut rng = rand::thread_rng();
+        let before = assigner.assign(
+            &players[..7],
+            "0000000004",
+            false,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(before.scp_slots, 7);
+        assert!(!before.scps_overflowing);
+        let capped = assigner.assign(
+            &players,
+            "0000000004",
+            false,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(capped.scp_slots, 8);
+        assert!(capped.scps_overflowing);
+        assert_eq!(capped.scp_shield_overflow_bonus, 3.0_f32 * 0.05);
+        let allowed = assigner.assign(
+            &players,
+            "0000000004",
+            true,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(allowed.scp_slots, 9);
+        assert!(!allowed.scps_overflowing);
+    }
+
+    #[test]
+    fn late_join_continues_the_round_start_human_queue() {
+        let mut assigner = RoleAssigner::default();
+        let mut rng = rand::thread_rng();
+        let players = [("one".into(), None), ("two".into(), None)];
+        let assigned = assigner.assign(
+            &players,
+            "4x013",
+            false,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(assigned.scp_slots, 1);
+        assert!(assigned.roles.iter().any(|&(_, r)| r == role::CLASS_D));
+        assert_eq!(assigner.next_human_role(), Some(role::FACILITY_GUARD));
+        assert_eq!(assigner.next_human_role(), Some(role::SCIENTIST));
+        assert_eq!(assigner.next_human_role(), Some(role::CLASS_D));
+
+        assigner.assign(
+            &players[..1],
+            "31",
+            false,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(assigner.next_human_role(), Some(role::FACILITY_GUARD));
+    }
+
+    #[test]
     fn spawn_data_layout() {
         let w = Waypoints::from_net_ids(vec![(5, [0.0; 3])]);
         let mut out = NetworkWriter::new();
@@ -868,6 +1005,43 @@ mod tests {
         assert_eq!(role_display_name(role::FILMMAKER), "Film Maker");
         assert_eq!(role_name(role::FILMMAKER), "Filmmaker");
         assert_eq!(role_display_name(role::CLASS_D), "ClassD");
+    }
+
+    #[test]
+    fn persistent_overwatch_follows_the_account_but_not_a_reused_local_connection() {
+        let mut tracker = PersistentOverwatch::default();
+        tracker.on_role_change(1, Some("player@steam"), role::NONE, role::OVERWATCH, false);
+        tracker.on_role_change(
+            1,
+            Some("player@steam"),
+            role::OVERWATCH,
+            role::DESTROYED,
+            false,
+        );
+        tracker.on_disconnected(1);
+        assert!(tracker.tracks(2, Some("player@steam")));
+        assert!(!tracker.tracks(1, Some("other@steam")));
+
+        tracker.on_role_change(2, Some("player@steam"), role::NONE, role::OVERWATCH, true);
+        assert!(tracker.tracks(2, Some("player@steam")));
+        tracker.on_role_change(
+            2,
+            Some("player@steam"),
+            role::OVERWATCH,
+            role::SPECTATOR,
+            false,
+        );
+        assert!(!tracker.tracks(2, Some("player@steam")));
+
+        tracker.on_role_change(3, None, role::NONE, role::OVERWATCH, true);
+        assert!(!tracker.tracks(3, None));
+        tracker.on_role_change(3, None, role::NONE, role::OVERWATCH, false);
+        assert!(tracker.tracks(3, None));
+        tracker.on_disconnected(3);
+        assert!(!tracker.tracks(3, None));
+        tracker.configure(false);
+        tracker.on_role_change(4, None, role::NONE, role::OVERWATCH, false);
+        assert!(!tracker.tracks(4, None));
     }
 
     #[test]

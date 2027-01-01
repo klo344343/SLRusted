@@ -330,6 +330,7 @@ enable_staff_access: false
 enable_manager_access: true
 enable_banteam_access: true
 enable_banteam_reserved_slots: true
+persistent_overwatch: true
 enable_banteam_bypass_geoblocking: true
 
 # Groups. Each group listed under Roles needs these keys:
@@ -907,6 +908,11 @@ impl PermissionsHandler {
             .map(|n| self.get_permission_value(n))
             .fold(0, |a, v| a | v);
         Self::is_permitted(permissions, check)
+    }
+
+    /// PersistentOverwatchTracker reads this from the Remote Admin configuration.
+    pub fn persistent_overwatch(&self) -> bool {
+        self.config.get_bool("persistent_overwatch", true)
     }
 
     /// `OverridePassword` (`override_password`, `none` when unset).

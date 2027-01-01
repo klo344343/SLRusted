@@ -2294,7 +2294,7 @@ fn dummy_late_join_uses_shared_user_id_after_round_start() {
     assert!(f.session.round_started());
     f.run(&Sender::Console, "dummy spawn First", 2.0).unwrap();
     let first = f.players.dummies()[0];
-    assert_eq!(f.session.role(first).unwrap().role, role::CLASS_D);
+    assert_eq!(f.session.role(first).unwrap().role, role::FACILITY_GUARD);
     f.run(&Sender::Console, "dummy spawn Second", 3.0).unwrap();
     let second = f.players.dummies()[1];
     assert_eq!(f.session.role(second).unwrap().role, role::SPECTATOR);

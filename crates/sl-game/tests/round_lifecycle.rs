@@ -62,6 +62,9 @@ fn late_join_disconnect_reconnect_and_summary_restart_follow_the_session_path() 
     let spawnpoints = RoleSpawnpoints::new(&role_data, &facility, &mut rand::thread_rng());
     let mut session = Session::new(
         SessionConfig {
+            // Keep this summary/reconnect scenario homogeneous; a mixed queue's
+            // late-spawn order is tested separately in RoleAssigner.
+            team_queue: "4".into(),
             late_join_time: 100.0,
             ..Default::default()
         },
