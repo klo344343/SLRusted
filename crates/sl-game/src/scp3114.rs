@@ -74,9 +74,9 @@ mod hud_error {
 }
 
 /// `Scp3114Slap` constants.
-const SLAP_DAMAGE: f32 = 15.0;
+const SLAP_DAMAGE: f32 = 20.0;
 const SLAP_BASE_COOLDOWN: f64 = 0.5;
-const SLAP_HIT_HUME_REWARD: f32 = 25.0;
+const SLAP_KILL_HUME_REWARD: f32 = 175.0;
 /// `Scp3114Strangle.StrangleTimerOnDisguise`.
 const STRANGLE_TIMER_ON_DISGUISE: f64 = 12.0;
 /// `Scp3114Disguise.RangeSqr` / `Duration`.
@@ -853,9 +853,9 @@ impl Scp3114 {
         self.slap_cooldown.trigger(SLAP_BASE_COOLDOWN, now);
         out.push(self.rpc(p.slap, vec![flags]));
         if flags & attack_result::ATTACKED_PLAYER != 0 {
-            // `Scp3114Slap.DamagePlayers`: every hit grants 25 Hume Shield, not only a kill.
-            out.push(Action::HumeShieldReward(SLAP_HIT_HUME_REWARD));
             if flags & attack_result::KILLED_PLAYER == attack_result::KILLED_PLAYER {
+                // `Scp3114Slap.DamagePlayers`: only the kill grants Hume Shield.
+                out.push(Action::HumeShieldReward(SLAP_KILL_HUME_REWARD));
                 self.play_voice_line(p, voice_line::KILL_SLAP, now, rng, &mut out);
             } else {
                 self.play_voice_line(p, voice_line::SLAP, now, rng, &mut out);
@@ -1503,17 +1503,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_slap_hit_grants_twenty_five_hume_shield() {
+    fn slap_has_stock_damage_and_rewards_only_a_kill() {
         let p = params();
         let mut s = Scp3114::spawn(&p, 0.0);
         let mut rng = rand::thread_rng();
-        let out = s.finish_slap(&p, attack_result::ATTACKED_PLAYER, 1.0, &mut rng);
-        assert!(
-            out.iter()
-                .any(|a| matches!(a, Action::HumeShieldReward(25.0))),
-            "Scp3114Slap.DamagePlayers rewards every hit"
-        );
-        assert_eq!(SLAP_DAMAGE, 15.0);
+        let hit = s.finish_slap(&p, attack_result::ATTACKED_PLAYER, 1.0, &mut rng);
+        assert!(!hit.iter().any(|a| matches!(a, Action::HumeShieldReward(_))));
+        let kill = s.finish_slap(&p, attack_result::KILLED_PLAYER, 2.0, &mut rng);
+        let rewards: Vec<_> = kill
+            .iter()
+            .filter_map(|a| match a {
+                Action::HumeShieldReward(amount) => Some(*amount),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rewards, [175.0]);
+        assert_eq!(SLAP_DAMAGE, 20.0);
     }
 
     #[test]
