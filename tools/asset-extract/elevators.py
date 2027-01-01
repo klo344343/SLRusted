@@ -80,10 +80,20 @@ def _chamber(ex, owner, ref) -> dict:
     go = reader.read().m_GameObject.read()
     ex.chamber_game_objects[go.m_Name] = go
     asset_id = None
+    auto_return_destination_level = None
     for comp in go.m_Component:
         r = comp.component.deref()
-        if r.type.name == "MonoBehaviour" and ex.script_name(r) == "Mirror.NetworkIdentity":
-            asset_id = ex.typetree(r, "Mirror.NetworkIdentity")["_assetId"]
+        if r.type.name != "MonoBehaviour":
+            continue
+        component_script = ex.script_name(r)
+        if component_script == "Mirror.NetworkIdentity":
+            asset_id = ex.typetree(r, component_script)["_assetId"]
+        elif component_script == "Interactables.Interobjects.ElevatorAutoReturn":
+            settings = ex.typetree(r, component_script)
+            if settings is None:
+                raise RuntimeError(f"cannot decode {component_script} on {go.m_Name}")
+            if settings["m_Enabled"]:
+                auto_return_destination_level = settings["_destination"]
     # `ElevatorChamber.SetInnerDoor`: the bool drives `_doorAnimator`, which slides the inner
     # leaves of the custom chambers (the gate chambers' leaf is a separate Door collider and is
     # extracted with the floor doors). Only translations are needed: the leaves slide, they do not
@@ -146,6 +156,7 @@ def _chamber(ex, owner, ref) -> dict:
         "bounds_length_scale": tree.get("_boundsLengthScale"),
         "spawnpoint_destination_level": spawnpoint_destination_level,
         "reset_destination_level": reset_destination_level,
+        "auto_return_destination_level": auto_return_destination_level,
     }
     if go.m_Name == "DiagonalCargoElevator_GateB" and script == "Interactables.Interobjects.DiagonalCargoElevatorChamber":
         from pb1_gate_b_anim_probe import probe_extractor

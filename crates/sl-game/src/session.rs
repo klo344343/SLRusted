@@ -2532,6 +2532,8 @@ impl Session {
         let chamber_frames: Vec<_> = self.elevators.chamber_frames().collect();
         self.elevators
             .update_with_simulation(world, doors, &mut self.waypoints, now, dt);
+        self.elevators
+            .apply_auto_return(&self.schema, world, doors, now);
         self.move_elevator_passengers(&chamber_frames);
         self.pose_chambers();
         self.update_decontamination_map(world, doors, now, dt);
