@@ -1178,7 +1178,7 @@ mod tests {
     }
 
     #[test]
-    fn blink_breaks_nearby_glass_but_breakneck_does_not() {
+    fn ordinary_blink_breaks_nearby_glass_but_breakneck_teleport_does_not() {
         let out = blink_actions(false);
         let (position, radius) = out
             .iter()
