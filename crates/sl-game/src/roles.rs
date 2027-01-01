@@ -1,7 +1,7 @@
 //! Player roles: assignment at round start (`RoleAssigner`, `HumanSpawner`) and the role sync
 //! messages (`RoleSyncInfo`, `RoleSyncInfoPack`) with their spawn data.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mirror_proto::NetworkWriter;
 use rand::Rng;
@@ -518,6 +518,71 @@ struct RoleHistory {
     history: [Option<i8>; 5],
 }
 
+/// PersistentOverwatchTracker is server-lifetime state. Authenticated users
+/// keep their request across reconnects; unauthenticated players only retain
+/// it for the same live transport connection.
+pub(crate) struct PersistentOverwatch {
+    enabled: bool,
+    accounts: HashSet<String>,
+    local_connections: HashSet<sl_net::ConnectionId>,
+}
+
+impl Default for PersistentOverwatch {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            accounts: HashSet::new(),
+            local_connections: HashSet::new(),
+        }
+    }
+}
+
+impl PersistentOverwatch {
+    pub fn configure(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.accounts.clear();
+            self.local_connections.clear();
+        }
+    }
+
+    pub fn tracks(&self, conn: sl_net::ConnectionId, user_id: Option<&str>) -> bool {
+        self.enabled
+            && match user_id {
+                Some(id) => self.accounts.contains(id),
+                None => self.local_connections.contains(&conn),
+            }
+    }
+
+    pub fn on_disconnected(&mut self, conn: sl_net::ConnectionId) {
+        self.local_connections.remove(&conn);
+    }
+
+    pub fn on_role_change(
+        &mut self,
+        conn: sl_net::ConnectionId,
+        user_id: Option<&str>,
+        previous: i8,
+        next: i8,
+        round_start: bool,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if previous == role::OVERWATCH && !matches!(next, role::NONE | role::DESTROYED) {
+            match user_id {
+                Some(id) => self.accounts.remove(id),
+                None => self.local_connections.remove(&conn),
+            };
+        } else if next == role::OVERWATCH && !round_start {
+            match user_id {
+                Some(id) => self.accounts.insert(id.to_owned()),
+                None => self.local_connections.insert(conn),
+            };
+        }
+    }
+}
+
 /// Round start role assignment.
 #[derive(Default)]
 pub struct RoleAssigner {
@@ -940,6 +1005,43 @@ mod tests {
         assert_eq!(role_display_name(role::FILMMAKER), "Film Maker");
         assert_eq!(role_name(role::FILMMAKER), "Filmmaker");
         assert_eq!(role_display_name(role::CLASS_D), "ClassD");
+    }
+
+    #[test]
+    fn persistent_overwatch_follows_the_account_but_not_a_reused_local_connection() {
+        let mut tracker = PersistentOverwatch::default();
+        tracker.on_role_change(1, Some("player@steam"), role::NONE, role::OVERWATCH, false);
+        tracker.on_role_change(
+            1,
+            Some("player@steam"),
+            role::OVERWATCH,
+            role::DESTROYED,
+            false,
+        );
+        tracker.on_disconnected(1);
+        assert!(tracker.tracks(2, Some("player@steam")));
+        assert!(!tracker.tracks(1, Some("other@steam")));
+
+        tracker.on_role_change(2, Some("player@steam"), role::NONE, role::OVERWATCH, true);
+        assert!(tracker.tracks(2, Some("player@steam")));
+        tracker.on_role_change(
+            2,
+            Some("player@steam"),
+            role::OVERWATCH,
+            role::SPECTATOR,
+            false,
+        );
+        assert!(!tracker.tracks(2, Some("player@steam")));
+
+        tracker.on_role_change(3, None, role::NONE, role::OVERWATCH, true);
+        assert!(!tracker.tracks(3, None));
+        tracker.on_role_change(3, None, role::NONE, role::OVERWATCH, false);
+        assert!(tracker.tracks(3, None));
+        tracker.on_disconnected(3);
+        assert!(!tracker.tracks(3, None));
+        tracker.configure(false);
+        tracker.on_role_change(4, None, role::NONE, role::OVERWATCH, false);
+        assert!(!tracker.tracks(4, None));
     }
 
     #[test]

@@ -601,6 +601,7 @@ pub struct Session {
     pub waypoints: Waypoints,
     pub(crate) schema: Arc<Schema>,
     assigner: RoleAssigner,
+    persistent_overwatch: crate::roles::PersistentOverwatch,
     pub(crate) spawnpoints: RoleSpawnpoints,
     /// The `RoundStart` scene object.
     round_start: Option<(u32, ObjectTemplate)>,
@@ -1023,6 +1024,7 @@ impl Session {
             waypoints,
             schema: schema.clone(),
             assigner: RoleAssigner::default(),
+            persistent_overwatch: Default::default(),
             spawnpoints,
             round_start,
             summary: None,
@@ -6207,6 +6209,7 @@ impl Session {
     }
 
     pub fn on_disconnected(&mut self, conn: ConnectionId, net_id: Option<u32>) {
+        self.persistent_overwatch.on_disconnected(conn);
         self.spectator_trace_pending_fpc.remove(&conn);
         self.metal_gates.forget_player(conn);
         self.teammate_outlines.forget(conn);
@@ -6577,7 +6580,12 @@ impl Session {
         }
         // `FpcScaleController.OnPlayerAdded`: every FPC player's scale.
         self.send_scales(conn, players, server, now);
-        if self.started_at.is_none() || self.roles.get(&conn).is_some_and(PlayerRole::is_alive) {
+        if self.started_at.is_none()
+            || self
+                .roles
+                .get(&conn)
+                .is_some_and(|r| r.is_alive() || r.role == role::OVERWATCH)
+        {
             if !self.pending_pack.contains(&conn) {
                 self.send_teammate_outlines(conn, world, server, now);
             }
@@ -6850,9 +6858,14 @@ impl Session {
         std::mem::take(&mut self.restart_requested)
     }
 
-    /// Round role history and SCP tickets belong to the server, not to the Facility scene.
+    pub fn set_persistent_overwatch(&mut self, enabled: bool) {
+        self.persistent_overwatch.configure(enabled);
+    }
+
+    /// Round role history, Overwatch tracking and SCP tickets outlive the Facility scene.
     pub fn carry_role_history(&mut self, previous: &mut Self) {
         self.assigner = std::mem::take(&mut previous.assigner);
+        self.persistent_overwatch = std::mem::take(&mut previous.persistent_overwatch);
         self.scp106_pool_stash = previous.scp106_pool_stash.take();
         self.scp096_pool_stash = previous.scp096_pool_stash.take();
     }
@@ -8296,16 +8309,43 @@ impl Session {
                 }
             }
         }
-        // RoleAssigner.OnRoundStarted, for players without a living role.
+        let mut rng = rand::thread_rng();
+        let eligible_to_spawn = |session: &Self, conn: &ConnectionId| {
+            !session
+                .roles
+                .get(conn)
+                .is_some_and(|r| r.is_alive() || r.role == role::OVERWATCH)
+        };
+        // PersistentOverwatchTracker.SetOverwatches precedes the role pick.
+        // Restore only a previously tracked identity, never an arbitrary late join.
+        for (conn, _) in ready_clients {
+            let uid = self
+                .player_meta
+                .player_identities
+                .get(conn)
+                .and_then(|(id, _)| id.as_deref());
+            if eligible_to_spawn(self, conn) && self.persistent_overwatch.tracks(*conn, uid) {
+                self.set_role_with_context(
+                    *conn,
+                    role::OVERWATCH,
+                    players,
+                    world,
+                    server,
+                    now,
+                    &mut rng,
+                    "round_start",
+                    "persistent_overwatch",
+                );
+            }
+        }
         let eligible: Vec<&(ConnectionId, String)> = ready_clients
             .iter()
-            .filter(|(c, _)| !self.roles.get(c).is_some_and(PlayerRole::is_alive))
+            .filter(|(c, _)| eligible_to_spawn(self, c))
             .collect();
         let users: Vec<(String, Option<Preferences>)> = eligible
             .iter()
             .map(|(c, u)| (u.clone(), self.preferences.get(c).cloned()))
             .collect();
-        let mut rng = rand::thread_rng();
         let assignment = self.assigner.assign(
             &users,
             &self.config.team_queue,
@@ -8703,6 +8743,20 @@ impl Session {
         }
         self.pending_late_spectators.retain(|(c, _, _)| *c != conn);
         self.roles.insert(conn, state);
+        if conn != HOST_CONNECTION {
+            let uid = self
+                .player_meta
+                .player_identities
+                .get(&conn)
+                .and_then(|(id, _)| id.as_deref());
+            self.persistent_overwatch.on_role_change(
+                conn,
+                uid,
+                previous_role,
+                r,
+                source == "round_start",
+            );
+        }
         self.sync_card_owner(conn);
         self.sync_round_target_count(world);
         let became_spectator = matches!(r, role::SPECTATOR | role::OVERWATCH);

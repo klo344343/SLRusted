@@ -2952,6 +2952,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         validate_configs,
         Utc::now(),
     )?;
+    session.set_persistent_overwatch(admin_data.permissions.persistent_overwatch());
     for w in admin_data.permissions.warnings() {
         log_color(w, ConsoleColor::Yellow);
     }
