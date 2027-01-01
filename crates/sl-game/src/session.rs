@@ -5809,11 +5809,13 @@ impl Session {
             .filter_map(|&c| Some((c, self.inventories.as_ref()?.current(c)?)))
             .collect();
         let inventories = &mut self.inventories;
-        let events = self.scp1576.advance_with_horn(&held, now, simulation_dt, |serial, motion| {
-            if let Some(inv) = inventories {
-                inv.update_scp1576_horn(serial, motion);
-            }
-        });
+        let events = self
+            .scp1576
+            .advance_with_horn(&held, now, simulation_dt, |serial, motion| {
+                if let Some(inv) = inventories {
+                    inv.update_scp1576_horn(serial, motion);
+                }
+            });
         for event in events {
             self.apply_scp1576_event(event, players, world, server, now, simulation_now);
         }
@@ -7869,7 +7871,14 @@ impl Session {
             simulation_now,
             simulation_dt as f32,
         );
-        self.update_scp1576(players, world, server, now, simulation_now, simulation_dt as f32);
+        self.update_scp1576(
+            players,
+            world,
+            server,
+            now,
+            simulation_now,
+            simulation_dt as f32,
+        );
         self.update_scp268(players, world, server, now);
         self.update_candy(players, world, server, now, doors);
         self.update_holiday_effects(players, world, server, now, simulation_dt);
@@ -16036,7 +16045,8 @@ mod pickup_serial_reservation_tests {
     fn scp1576_horn_round_trips_through_drop_search_and_redrop() {
         let mut session = pickup_session();
         let mut data = ItemData::default();
-        data.categories.insert(item::SCP1576, crate::inventory::category::SCP_ITEM);
+        data.categories
+            .insert(item::SCP1576, crate::inventory::category::SCP_ITEM);
         data.scp1576_use_time = 4.0;
         session.set_inventories(Inventories::new(data));
         let template = ObjectTemplate {
@@ -16086,7 +16096,12 @@ mod pickup_serial_reservation_tests {
             .unwrap();
         assert_eq!(
             session.on_select_item(
-                1, &serial.to_le_bytes(), &players, &mut world, &mut server, 0.0,
+                1,
+                &serial.to_le_bytes(),
+                &players,
+                &mut world,
+                &mut server,
+                0.0,
             ),
             Some((serial, item::SCP1576)),
         );
@@ -16095,11 +16110,23 @@ mod pickup_serial_reservation_tests {
         session.update_scp1576(&players, &mut world, &mut server, 4.0, 4.0, 0.01);
         session.update_scp1576(&players, &mut world, &mut server, 21.0, 21.0, 0.01);
         assert!(session.on_drop(1, &[lo, hi, 0], &players, &mut world, &mut server, 21.1));
-        let id = session.pickup_views(&world).into_iter().find(|p| p.serial == serial).unwrap().net_id;
+        let id = session
+            .pickup_views(&world)
+            .into_iter()
+            .find(|p| p.serial == serial)
+            .unwrap()
+            .net_id;
         let horn = |world: &World, id| {
-            world.get(id).unwrap().components[0].state().sync_vars.get(1)[0]
+            world.get(id).unwrap().components[0]
+                .state()
+                .sync_vars
+                .get(1)[0]
         };
-        assert_eq!(horn(&world, id), 128, "spawn carries the last in-use horn position");
+        assert_eq!(
+            horn(&world, id),
+            128,
+            "spawn carries the last in-use horn position"
+        );
         assert!(session.searches.start_search(
             2,
             1,
@@ -16123,11 +16150,24 @@ mod pickup_serial_reservation_tests {
             &session.waypoints,
         );
         assert!(world.get(id).is_none());
-        assert!(session.inventory_items(2).contains(&(serial, item::SCP1576)));
+        assert!(
+            session
+                .inventory_items(2)
+                .contains(&(serial, item::SCP1576))
+        );
         assert!(session.on_drop(2, &[lo, hi, 0], &players, &mut world, &mut server, 24.0));
-        let redropped = session.pickup_views(&world).into_iter().find(|p| p.serial == serial).unwrap().net_id;
+        let redropped = session
+            .pickup_views(&world)
+            .into_iter()
+            .find(|p| p.serial == serial)
+            .unwrap()
+            .net_id;
         assert_ne!(redropped, id);
-        assert_eq!(horn(&world, redropped), 128, "new owner retained the quantized position");
+        assert_eq!(
+            horn(&world, redropped),
+            128,
+            "new owner retained the quantized position"
+        );
     }
 
     #[test]

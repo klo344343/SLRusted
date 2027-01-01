@@ -285,9 +285,7 @@ impl Scp1576 {
                 };
                 update_horn(u.serial, movement);
             }
-            let stop = u.stopping
-                || !equipped
-                || (u.transmitting && now >= u.start + complete_at);
+            let stop = u.stopping || !equipped || (u.transmitting && now >= u.start + complete_at);
             if stop {
                 Self::trigger_stop(
                     &mut self.warning_serials,
@@ -388,7 +386,9 @@ mod tests {
             })
         };
         let request = |status| [status, 9, 0];
-        module.request(1, &request(0), held.get(&1).copied(), 0.0).unwrap();
+        module
+            .request(1, &request(0), held.get(&1).copied(), 0.0)
+            .unwrap();
         advance(&mut module, &mut horn, 1.09, 0.1);
         assert_eq!(horn.pickup_byte(), 204);
         advance(&mut module, &mut horn, 1.2, 0.5);
@@ -397,10 +397,14 @@ mod tests {
         assert_eq!(horn.pickup_byte(), 0);
         advance(&mut module, &mut horn, 21.0, 0.01);
         assert_eq!(horn.pickup_byte(), 128); // RoundToInt ties to even.
-        module.request(1, &request(1), held.get(&1).copied(), 21.1).unwrap();
+        module
+            .request(1, &request(1), held.get(&1).copied(), 21.1)
+            .unwrap();
         advance(&mut module, &mut horn, 21.1, 0.1);
         assert_eq!(horn.pickup_byte(), 128);
-        module.request(1, &request(0), held.get(&1).copied(), 30.0).unwrap();
+        module
+            .request(1, &request(0), held.get(&1).copied(), 30.0)
+            .unwrap();
         advance(&mut module, &mut horn, 34.0, 0.01);
         advance(&mut module, &mut horn, 64.0, 0.01);
         assert_eq!(horn.pickup_byte(), 255);

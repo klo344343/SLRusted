@@ -314,7 +314,9 @@ impl Session {
     }
 
     pub(super) fn forget_visor_target(&mut self, conn: ConnectionId) {
-        self.scp1344.movement.retain(|&(_, target), _| target != conn);
+        self.scp1344
+            .movement
+            .retain(|&(_, target), _| target != conn);
     }
 
     pub(super) fn reset_visor(&mut self, conn: ConnectionId, server: &mut MirrorServer, now: f64) {
@@ -448,7 +450,11 @@ impl Session {
             .iter()
             .filter_map(|&owner| {
                 let state = self.roles.get(&owner)?;
-                Some((owner, self.team_of(owner), self.camera(owner, state).position))
+                Some((
+                    owner,
+                    self.team_of(owner),
+                    self.camera(owner, state).position,
+                ))
             })
             .collect();
         self.scp1344.movement.retain(|&(owner, target), _| {
@@ -471,7 +477,11 @@ impl Session {
                 if owner == target {
                     continue;
                 }
-                let moving = self.scp1344.movement.entry((owner, target)).or_default()
+                let moving = self
+                    .scp1344
+                    .movement
+                    .entry((owner, target))
+                    .or_default()
                     .sample(role.position, network_now);
                 detected |= moving
                     && valid_target
@@ -581,11 +591,16 @@ mod tests {
             state.role = role;
             state.position = position;
         }
-        session.effects.enable_until_disabled(1, Effect::Scp1344, 0.0, &players, &mut world);
+        session
+            .effects
+            .enable_until_disabled(1, Effect::Scp1344, 0.0, &players, &mut world);
         let tick = |session: &mut Session, world: &mut World, now, expected| {
             session.simulation_now = now;
             session.update_visor_detection(&players, world, now);
-            assert_eq!(session.effects.active(2, Effect::Scp1344Detected, now), expected);
+            assert_eq!(
+                session.effects.active(2, Effect::Scp1344Detected, now),
+                expected
+            );
             assert!(!session.effects.active(1, Effect::Scp1344Detected, now));
             assert!(!session.effects.active(3, Effect::Scp1344Detected, now));
         };
@@ -599,14 +614,26 @@ mod tests {
         tick(&mut session, &mut world, 30.02, true);
 
         // A newly enabled provider starts with its own empty orb history.
-        session.effects.disable(1, Effect::Scp1344, &players, &mut world);
-        session.effects.enable_until_disabled(3, Effect::Scp1344, 31.0, &players, &mut world);
+        session
+            .effects
+            .disable(1, Effect::Scp1344, &players, &mut world);
+        session
+            .effects
+            .enable_until_disabled(3, Effect::Scp1344, 31.0, &players, &mut world);
         tick(&mut session, &mut world, 31.0, false);
-        assert!(session.scp1344.movement.keys().all(|&(owner, _)| owner == 3));
+        assert!(
+            session
+                .scp1344
+                .movement
+                .keys()
+                .all(|&(owner, _)| owner == 3)
+        );
         tick(&mut session, &mut world, 31.01, true);
         session.roles.get_mut(&2).unwrap().position[0] = 100.0;
         tick(&mut session, &mut world, 31.02, false);
-        session.effects.disable(3, Effect::Scp1344, &players, &mut world);
+        session
+            .effects
+            .disable(3, Effect::Scp1344, &players, &mut world);
         tick(&mut session, &mut world, 31.03, false);
         assert!(session.scp1344.movement.is_empty());
     }
