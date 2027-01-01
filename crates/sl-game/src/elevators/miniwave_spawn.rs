@@ -1,0 +1,226 @@
+//! ConditionalSpawnpointHandler selection and authored ElevatorRoleSpawnpoint grid.
+use crate::geometry::Vec3;
+use rand::Rng;
+use rand::seq::SliceRandom;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ownership {
+    pub faction: Option<i32>,
+    pub started: f64,
+    pub invalidated: bool,
+    pub protected: bool,
+    pub cleared: bool,
+}
+
+impl Ownership {
+    pub fn start(&mut self, faction: i32, now: f64) {
+        *self = Self {
+            faction: Some(faction),
+            started: now,
+            ..Self::default()
+        };
+    }
+    pub fn reset(&mut self) {
+        // Keep StartTime as the stock sequence does.
+        self.faction = None;
+    }
+    pub fn invalidate_for(&mut self, faction: i32) {
+        if self.faction == Some(faction) {
+            self.invalidated = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate {
+    pub group: i32,
+    pub ownership: Ownership,
+    pub ready: bool,
+    pub room: usize,
+    pub position: Vec3,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Occupant {
+    pub faction: i32,
+    pub room: Option<usize>,
+    pub position: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub group: i32,
+    pub force_reset: bool,
+}
+
+fn priority(candidate: Candidate, faction: i32, other_players: &[Occupant]) -> f32 {
+    let owner = candidate.ownership;
+    if owner.faction.is_some() && !owner.invalidated {
+        return if owner.faction == Some(faction) {
+            f32::MAX
+        } else {
+            f32::MIN
+        };
+    }
+    if owner.faction.is_some() || !candidate.ready {
+        return f32::MIN;
+    }
+    let mut distance = 0.0;
+    let mut count = 0;
+    for player in other_players
+        .iter()
+        .filter(|player| player.faction != faction && player.room == Some(candidate.room))
+    {
+        distance += crate::geometry::sqr_distance(player.position, candidate.position).sqrt();
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        distance / count as f32
+    }
+}
+
+/// The caller must commit the selected sequence and any force-reset transaction
+/// under the owner boundary. other_players excludes the player being assigned.
+pub fn choose(
+    candidates: &[Candidate],
+    faction: i32,
+    other_players: &[Occupant],
+    rng: &mut impl Rng,
+) -> Option<Selection> {
+    let max = candidates
+        .iter()
+        .map(|c| priority(*c, faction, other_players))
+        .reduce(f32::max)?;
+    if max == f32::MIN {
+        // Equal start times retain authored order, as in the stock foreach.
+        let oldest = candidates.iter().reduce(|old, candidate| {
+            if candidate.ownership.started < old.ownership.started {
+                candidate
+            } else {
+                old
+            }
+        })?;
+        return Some(Selection {
+            group: oldest.group,
+            force_reset: true,
+        });
+    }
+    let ties: Vec<_> = candidates
+        .iter()
+        .filter(|c| priority(**c, faction, other_players) == max)
+        .collect();
+    Some(Selection {
+        group: ties.choose(rng)?.group,
+        force_reset: false,
+    })
+}
+
+/// Local points in the scaled RelativeBounds, shared across roles per chamber.
+pub fn grid(
+    extents: Vec3,
+    padding: f32,
+    height_offset: f32,
+    rng: &mut impl Rng,
+) -> Option<Vec<Vec3>> {
+    if !padding.is_finite()
+        || padding <= 0.0
+        || !height_offset.is_finite()
+        || extents.iter().any(|v| !v.is_finite() || *v <= 0.0)
+    {
+        return None;
+    }
+    let lower = [-extents[0] + padding, -extents[1], -extents[2] + padding];
+    let upper = [extents[0] - padding, extents[1], extents[2] - padding];
+    let row_step = padding * 0.866;
+    if !((upper[0] - lower[0]) / padding <= 512.0 && (upper[2] - lower[2]) / row_step <= 512.0) {
+        return None;
+    }
+    let mut positions = Vec::new();
+    let mut max = lower;
+    let mut z = lower[2];
+    let mut offset = 0.0;
+    while z <= upper[2] {
+        let mut x = lower[0] + offset;
+        while x <= upper[0] {
+            let position = [x, height_offset, z];
+            positions.push(position);
+            max[0] = max[0].max(x);
+            max[2] = max[2].max(z);
+            x += padding;
+        }
+        offset = padding * 0.5 - offset;
+        z += row_step;
+    }
+    let shift = [(upper[0] - max[0]) * 0.5, 0.0, (upper[2] - max[2]) * 0.5];
+    for p in &mut positions {
+        *p = crate::geometry::add(*p, shift);
+    }
+    positions.shuffle(rng);
+    (!positions.is_empty()).then_some(positions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn same_faction_reuses_chamber_then_oldest_stale_chamber_resets() {
+        let mut rng = rand::thread_rng();
+        let mut candidates = [
+            Candidate {
+                group: 10,
+                ownership: Default::default(),
+                ready: true,
+                room: 0,
+                position: [0.0; 3],
+            },
+            Candidate {
+                group: 11,
+                ownership: Default::default(),
+                ready: true,
+                room: 0,
+                position: [10.0, 0.0, 0.0],
+            },
+        ];
+        let enemy = Occupant {
+            room: Some(0),
+            faction: 2,
+            position: [1.0, 0.0, 0.0],
+        };
+        assert_eq!(
+            choose(&candidates, 1, &[enemy], &mut rng).unwrap().group,
+            11
+        );
+        candidates[0].ownership.start(1, 2.0);
+        candidates[0].ready = false;
+        assert_eq!(
+            choose(&candidates, 1, &[enemy], &mut rng).unwrap().group,
+            10
+        );
+        candidates[0].ownership.invalidate_for(1);
+        candidates[1].ownership.start(2, 3.0);
+        assert_eq!(
+            choose(&candidates, 1, &[enemy], &mut rng),
+            Some(Selection {
+                group: 10,
+                force_reset: true
+            })
+        );
+        candidates[0].ownership.reset();
+        assert_eq!(candidates[0].ownership.started, 2.0);
+    }
+    #[test]
+    fn grid_uses_hex_spacing_and_centers_the_actual_rows() {
+        let mut rng = rand::thread_rng();
+        let grid = grid([1.5, 1.0, 1.5], 0.5, 0.2, &mut rng).unwrap();
+        assert!(grid.len() > 5);
+        assert!(
+            grid.iter()
+                .all(|p| p[0].abs() <= 1.0 && p[2].abs() <= 1.0 && p[1] == 0.2)
+        );
+        let min = grid.iter().map(|p| p[2]).reduce(f32::min).unwrap();
+        let max = grid.iter().map(|p| p[2]).reduce(f32::max).unwrap();
+        assert!((min + max).abs() < 0.0001);
+    }
+}

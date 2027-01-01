@@ -23,6 +23,7 @@ use crate::objects::{instantiate, set_sync_var};
 use crate::waypoints::Waypoints;
 
 pub(crate) mod gate_b_animation;
+pub mod miniwave_spawn;
 
 const CHAMBER: &str = "Interactables.Interobjects.ElevatorChamber";
 const MINIWAVE: &str = "Interactables.Interobjects.MiniwaveElevatorChamber";
