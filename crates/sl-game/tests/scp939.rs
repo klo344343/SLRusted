@@ -1237,7 +1237,7 @@ fn same_scp939_repeats_focus_takeoff_landing_and_release_at_three_cadences() {
         SyncData {
             movement_state: state::WALKING,
             position: Some(f.session.waypoints.relative(start)),
-            rotation: Some((sl_game::roles::sync_horizontal(yaw), 32768)),
+            rotation: Some((((yaw / 360.0_f32) * 65535.0).round_ties_even() as u16, 32768)),
             custom: false,
         }
         .write(&mut look);
