@@ -6892,6 +6892,10 @@ impl Session {
         std::mem::take(&mut self.restart_requested)
     }
 
+    pub fn set_scp_tickets_file(&mut self, file: Option<std::path::PathBuf>) {
+        self.assigner.set_scp_tickets_file(file);
+    }
+
     pub fn set_persistent_overwatch(&mut self, enabled: bool) {
         self.persistent_overwatch.configure(enabled);
     }
@@ -8387,6 +8391,9 @@ impl Session {
             self.config.active_holiday,
             &mut rng,
         );
+        if let Some(warning) = self.assigner.take_scp_ticket_warning() {
+            logs.push(warning);
+        }
         for scp in &assignment.unserved_scps {
             logs.push(format!(
                 "{} was picked but is not ported yet; its player spawns as a human",
