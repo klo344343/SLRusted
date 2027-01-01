@@ -220,7 +220,7 @@ impl Session {
         owner: ConnectionId,
         players: &Players,
         now: f64,
-        sphere: Option<(Vec3, f32)>,
+        claw: Option<&ClawDetection>,
     ) -> Vec<Target> {
         let mut out = Vec::new();
         for &conn in &self.order {
@@ -238,18 +238,46 @@ impl Session {
             let stats = self.spawnpoints.stats(state.role as i32);
             let (radius, height) = stats.map_or((0.36, 1.8), |s| (s.radius, s.height));
             let yaw = self.view_yaw(conn, state.yaw);
-            let hitbox_hit = match (sphere, self.spawnpoints.model(state.role as i32)) {
-                (Some((center, radius)), Some(model)) => !model
-                    .overlap_sphere(
-                        state.position,
-                        yaw,
-                        self.scale(conn),
-                        center,
-                        radius,
-                        self.hitbox_capsule_scale(conn, state.role),
-                        self.model_root_offset(conn, state.role),
-                    )
-                    .is_empty(),
+            let recent = self.recent_bounds(conn, state.position, TARGET_BACKTRACKING, now);
+            let hitbox_hit = match (claw, self.spawnpoints.model(state.role as i32)) {
+                (Some(claw), Some(model)) => {
+                    let pose = claw
+                        .claims
+                        .iter()
+                        .find(|(id, _)| *id == handle.player_id)
+                        .map_or(state.position, |(_, claimed)| {
+                            recent.closest_point(*claimed)
+                        });
+                    let capsule_scale = self.hitbox_capsule_scale(conn, state.role);
+                    let root_offset = self.model_root_offset(conn, state.role);
+                    let centers = match self.current_pose(conn, state.role, now) {
+                        Some(matrices) => model.sphere_hit_centers_in_pose(
+                            pose,
+                            yaw,
+                            self.scale(conn),
+                            matrices,
+                            claw.center,
+                            claw.radius,
+                            capsule_scale,
+                            root_offset,
+                        ),
+                        None => model.sphere_hit_centers(
+                            pose,
+                            yaw,
+                            self.scale(conn),
+                            claw.center,
+                            claw.radius,
+                            capsule_scale,
+                            root_offset,
+                        ),
+                    };
+                    centers.into_iter().any(|point| {
+                        self.physics.as_ref().is_none_or(|world| {
+                            let mask = Collisions::new(world).attack;
+                            !world.linecast(claw.camera, point, mask)
+                        })
+                    })
+                }
                 _ => false,
             };
             out.push(Target {
@@ -263,7 +291,7 @@ impl Session {
                 radius,
                 height,
                 hitbox_hit,
-                recent: self.recent_bounds(conn, state.position, TARGET_BACKTRACKING, now),
+                recent,
                 invigorated: self
                     .effects
                     .active(conn, Effect::Invigorated, self.simulation_now),
@@ -321,8 +349,10 @@ impl Session {
         } else {
             None
         };
-        let targets = self.scp939_targets(conn, players, now, sphere);
-        let destructibles = sphere.map_or_else(Vec::new, |(c, r)| self.scp939_destructibles(c, r));
+        let targets = self.scp939_targets(conn, players, now, sphere.as_ref());
+        let destructibles = sphere
+            .as_ref()
+            .map_or_else(Vec::new, |c| self.scp939_destructibles(c.center, c.radius));
         let result = s.on_command(
             &p,
             &self.scp939_context(now),
@@ -767,13 +797,21 @@ impl Session {
     }
 }
 
+/// One stock melee detection pass: camera, sphere, and bounded victim pose inputs.
+struct ClawDetection {
+    camera: Vec3,
+    center: Vec3,
+    radius: f32,
+    claims: Vec<(i32, Vec3)>,
+}
+
 /// The claw's detection sphere from the command's claimed position and camera rotation.
 fn claw_sphere(
     payload: &[u8],
     waypoints: &crate::waypoints::Waypoints,
     me: &Me,
     p: &scp939::Scp939Params,
-) -> Option<(Vec3, f32)> {
+) -> Option<ClawDetection> {
     let mut r = mirror_proto::NetworkReader::new(payload);
     let position = RelativePosition::read(&mut r).ok()?;
     if position.waypoint == 0 {
@@ -787,10 +825,20 @@ fn claw_sphere(
         owner_position,
         [0.0, me.camera.position[1] - me.position[1], 0.0],
     );
-    Some((
-        add(camera, scale(forward, p.detection_offset)),
-        p.detection_radius,
-    ))
+    let mut claims = Vec::new();
+    while r.remaining() > 0 {
+        let id = crate::fpc::read_player_id(&mut r).ok()?;
+        let rel = RelativePosition::read(&mut r).ok()?;
+        if !rel.out_of_range && waypoints.has(rel.waypoint) {
+            claims.push((id, waypoints.world(&rel)));
+        }
+    }
+    Some(ClawDetection {
+        camera,
+        center: add(camera, scale(forward, p.detection_offset)),
+        radius: p.detection_radius,
+        claims,
+    })
 }
 
 impl Session {
