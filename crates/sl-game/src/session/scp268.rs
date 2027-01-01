@@ -49,6 +49,24 @@ impl Session {
         }
     }
 
+    pub(super) fn unlock_scp268_use(&mut self, serial: u16) {
+        if let Some(inv) = &mut self.inventories {
+            inv.use_lock(serial, None);
+        }
+    }
+
+    pub(super) fn cancel_scp268_use_for_drop(
+        &mut self,
+        conn: ConnectionId,
+        server: &mut MirrorServer,
+        now: f64,
+    ) {
+        if let Some(serial) = self.scp268.cancel_pre_worn_use(conn) {
+            self.unlock_scp268_use(serial);
+            self.broadcast_use(serial, false, server, now);
+        }
+    }
+
     /// `Scp268.EquipUpdate` and `OnHolstered` for every owner of the hat, every frame.
     pub(crate) fn update_scp268(
         &mut self,
@@ -68,7 +86,8 @@ impl Session {
                 .advance_with_level_time(&held, &invisible, now, self.simulation_now)
         {
             match event {
-                crate::scp268::Event::Worn(conn, _) => {
+                crate::scp268::Event::Worn(conn, serial) => {
+                    self.unlock_scp268_use(serial);
                     self.on_scp268_worn(conn, players, world);
                     if let Some((serial, item_type)) =
                         self.inventories.as_ref().and_then(|inv| inv.current(conn))
@@ -84,6 +103,7 @@ impl Session {
                     }
                 }
                 crate::scp268::Event::Cancelled(conn, serial) => {
+                    self.unlock_scp268_use(serial);
                     self.dispatch_item_use_cancelled(conn, serial, crate::inventory::item::SCP268);
                     self.broadcast_use(serial, false, server, now);
                 }
@@ -106,6 +126,7 @@ impl Session {
         for event in self.scp268.reset(conn) {
             match event {
                 crate::scp268::Event::Cancelled(_, serial) => {
+                    self.unlock_scp268_use(serial);
                     self.broadcast_use(serial, false, server, now);
                 }
                 crate::scp268::Event::Removed(conn, serial) => {
@@ -235,8 +256,13 @@ mod tests {
             expect(&[17]);
             assert_eq!(
                 session.on_select_item(1, &[0, 0], &players, &mut world, &mut server, 2.3),
-                Some((0, -1))
+                None
             );
+            assert_eq!(session.inventories().unwrap().current(1), Some((serial, item::SCP268)));
+            assert!(!session.inventories().unwrap().allow_dropping(serial));
+            tick(&mut session, &players, &mut world, &mut server, 2.3);
+            expect(&[]);
+            use_hat(&mut session, &mut server, serial, false, 2.3);
             tick(&mut session, &players, &mut world, &mut server, 2.3);
             expect(&[20]);
             assert_eq!(session.effects.intensity(1, Effect::Invisible), 0);
@@ -268,6 +294,7 @@ mod tests {
                 Some((serial, item::SCP268))
             );
             assert!(session.scp268.is_worn(1));
+            assert!(session.inventories().unwrap().allow_holster(serial));
             assert!((session.scp268.cooldown(1, 4.4) - 120.0).abs() < 1e-10);
             // RED: with available Invisible, baseline emits [19] instead of [18,19].
             // Missing effect must never create a phantom activation; completion stays unchanged.

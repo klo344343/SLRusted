@@ -86,6 +86,11 @@ impl Scp268 {
         self.worn.contains_key(&conn)
     }
 
+    /// A forced inventory drop bypasses ordinary AllowDropping, but resets the active use.
+    pub(crate) fn cancel_pre_worn_use(&mut self, conn: ConnectionId) -> Option<u16> {
+        self.uses.remove(&conn).map(|using| using.serial)
+    }
+
     /// Retire only the holstered hat; the owner's personal cooldown is independent.
     pub(crate) fn remove_worn_on_holster(&mut self, conn: ConnectionId, serial: u16) -> bool {
         if self

@@ -5398,11 +5398,15 @@ impl Session {
             return match self.scp268.request(conn, payload, held, simulation_now) {
                 Ok(None) => true,
                 Ok(Some(crate::scp268::Request::Start(serial))) => {
+                    if let Some(inv) = &mut self.inventories {
+                        inv.use_lock(serial, Some(false));
+                    }
                     self.dispatch_item_use_started(conn, serial, crate::inventory::item::SCP268);
                     self.broadcast_use(serial, true, server, now);
                     true
                 }
                 Ok(Some(crate::scp268::Request::Cancel(serial))) => {
+                    self.unlock_scp268_use(serial);
                     self.dispatch_item_use_cancelled(conn, serial, crate::inventory::item::SCP268);
                     self.broadcast_use(serial, false, server, now);
                     true
@@ -9126,6 +9130,7 @@ impl Session {
     ) -> Vec<u32> {
         self.release_primed_grenade(conn, players, world, server, now);
         self.reset_throw(conn, players, world, server, now);
+        self.cancel_scp268_use_for_drop(conn, server, now);
         // `ServerDropEverything` destroys each held instance (`OnHolstered`); stop a transmitting
         // headset before its refresh goes out, as on a single drop.
         if let Some((serial, _)) = self.inventories.as_ref().and_then(|inv| inv.current(conn)) {
