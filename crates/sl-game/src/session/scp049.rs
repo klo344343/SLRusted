@@ -474,7 +474,6 @@ impl Session {
         if flamingo_body {
             // The destroyed Scp1507Ragdoll also stops participating in its own vocal revival.
             self.ragdolls.forget(net_id);
-            self.flamingo_revival.remove(&net_id);
         }
         world.destroy(server, net_id, now);
         if reward {

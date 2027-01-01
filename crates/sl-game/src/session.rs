@@ -866,9 +866,8 @@ pub struct Session {
     pub(crate) seasonal: crate::seasonal::SeasonalData,
     /// The breakable doors the pinata picks its spawn door from, once per round.
     pub(crate) pinata_doors: Vec<seasonal_objects::PinataDoor>,
-    /// The tape-triggered flamingo spawner and per-ragdoll revival progress.
+    /// The tape-triggered flamingo spawner.
     pub(crate) flamingo_spawner: scp1507::FlamingoSpawner,
-    pub(crate) flamingo_revival: HashMap<u32, f32>,
     /// `Scp3114InitialRagdollSpawner._ragdollsSpawned`, reset each round.
     pub(crate) scp3114_initial_ragdolls_done: bool,
     /// SCP-3114 actions queued by `on_disconnected` (no world/server there).
@@ -1175,7 +1174,6 @@ impl Session {
             scp1507_params: None,
             scp1507: HashMap::new(),
             flamingo_spawner: scp1507::FlamingoSpawner::default(),
-            flamingo_revival: HashMap::new(),
             seasonal_objects: seasonal_objects::SeasonalObjects::default(),
             seasonal: crate::seasonal::SeasonalData::default(),
             pinata_doors: Vec::new(),
@@ -8263,7 +8261,6 @@ impl Session {
         // `Scp3114History.SpawnObject` clears the static list on a new round.
         self.scp3114_history = Default::default();
         self.flamingo_spawner = scp1507::FlamingoSpawner::default();
-        self.flamingo_revival.clear();
         self.start_decontamination(world, now);
         self.waves.begin(now);
         // NetworkRoundStarted = true and RpcRoundStarted on the host's CharacterClassManager.
@@ -10058,6 +10055,7 @@ impl Session {
                 now,
                 unit_name_id,
                 disguise_role,
+                is_flamingo(state.role) && state.spawn_reason == crate::roles::change_reason::REVIVED,
             ) {
                 self.ragdolls_alive.push((net_id, now));
                 self.scp953_grapple_ragdoll_created(victim, handle.net_id, net_id, server, now);

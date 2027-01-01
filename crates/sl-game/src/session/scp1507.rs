@@ -2,7 +2,7 @@
 //! update and regeneration, the peck damage and door attacks, the vocalize concussion and
 //! ragdoll revival, and the tape-triggered spawner (`Scp1507Spawner`).
 
-use sl_net::world::World;
+use sl_net::world::{HOST_CONNECTION, World};
 use sl_net::{ConnectionId, MirrorServer};
 
 use super::{Log, Session};
@@ -22,12 +22,6 @@ const MIN_SPAWN_DELAY: f64 = 7.0;
 const MAX_SPAWN_DELAY: f64 = 180.0;
 /// `Scp1507Spawner.PostDetonationSpawnpoint`.
 const POST_DETONATION_SPAWNPOINT: Vec3 = [124.0, 288.85, 27.0];
-/// `Scp1507Ragdoll.RevivalMaxTime` / `ReviveDistanceSqr` / `ReviveProgressAddition`.
-const REVIVAL_MAX_TIME: f64 = 12.0;
-const REVIVE_DISTANCE_SQR: f32 = 15.0;
-const REVIVE_PROGRESS_ADDITION: f32 = 1.0 / 12.0;
-const REVIVE_ALPHA_BOOST: f32 = 2.0;
-
 /// `Scp1507Spawner.State`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnerState {
@@ -295,80 +289,58 @@ impl Session {
         }
         let team = self.team_of(vocalizer);
         let is_alpha = vstate.role == role::ALPHA_FLAMINGO;
-        let addition = if is_alpha {
-            REVIVE_PROGRESS_ADDITION * REVIVE_ALPHA_BOOST
-        } else {
-            REVIVE_PROGRESS_ADDITION
-        };
-        // Collect eligible ragdolls: same team, within the window, owner a ready spectator.
-        let mut revive: Option<(i32, i8)> = None;
-        let ragdolls: Vec<(u32, crate::damage::RagdollInfo)> = self
-            .ragdolls
-            .infos()
-            .filter(|(_, info)| {
-                is_flamingo(info.role)
-                    && now - info.creation_time <= REVIVAL_MAX_TIME
-                    && self.spawnpoints.team(info.role as i32) == Some(team)
+        let mut ragdolls: Vec<_> = self
+            .ragdoll_records
+            .values()
+            .filter_map(|record| {
+                let owner = record.owner?;
+                (is_flamingo(record.role)
+                    && self.spawnpoints.team(i32::from(record.role)) == Some(team))
+                .then_some((record.net_id, owner, record.owner_player_id, record.role))
             })
-            .map(|(id, info)| (id, info.clone()))
             .collect();
-        for (net_id, info) in ragdolls {
-            // The owner must be a ready spectator (the ragdoll's player id).
-            let owner_conn = self.order.iter().copied().find(|&c| {
-                players
-                    .get(c)
-                    .is_some_and(|h| h.player_id == info.owner_player_id)
-            });
-            let Some(owner) = owner_conn else { continue };
-            if !self
-                .roles
-                .get(&owner)
-                .is_some_and(|r| r.role == role::SPECTATOR)
+        ragdolls.sort_unstable_by_key(|entry| entry.0);
+        for (net_id, owner, player_id, role_id) in ragdolls {
+            // SpectatorRole.ReadyToRespawn excludes dedicated/unverified owners.
+            // A dummy has no transport readiness bit, but can participate.
+            if owner == HOST_CONNECTION
+                || !(players.is_dummy(owner) || server.is_ready(owner))
+                || players.get(owner).is_none_or(|h| h.player_id != player_id)
+                || self
+                    .roles
+                    .get(&owner)
+                    .is_none_or(|r| r.role != role::SPECTATOR)
             {
                 continue;
             }
-            if crate::geometry::sqr_distance(vstate.position, info.position) > REVIVE_DISTANCE_SQR {
-                continue;
-            }
-            let progress = self.flamingo_revival.entry(net_id).or_insert(0.0);
-            *progress += addition;
-            if *progress >= 1.0 && revive.is_none() {
-                revive = Some((info.owner_player_id, info.role));
-            }
-        }
-        if let Some((player_id, role_id)) = revive {
-            let target = self
-                .order
-                .iter()
-                .copied()
-                .find(|&c| players.get(c).is_some_and(|h| h.player_id == player_id));
-            if let Some(target) = target {
-                let mut rng = rand::thread_rng();
-                if !self.set_role_with_flags_and_context(
-                    target,
+            if self.ragdolls.vocalize_flamingo(
+                net_id,
+                now,
+                is_alpha,
+                vstate.position,
+                &self.waypoints,
+                world,
+            ) {
+                self.change_role_inner(
+                    owner,
                     role_id,
-                    crate::roles::spawn_flags::ASSIGN_INVENTORY
-                        | crate::roles::spawn_flags::SHOW_INTRO_SCREEN,
                     players,
                     world,
                     server,
                     now,
-                    &mut rng,
+                    &mut rand::thread_rng(),
+                    false,
+                    crate::roles::spawn_flags::ASSIGN_INVENTORY
+                        | crate::roles::spawn_flags::SHOW_INTRO_SCREEN,
                     "scp1507",
                     "flamingo_revival",
-                ) || self.role(target).is_none_or(|s| s.role != role_id)
-                {
-                    return;
-                }
-                if let Some(r) = self.roles.get_mut(&target) {
-                    r.spawn_reason = change_reason::REVIVED;
-                }
-                // Half max health for a revived flamingo.
-                if let Some(h) = self.health.get_mut(&target) {
-                    h.max_health *= 0.5;
-                    h.health = h.max_health;
-                }
-                self.send_health(target, players, server, now);
+                    |session, accepted, _, _| {
+                        if accepted == role_id {
+                            session.roles.entry(owner).or_default().spawn_reason =
+                                change_reason::REVIVED;
+                        }
+                    },
+                );
             }
         }
     }
