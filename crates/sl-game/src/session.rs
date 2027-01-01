@@ -2542,8 +2542,9 @@ impl Session {
             .apply_auto_return(&self.schema, world, doors, now);
         self.move_elevator_passengers(&chamber_frames);
         self.pose_chambers();
-        // The arrival animation supplies its last sampled frame when wired by the CI timeline.
-        self.facility.update_escape_barriers(&self.schema, world, &self.roles, 0);
+        // The CI arrival animation supplies its current/last authored frame.
+        let car_frame = self.chaos_car_arrival_frame(now);
+        self.facility.update_escape_barriers(&self.schema, world, &self.roles, car_frame);
         self.update_decontamination_map(world, doors, now, dt);
         self.update_warhead_map(world, doors, now);
         self.update_lockdown(world, doors, now);
