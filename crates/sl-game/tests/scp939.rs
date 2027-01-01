@@ -1063,6 +1063,22 @@ fn lunge_floor(f: &mut Fixture) -> f32 {
 fn focus_jump(f: &mut Fixture, y: f32) -> f64 {
     assert!(f.session.teleport(1, [0.0, y, 0.0], &mut f.server, 0.9));
     f.update(1.0);
+    // Spawn yaw is map-authored, not necessarily the direction of the test lane.
+    // Aim down +Z before locking focus, exactly as a stock player would.
+    let mut look = NetworkWriter::new();
+    SyncData {
+        movement_state: state::WALKING,
+        position: None,
+        rotation: Some((0, 32768)),
+        custom: false,
+    }
+    .write(&mut look);
+    assert!(f.session.on_fpc_from_client(1, look.as_bytes()));
+    let yaw = f.session.view_yaw(1, 0.0);
+    assert!(
+        yaw.abs() < 0.01 || (yaw - 360.0).abs() < 0.01,
+        "look down the lunge lane: {yaw}"
+    );
     let mut hold = NetworkWriter::new();
     hold.write_bool(true);
     f.command(1, f.params.focus_key, hold.as_bytes(), 1.01);
