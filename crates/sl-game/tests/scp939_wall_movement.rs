@@ -75,8 +75,8 @@ fn scene(frame: &Frame, data: &ColliderFile) -> PhysicsWorld {
     let mut shapes = vec![box_at([0., -0.25, 0.], [48., 0.5, 48.], [0., 0., 0., 1.])];
     let mut meshes = Vec::new();
     match frame.shape.as_str() {
-        "box" => shapes.push(box_at(point(1.6, 2., 0.), [0.2, 4., 30.], q)),
-        "mesh" => {
+        "box" | "corner_box" => shapes.push(box_at(point(1.6, 2., 0.), [0.2, 4., 30.], q)),
+        "mesh" | "corner_mixed" => {
             let mut verts = Vec::new();
             let mut tris = Vec::new();
             for i in -15..15 {
@@ -95,6 +95,10 @@ fn scene(frame: &Frame, data: &ColliderFile) -> PhysicsWorld {
         }
         "none" => {}
         other => panic!("unknown scene {other}"),
+    }
+    if matches!(frame.shape.as_str(), "corner_box" | "corner_mixed") {
+        // Same perpendicular cap as the clean Unity L-junction, at local z=2.0.
+        shapes.push(box_at(point(0., 2., 2.1), [12., 4., 0.2], q));
     }
     PhysicsWorld::new(
         Layers {
@@ -283,4 +287,264 @@ fn pb2_scp939_ordinary_flight_tracks_native_wall_slide_without_correction() {
         failures.is_empty(),
         "ordinary native wall-flight deviations: {failures:#?}"
     );
+}
+
+/// Stable client samples are produced by Unity at 60Hz. The server may consume them at a
+/// different ordinary owner-frame cadence; do not generate/interpolate extra client positions.
+#[derive(Clone, Copy, Debug)]
+enum OwnerCadence {
+    Fixed60,
+    Fixed190,
+    Jitter190,
+}
+impl OwnerCadence {
+    fn dt(self, tick: usize) -> f64 {
+        match self {
+            Self::Fixed60 => DT,
+            Self::Fixed190 => 1.0 / 190.0,
+            Self::Jitter190 => [0.0048, 0.0051, 0.0066, 0.0054, 0.0049, 0.0057, 0.0050][tick % 7],
+        }
+    }
+}
+
+/// Both extensions replay the same ordinary movement entry point as the first fixture. Network
+/// I/O remains in memory. All source geometry is synthetic, and there is no second character.
+fn replay_at_owner_cadence(frames: &[Frame], cadences: &[OwnerCadence], corner: bool) {
+    let root = PathBuf::from(std::env::var_os("SLRUSTED_TEST_DATA").expect("admitted PB2 data"));
+    let schema = Arc::new(sl_proto::Schema::load(&root.join("schema/schema.json")).unwrap());
+    assert_eq!(schema.game_version.as_deref(), Some("15.0.0"));
+    let templates =
+        sl_proto::Templates::load(&schema, &root.join("world/identities.json")).unwrap();
+    let roles: Vec<HumanRoleData> =
+        serde_json::from_slice(&std::fs::read(root.join("world/roles.json")).unwrap()).unwrap();
+    let params = Scp939Params::from_roles(&roles).expect("PB2 focus movement");
+    let role_data = sl_game::spawnpoints::base_role(&roles, i32::from(role::SCP_939)).unwrap();
+    let m = role_data.movement.as_ref().unwrap();
+    assert!(
+        (m.height - 1.875).abs() < 1e-5
+            && (m.radius - 0.36).abs() < 1e-5
+            && (m.step_offset - 0.22).abs() < 1e-5
+            && (m.skin_width - 0.06).abs() < 1e-5
+    );
+    let data = ColliderFile::load(&root.join("world/colliders.json")).unwrap();
+    let mut rng = rand::thread_rng();
+    let mut failures = Vec::new();
+    let mut tested = 0;
+    for case in frames.chunks_exact(100) {
+        let first = &case[0];
+        assert!(
+            case.iter()
+                .enumerate()
+                .all(|(i, f)| f.case == first.case && f.tick == i)
+        );
+        // At non-60Hz include all neutral-pitch controls and both ordinary endpoint-pitch
+        // oblique slides. Corner fixture runs every case independently.
+        if !corner && first.pitch != 0.0 && !first.case.starts_with("oblique_") {
+            continue;
+        }
+        let native_land = case
+            .iter()
+            .find(|f| f.tick > 20 && f.grounded)
+            .expect("native flight must land");
+        assert!(!case[20].grounded, "native launch {}", first.case);
+        let native_land_at = 4.0 + (native_land.tick - 19) as f64 * DT;
+        let native_launch_at = 4.0 + DT;
+        let native_duration = native_land_at - native_launch_at;
+        let normal = rotate(yaw_rotation(first.yaw), [1., 0., 0.]);
+        let tangent = rotate(yaw_rotation(first.yaw), [0., 0., 1.]);
+        if corner {
+            assert!(matches!(
+                first.shape.as_str(),
+                "corner_box" | "corner_mixed"
+            ));
+            // Native must actually have reached both walls before landing, not merely flown
+            // somewhere near the corner. Both authored wall front faces are known.
+            assert!(
+                dot(native_land.position, normal) > 1.0 && dot(native_land.position, tangent) > 1.5,
+                "native corner not reached: {}",
+                first.case
+            );
+        }
+        for &cadence in cadences {
+            tested += 1;
+            let mut server = MirrorServer::new(ServerConfig::default());
+            let mut world = World::new();
+            let factory =
+                PlayerFactory::new(schema.clone(), &templates, PlayerConfig::default(), 0).unwrap();
+            let mut players = Players::new(factory, "local cadence fixture".into());
+            players.spawn_host(&mut world, &mut server, 0.0).unwrap();
+            let spawnpoints = RoleSpawnpoints::new(&roles, &Default::default(), &mut rng);
+            let mut session = Session::new(
+                SessionConfig::default(),
+                schema.clone(),
+                spawnpoints,
+                Waypoints::from_net_ids(vec![(100, [0.; 3])]),
+                None,
+                20,
+            );
+            session.set_scp939(params.clone());
+            session.set_physics(scene(first, &data), &world);
+            server.on_connected(1, 0.0);
+            players
+                .on_add_player(&mut world, &mut server, 1, 0.0)
+                .unwrap()
+                .unwrap();
+            session.on_player_added(1);
+            server.set_ready(1);
+            let ready = vec![(1, "ID_Offline_fixture".to_owned())];
+            session.update(&players, &mut world, &mut server, &ready, 0.0);
+            session.set_role(
+                1,
+                role::SCP_939,
+                &players,
+                &mut world,
+                &mut server,
+                0.5,
+                &mut rng,
+            );
+            assert!(session.teleport(1, first.before, &mut server, 0.6));
+            let rot_v = ((first.pitch + 88.) / 176. * 65535.).round() as u16;
+            let mut initial = NetworkWriter::new();
+            SyncData {
+                movement_state: state::WALKING,
+                position: Some(session.waypoints.relative(first.before)),
+                rotation: Some((0, rot_v)),
+                custom: false,
+            }
+            .write(&mut initial);
+            assert!(session.on_fpc_from_client(1, initial.as_bytes()));
+            session.update(&players, &mut world, &mut server, &ready, 1.0);
+            let mut hold = NetworkWriter::new();
+            hold.write_bool(true);
+            let mut msg = NetworkWriter::new();
+            SubroutineMessage {
+                index: params.focus_key,
+                target: players.get(1).unwrap().player_id,
+                role: role::SCP_939,
+                payload: hold.into_bytes(),
+            }
+            .write(&mut msg);
+            session
+                .on_subroutine(1, msg.as_bytes(), &players, &mut world, &mut server, 1.01)
+                .unwrap();
+            for i in 1..=180 {
+                session.update(
+                    &players,
+                    &mut world,
+                    &mut server,
+                    &ready,
+                    1.0 + i as f64 * DT,
+                );
+            }
+            assert!(
+                session.fpc_state(1).unwrap().grounded,
+                "initial support {}",
+                first.case
+            );
+            let _ = drain_overrides(&mut server, 4.0);
+            let mut now = 4.0;
+            let mut next = 20;
+            let mut latest = case[19].position;
+            let mut launch_at = None;
+            let mut landed_at = None;
+            let mut overrides = 0;
+            let mut penetration = false;
+            let mut max_horizontal_error = 0.0_f32;
+            let mut max_vertical_error = 0.0_f32;
+            // Endpoint comparison is after the ordinary native landing and a few stable
+            // follow packets; keep advancing independently of whether server already landed.
+            for i in 0..512 {
+                now += cadence.dt(i);
+                while next < case.len() && 4.0 + (case[next].tick - 19) as f64 * DT <= now + 1e-9 {
+                    let f = &case[next];
+                    let mut packet = NetworkWriter::new();
+                    SyncData {
+                        movement_state: state::WALKING,
+                        position: Some(session.waypoints.relative(f.position)),
+                        rotation: None,
+                        custom: f.tick == 20,
+                    }
+                    .write(&mut packet);
+                    assert!(session.on_fpc_from_client(1, packet.as_bytes()));
+                    latest = f.position;
+                    next += 1;
+                }
+                session.update(&players, &mut world, &mut server, &ready, now);
+                overrides += drain_overrides(&mut server, now);
+                let grounded = session.fpc_state(1).unwrap().grounded;
+                if next > 20 && !grounded && launch_at.is_none() {
+                    launch_at = Some(now);
+                }
+                if grounded && launch_at.is_some() && landed_at.is_none() {
+                    landed_at = Some(now);
+                }
+                let p = session.role(1).unwrap().position;
+                let d = sub(p, latest);
+                max_horizontal_error = max_horizontal_error.max(d[0].hypot(d[2]));
+                max_vertical_error = max_vertical_error.max(d[1].abs());
+                // A CharacterController may recover contact within its authored skinWidth.
+                // Do not demand mathematical zero overlap; forbid penetration beyond that
+                // skin and a 5mm fixture tolerance, on each independent wall.
+                if first.shape != "none" {
+                    penetration |= dot(p, normal) > 1.5 - 0.36 + 0.06 + 0.005;
+                }
+                if corner {
+                    penetration |= dot(p, tangent) > 2.0 - 0.36 + 0.06 + 0.005;
+                }
+                if now >= native_land_at + 0.15 {
+                    break;
+                }
+            }
+            let final_p = session.role(1).unwrap().position;
+            let final_d = sub(final_p, native_land.position);
+            let final_h = final_d[0].hypot(final_d[2]);
+            let flight = launch_at.zip(landed_at).map(|(a, b)| b - a);
+            let end_error = landed_at.map(|b| (b - native_land_at).abs());
+            let line = format!(
+                "{} {:?}: server_dt_end={:?} native={native_duration:.5} landing_phase={end_error:?} overrides={overrides} penetration={penetration} max_h={max_horizontal_error:.4} max_y={max_vertical_error:.4} final_h={final_h:.4}",
+                first.case, cadence, flight
+            );
+            eprintln!("{line}");
+            // At 60Hz the comparison can be off by a native frame plus an owner step; 50ms
+            // is intentionally larger than this discrete cadence margin, not a game threshold.
+            if overrides > 0
+                || penetration
+                || flight.is_none_or(|t| (t - native_duration).abs() > 0.05)
+                || end_error.is_none_or(|t| t > 0.05)
+                || final_h > 0.35
+            {
+                failures.push(line);
+            }
+        }
+    }
+    let expected = if corner { 6 } else { 7 * 2 };
+    assert_eq!(tested, expected, "fixture must not silently skip cases");
+    assert!(
+        failures.is_empty(),
+        "ordinary native cadence/corner flight deviations: {failures:#?}"
+    );
+}
+
+#[test]
+#[ignore = "requires admitted PB2 data and the existing native-run17 flight CSV"]
+fn pb2_scp939_ordinary_flight_at_high_and_variable_owner_cadence() {
+    let frames = load_frames(PathBuf::from(
+        std::env::var_os("SLRUSTED_CCT939_NATIVE").expect("native-run17 CSV"),
+    ));
+    assert_eq!(frames.len(), 1500);
+    replay_at_owner_cadence(
+        &frames,
+        &[OwnerCadence::Fixed190, OwnerCadence::Jitter190],
+        false,
+    );
+}
+
+#[test]
+#[ignore = "requires admitted PB2 data and the clean Unity Cct939CornerParity CSV"]
+fn pb2_scp939_ordinary_flight_lands_at_box_and_mixed_wall_corners() {
+    let frames = load_frames(PathBuf::from(
+        std::env::var_os("SLRUSTED_CCT939_CORNER_NATIVE").expect("native corner CSV"),
+    ));
+    assert_eq!(frames.len(), 600);
+    replay_at_owner_cadence(&frames, &[OwnerCadence::Fixed60], true);
 }
