@@ -6,7 +6,7 @@
 //! remaining item behaviour is implemented in the item modules (`medicines`
 //! consumables, `grenades` throwables, SCP usable items) and wired in `session`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use mirror_proto::{NetworkReader, NetworkWriter, RemoteCall, function_hash};
 use serde::Deserialize;
@@ -1085,6 +1085,7 @@ pub struct Inventories {
     single_use: HashMap<u16, f32>,
     /// `KeycardItem.StartInspectTimes`, indexed by item serial.
     card_inspections: HashMap<u16, (i32, f64)>,
+    chaos_snakes: BTreeMap<u16, crate::keycards::snake::DisplayState>,
     item_messages: Vec<Vec<u8>>,
     radios: HashMap<u16, crate::item_states::RadioState>,
     radio_sent: HashMap<ConnectionId, Vec<u8>>,
@@ -1192,6 +1193,7 @@ impl Inventories {
             card_states: HashMap::new(),
             single_use: HashMap::new(),
             card_inspections: HashMap::new(),
+            chaos_snakes: BTreeMap::new(),
             item_messages: Vec::new(),
             radios: HashMap::new(),
             radio_sent: HashMap::new(),
@@ -1472,12 +1474,7 @@ impl Inventories {
     /// `ParticleDisruptor.AllowDropping` and `MicroHIDItem.AllowDropping` are unconditional
     /// overrides, so those items drop even while firing.
     pub fn allow_dropping(&self, serial: u16) -> bool {
-        if self.microhids.get(serial).is_some()
-            || self
-                .firearms
-                .get(serial)
-                .is_some_and(|f| f.item_type == item::PARTICLE_DISRUPTOR)
-        {
+        if self.unconditional_drop(serial) {
             return true;
         }
         if self.allow_holster(serial) {
@@ -1486,6 +1483,14 @@ impl Inventories {
         self.owner_of(serial)
             .and_then(|conn| self.current(conn))
             .is_none_or(|(current, _)| current != serial)
+    }
+
+    fn unconditional_drop(&self, serial: u16) -> bool {
+        self.microhids.get(serial).is_some()
+            || self
+                .firearms
+                .get(serial)
+                .is_some_and(|f| f.item_type == item::PARTICLE_DISRUPTOR)
     }
 
     /// `InteractionCoordinator.AnyBlocker` for a held marshmallow's `BlockedInteractions`. The
@@ -1526,7 +1531,7 @@ impl Inventories {
             return false;
         };
         !self.use_locks.contains_key(&serial)
-            && self.allow_holster(serial)
+            && (self.allow_holster(serial) || self.unconditional_drop(serial))
             && (category == category::ARMOR || self.is_supported_slot_item(item_type, category))
     }
 
@@ -1896,7 +1901,9 @@ impl Inventories {
                     let Some(&category) = self.data.categories.get(&t) else {
                         continue;
                     };
-                    if category == category::ARMOR {
+                    // Scp330Bag.CountsTowardsCategoryLimit is false. It still occupies
+                    // one inventory slot, but does not displace any SCP-category item.
+                    if category == category::ARMOR || t == item::SCP330 {
                         continue;
                     }
                     let count = counts.entry(category).or_default();
@@ -2814,6 +2821,12 @@ impl Inventories {
         Some((0, item_type, w.into_bytes()))
     }
 
+    /// `ChaosKeycardItem.ServerOnNewPlayerConnected`: a template-only snapshot.
+    pub(crate) fn chaos_snake_snapshot(&self) -> Option<(u16, i32, Vec<u8>)> {
+        let payload = crate::keycards::snake::snapshot(self.chaos_snakes.iter())?;
+        Some((0, item::KEYCARD_CHAOS_INSURGENCY, payload))
+    }
+
     /// `KeycardItem.OnUsed`: notify every client about the currently held card.
     pub fn on_keycard_permission_used(
         &mut self,
@@ -2869,7 +2882,12 @@ impl Inventories {
         now: f64,
         drop_reason: i32,
     ) -> Option<i32> {
-        if self.use_locks.contains_key(&serial) || !self.allow_holster(serial) {
+        // The two native AllowDropping overrides permit a pickup drop even when a
+        // normal item switch cannot holster the equipped weapon. Keep SCP-914's
+        // independent transformation guard and all usable-item locks intact.
+        let drop_override = drop_reason != item_event::DROP_SCP914
+            && self.unconditional_drop(serial);
+        if self.use_locks.contains_key(&serial) || (!drop_override && !self.allow_holster(serial)) {
             return None;
         }
         let p = self.players.get(&conn)?;
@@ -2900,6 +2918,9 @@ impl Inventories {
         if category == category::ARMOR {
             self.dirty_capacity.insert(conn);
         }
+        // ChaosKeycardItem.OnRemoved ends the visual session even if the pickup
+        // survives and its item serial is reused by the next owner.
+        self.chaos_snakes.remove(&serial);
         // Firearms, Micro-HIDs, Jailbirds, Marshmallows and SCP-1509 stay in their
         // serial-indexed registries while on the ground.
         self.send(conn, players, world, server, now);
@@ -2962,6 +2983,7 @@ impl Inventories {
         self.release_pickup_serial(serial);
         self.custom_items.on_item_destroyed(serial);
         self.card_inspections.remove(&serial);
+        self.chaos_snakes.remove(&serial);
         self.single_use.remove(&serial);
         self.tape_uses.remove(&serial);
         self.firearms.on_removed(serial);
@@ -3124,6 +3146,29 @@ impl Inventories {
         now: f64,
     ) -> Result<(), mirror_proto::ReadError> {
         let (serial, item_type, data) = crate::firearms::read_autosync(payload)?;
+        if item_type == item::KEYCARD_CHAOS_INSURGENCY
+            && let [crate::keycards::autosync::CUSTOM, body @ ..] = data.as_slice()
+        {
+            if self.item_by_serial(conn, serial) != Some(item_type) {
+                return Ok(());
+            }
+            use crate::keycards::snake::Command;
+            match Command::read(body)? {
+                Command::Ignore => return Ok(()),
+                Command::Move(_) => {}
+                command => self.chaos_snakes.entry(serial).or_default().apply(command),
+            }
+            self.push_effects(
+                conn,
+                serial,
+                item_type,
+                vec![Effect::Rpc {
+                    to: crate::firearms::To::All,
+                    payload: data,
+                }],
+            );
+            return Ok(());
+        }
         if is_keycard(item_type) && data.first() == Some(&crate::keycards::autosync::INSPECT) {
             let [_, state @ (0 | 1)] = data.as_slice() else {
                 return Err(mirror_proto::ReadError::InvalidData(
@@ -3187,6 +3232,9 @@ impl Inventories {
             && self.current(conn) == Some((serial, item_type))
             && data.is_empty()
         {
+            if ctx.item_primary_action_blocked || ctx.item_usage_blocked {
+                return Ok(());
+            }
             if self
                 .coin_flips
                 .get(&serial)
@@ -4346,6 +4394,91 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_inventory_drop_allows_active_microhid_without_allowing_item_switch() {
+        let mut data = ItemData::default();
+        data.categories.insert(item::MICRO_HID, category::SPECIAL_WEAPON);
+        let mut inv = Inventories::new(data);
+        inv.players.insert(
+            1,
+            PlayerInventory {
+                items: vec![(7, item::MICRO_HID)],
+                current: 7,
+                ..Default::default()
+            },
+        );
+        let mut hid = crate::microhid::Instance::default();
+        hid.equipped = true;
+        hid.phase = crate::microhid::phase::WINDING_UP;
+        inv.microhids.instances.insert(7, hid);
+        let players = Players::test_roster(&[(1, 10)]);
+        let mut world = World::new();
+        let mut server = MirrorServer::new(sl_net::ServerConfig::default());
+
+        assert!(!inv.allow_holster(7));
+        assert!(inv.allow_dropping(7));
+        assert_eq!(
+            inv.release_item(1, 7, &players, &mut world, &mut server, 0.0, item_event::DROP_SCP914),
+            None
+        );
+        assert_eq!(
+            inv.release_item(1, 7, &players, &mut world, &mut server, 0.0, item_event::DROP_VOLUNTARY),
+            Some(item::MICRO_HID)
+        );
+        assert!(inv.items(1).is_empty());
+        assert_eq!(inv.current(1), None);
+        let dropped = inv.microhids.get(7).unwrap();
+        assert_eq!(dropped.phase, crate::microhid::phase::WINDING_DOWN);
+        assert!(!dropped.equipped);
+    }
+
+    #[test]
+    fn candy_bag_does_not_count_toward_category_overflow() {
+        let mut data = ItemData::default();
+        // PB2 item catalog category for the candy bag and other SCP items.
+        for item_type in [item::SCP330, item::SCP500, item::SCP268, item::SCP207] {
+            data.categories.insert(item_type, category::SCP_ITEM);
+        }
+        let mut inv = Inventories::new(data);
+        inv.players.insert(
+            1,
+            PlayerInventory {
+                items: vec![(1, item::SCP500), (2, item::SCP330), (3, item::SCP268)],
+                ..Default::default()
+            },
+        );
+        inv.dirty_capacity.insert(1);
+        assert!(inv.take_capacity_overflow()[0].1.is_empty());
+        inv.players.get_mut(&1).unwrap().items.push((4, item::SCP207));
+        inv.dirty_capacity.insert(1);
+        assert_eq!(inv.take_capacity_overflow()[0].1, [4]);
+    }
+
+    #[test]
+    fn coin_primary_action_and_usage_blocks_do_not_consume_flip_cooldown() {
+        let mut inv = Inventories::new(ItemData::default());
+        inv.players.insert(
+            1,
+            PlayerInventory {
+                items: vec![(7, item::COIN)],
+                current: 7,
+                ..Default::default()
+            },
+        );
+        let mut cmd = NetworkWriter::new();
+        crate::firearms::write_autosync(&mut cmd, 7, item::COIN, &[]);
+        for ctx in [
+            OwnerContext { item_primary_action_blocked: true, ..Default::default() },
+            OwnerContext { item_usage_blocked: true, ..Default::default() },
+        ] {
+            inv.on_autosync_with_context(1, cmd.as_bytes(), &ctx, 1.0).unwrap();
+            assert!(inv.take_outbox().is_empty());
+            assert!(!inv.coin_flips.contains_key(&7));
+        }
+        inv.on_autosync(1, cmd.as_bytes(), 1.1).unwrap();
+        assert_eq!(inv.take_outbox().len(), 1);
+    }
+
+    #[test]
     fn tape_primary_action_block_matches_pb2() {
         let mut inv = Inventories::new(ItemData::default());
         inv.players.insert(
@@ -4472,6 +4605,42 @@ mod tests {
             level_permissions(3, 3, 3),
             16 | 32 | 64 | 128 | 256 | 512 | 1 | 4 | 2 | 8
         );
+    }
+
+    #[test]
+    fn chaos_keycard_relays_snake_and_snapshots_the_visible_board() {
+        let mut inv = Inventories::new(ItemData::default());
+        let kind = item::KEYCARD_CHAOS_INSURGENCY;
+        inv.players.insert(
+            1,
+            PlayerInventory {
+                items: vec![(7, kind)],
+                current: 7,
+                ..Default::default()
+            },
+        );
+        let reset = [0, 0, 11, 0, 0, 11, 7];
+        let movement = [0, 2, 1, 0];
+        let step = [0, 0, 1, 1, 0];
+        for body in [&reset[..], &movement[..], &step[..]] {
+            let mut cmd = NetworkWriter::new();
+            crate::firearms::write_autosync(&mut cmd, 7, kind, body);
+            inv.on_autosync(1, cmd.as_bytes(), 0.0).unwrap();
+            let relayed = inv.take_outbox();
+            assert_eq!(relayed.len(), 1);
+            assert_eq!(relayed[0].serial, 7);
+            assert!(matches!(&relayed[0].effect,
+                Effect::Rpc { to: crate::firearms::To::All, payload } if payload == body
+            ));
+        }
+        let (serial, item_type, snapshot) = inv.chaos_snake_snapshot().unwrap();
+        assert_eq!((serial, item_type), (0, kind));
+        // Full sync: custom headers, item serial, food flag, zero movement,
+        // food cell, then the five remaining body cells after the first step.
+        assert_eq!(snapshot, [0, 1, 7, 0, 2, 0, 0, 11, 7, 5, 9, 5, 8, 5, 7, 5, 6, 5, 5, 5]);
+
+        inv.on_disconnected(1);
+        assert_eq!(inv.chaos_snake_snapshot().unwrap().2, [0, 1]);
     }
 
     #[test]

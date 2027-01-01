@@ -14,8 +14,13 @@ pub mod autosync {
 
 /// `ChaosKeycardItem.ChaosMsgType` nested under `KeycardItem.MsgType.Custom`.
 pub mod chaos {
+    pub const SNAKE_SYNC: u8 = 0;
+    pub const SNAKE_FULL_SYNC: u8 = 1;
+    pub const SNAKE_MOVEMENT: u8 = 2;
     pub const USE_DETAILS: u8 = 3;
 }
+
+pub(crate) mod snake;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]

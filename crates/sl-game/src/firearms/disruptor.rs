@@ -359,14 +359,10 @@ impl State {
         self.firing != firing_state::NONE || self.reload_required
     }
 
-    /// `ParticleDisruptor.AllowHolster`: while firing it returns `DeleteOnDrop`, which is
-    /// false for every firing clip; when not firing that same flag is `AmmoStored == 0`.
+    /// `ParticleDisruptor.AllowHolster`: firing prohibits switching, independent of ammo.
+    /// An empty idle weapon may be holstered; dropping it instead destroys it.
     pub fn allow_holster(&self, _tmpl: &Template) -> bool {
-        if self.firing != firing_state::NONE {
-            false
-        } else {
-            self.magazine_ammo() > 0
-        }
+        self.firing == firing_state::NONE
     }
 
     /// `ParticleDisruptor.ServerDropItem`: DeleteOnDrop destroys the item instead.
@@ -817,6 +813,22 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_disruptor_can_holster_but_is_destroyed_on_drop() {
+        let template = Template::default();
+        for magazine in [0, 1, 5] {
+            let mut state = State { magazine, ..Default::default() };
+            assert!(state.allow_holster(&template));
+            assert_eq!(
+                state.on_before_drop(&template),
+                if magazine > 1 { DropAction::SpawnPickup } else { DropAction::Destroy }
+            );
+            state.firing = 1;
+            assert!(!state.allow_holster(&template));
+            assert_eq!(state.on_before_drop(&template), DropAction::SpawnPickup);
+        }
+    }
 
     #[test]
     fn pb2_disruptor_battery_drop_once_per_reload() {

@@ -85,7 +85,8 @@ impl Session {
             item_primary_action_blocked: self.scp3114_blocks_primary(conn)
                 || self.scp106.get(&conn).is_some_and(|s| s.stalk_active)
                 || self.scp953_grappled(conn)
-                || self.rappelling(conn),
+                || self.rappelling(conn)
+                || self.effects.scp956_target_affected(conn, self.simulation_now),
         }
     }
 
@@ -133,6 +134,7 @@ impl Session {
             .new_player_sync()
             .into_iter()
             .chain(inv.keycard_inspect_snapshot())
+            .chain(inv.chaos_snake_snapshot())
             .chain(inv.microhids.new_player_sync())
             .chain(inv.jailbirds.new_player_sync())
             .chain(inv.scp1509s.new_player_sync())
