@@ -265,13 +265,11 @@ fn build(order: &[&str], entries: &[Entry]) -> Registry {
     let mut r = Registry::new();
     for key in order {
         if let Some(e) = entries.iter().find(|e| e.key == *key) {
-            // RA has a dedicated VersionCommand. The console retains BuildInfo's alias.
-            let def = if e.key == "BuildInfoCommand" && order.contains(&"VersionCommand") {
-                e.def.aliases(&["v", "ver"])
+            if e.key == "VersionCommand" {
+                r.register_stock_version(e.def);
             } else {
-                e.def
-            };
-            r.register(def);
+                r.register(e.def);
+            }
         }
     }
     r

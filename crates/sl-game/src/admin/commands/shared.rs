@@ -2383,6 +2383,37 @@ mod tests {
     }
 
     #[test]
+    fn pb2_stock_version_primary_entry_is_shadowed_by_build_info_alias_in_ra() {
+        let handlers = crate::admin::Handlers::new();
+        let remote = &handlers.remote_admin;
+        let console = &handlers.game_console;
+        let registered: Vec<_> = remote
+            .all()
+            .iter()
+            .filter(|command| matches!(command.name, "buildinfo" | "version"))
+            .collect();
+        assert_eq!(registered.len(), 2);
+        assert_eq!(registered[0].name, "buildinfo");
+        assert_eq!(registered[0].aliases, ["v", "ver", "version"]);
+        assert_eq!(registered[1].name, "version");
+        assert!(registered[1].aliases.is_empty());
+        assert_eq!(
+            registered[1].description,
+            "Returns the version of the server."
+        );
+        assert_eq!(
+            console.all().iter().filter(|c| c.name == "version").count(),
+            0
+        );
+        for token in ["buildinfo", "v", "ver", "version", "VeRsIoN"] {
+            for registry in [remote, console] {
+                assert_eq!(registry.get(token).unwrap().name, "buildinfo");
+            }
+            assert!(handlers.client.get(token).is_none());
+        }
+    }
+
+    #[test]
     fn pb1_role_list_includes_visible_roles_and_uses_role_id_localization() {
         let mut looked_up = Vec::new();
         let text = role_list_text(|id, fallback| {

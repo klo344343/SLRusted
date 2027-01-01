@@ -114,6 +114,24 @@ impl Registry {
         self.commands.push(command);
     }
 
+    /// PB2 Remote Admin has both a primary VersionCommand and the BuildInfoCommand
+    /// alias "version". Stock CommandHandler keeps names and aliases in separate
+    /// dictionaries, so the existing alias shadows this one specific primary name.
+    /// Keep the ordinary duplicate checks strict for every other registration.
+    pub(super) fn register_stock_version(&mut self, command: CommandDef) {
+        assert_eq!(command.name, "version");
+        assert!(command.aliases.is_empty());
+        assert_eq!(self.get("version").map(|c| c.name), Some("buildinfo"));
+        assert!(
+            !self
+                .commands
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("version")),
+            "primary version command is registered twice"
+        );
+        self.commands.push(command);
+    }
+
     /// `CommandHandler.TryGetCommand`: an alias first, then the command name, ignoring case.
     pub fn get(&self, query: &str) -> Option<&CommandDef> {
         let by_alias = self.commands.iter().find(|c| {
