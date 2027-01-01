@@ -570,17 +570,25 @@ fn walking_through_an_open_room_embedded_door_is_not_corrected() {
     walk_door_scenario("Keycard BreakableDoor", true);
 }
 
-/// The surface gate of Gate A in the `Outside` room: the big pryable gate whose visual opens
-/// but which the report says still blocks the player.
+/// PB2 regular Surface Gate A exterior passage. Unlike the old `Outside` room, the authored
+/// `SurfaceZone_ArtPass` has a sliding exterior door here, not the old unsecured pryable gate.
 #[test]
-fn walking_through_the_open_surface_gate_is_not_corrected() {
-    walk_door_scenario_in(Some("Outside"), "Unsecured Pryable GateDoor", true);
+fn walking_through_the_open_surface_gate_a_exterior_door_is_not_corrected() {
+    walk_door_scenario_in(
+        Some("SurfaceZone_ArtPass"),
+        "SurfaceZone_ArtPass/SZ_Offset/SZ_GATE_A/Gameplay/Doors/SZ Exterior Single door (1)",
+        true,
+    );
 }
 
-/// The Gate A gate in the entrance-zone gate room, beyond the surface elevator.
+/// The authored numbered Gate A gate in the regular PB2 entrance-zone room.
 #[test]
 fn walking_through_the_open_ez_gate_is_not_corrected() {
-    walk_door_scenario_in(Some("EZ_GateA"), "Keycard Pryable GateDoor", true);
+    walk_door_scenario_in(
+        Some("EZ_GateA"),
+        "EZ_GateA/Keycard Pryable GateDoor (2)",
+        true,
+    );
 }
 
 fn owner_scp096_rpcs(server: &mut MirrorServer, player: i32, now: f64) -> Vec<SubroutineMessage> {
@@ -778,7 +786,14 @@ fn walk_door_scenario_inner(
                 .get(o.instance)
                 .is_some_and(|room| room.prefab.starts_with(r))
         });
-        if t.object == object_name
+        // An explicit identity path pins the authored room door even when similar names
+        // occur several times in a prefab (e.g. Surface Gate A and the Garage).
+        let identity_matches = if object_name.contains('/') {
+            o.path == object_name
+        } else {
+            t.object == object_name
+        };
+        if identity_matches
             && in_room
             && chosen.is_none()
             && embedded == room_embedded
@@ -794,6 +809,10 @@ fn walk_door_scenario_inner(
     }
     doors.initialize_airlocks(&mut world, &owners);
     let Some((door_id, comp, center, forward)) = chosen else {
+        assert!(
+            !object_name.contains('/'),
+            "required authored door identity {object_name} missing from the generated facility"
+        );
         fixture_guard::missing(format!(
             "{object_name} (room_embedded={room_embedded}) in the generated facility"
         ));
