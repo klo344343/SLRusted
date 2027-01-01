@@ -1663,6 +1663,69 @@ mod tests {
     }
 
     #[test]
+    fn candy_bowl_uses_reset_across_role_lives_on_same_connection() {
+        let mut session = super::super::view_yaw_tests::test_session();
+        let players = Players::test_roster(&[(1, 10)]);
+        let mut world = World::new();
+        let mut server = MirrorServer::new(sl_net::ServerConfig::default());
+        session.on_player_added(1);
+        let mut rng = rand::thread_rng();
+        let mut data = ItemData::default();
+        data.categories
+            .insert(item::SCP330, crate::inventory::category::SCP_ITEM);
+        session.set_inventories(Inventories::new(data));
+        let bowl_id = 321;
+        session.candy.bowls.insert(
+            bowl_id,
+            Bowl {
+                component: 0,
+                colliders: vec![(1, [0.0; 3])],
+                uses: HashMap::new(),
+            },
+        );
+
+        assert!(session.set_role_with_flags(
+            1,
+            role::CLASS_D,
+            0,
+            &players,
+            &mut world,
+            &mut server,
+            0.0,
+            &mut rng,
+        ));
+        for now in [0.2, 0.4] {
+            session.interact_candy_bowl(1, bowl_id, 1, &players, &mut world, &mut server, now);
+        }
+        assert_eq!(session.candy.bowls[&bowl_id].uses[&1].0, SAFE_TAKES);
+
+        assert!(session.set_role_with_flags(
+            1,
+            role::SPECTATOR,
+            0,
+            &players,
+            &mut world,
+            &mut server,
+            1.0,
+            &mut rng,
+        ));
+        assert!(!session.candy.bowls[&bowl_id].uses.contains_key(&1));
+        assert!(session.set_role_with_flags(
+            1,
+            role::CLASS_D,
+            0,
+            &players,
+            &mut world,
+            &mut server,
+            2.0,
+            &mut rng,
+        ));
+        session.interact_candy_bowl(1, bowl_id, 1, &players, &mut world, &mut server, 2.2);
+        assert_eq!(session.candy.bowls[&bowl_id].uses[&1].0, 1);
+        assert!(!session.has_severed_hands(1));
+    }
+
+    #[test]
     fn candy_bowl_punishment_interrupts_active_use_once() {
         let mut session = super::super::view_yaw_tests::test_session();
         let players = Players::test_roster(&[(1, 10)]);
