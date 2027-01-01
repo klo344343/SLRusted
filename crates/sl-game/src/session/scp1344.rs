@@ -74,10 +74,40 @@ struct Visor {
     saved_blindness: u8,
 }
 
+/// Per OrbInstance, not a target-global timestamp: different wearers can activate at
+/// different times, and removing one visor does not reset another's tracking.
+#[derive(Default)]
+struct OrbMovement {
+    last_position: [f32; 3],
+    movement_until: f64,
+    camp_after: f64,
+    moving: bool,
+}
+
+impl OrbMovement {
+    fn sample(&mut self, position: [f32; 3], now: f64) -> bool {
+        // Vanilla calls UpdateTracking, then UpdateMovementStatus.
+        let was_moving = self.moving;
+        if crate::geometry::sqr_distance(position, self.last_position) > 1.0 {
+            self.last_position = position;
+            self.movement_until = now + 2.0;
+            self.camp_after = now + 30.0;
+            self.moving = true;
+        }
+        if now > self.camp_after {
+            self.moving = true;
+        } else if now > self.movement_until {
+            self.moving = false;
+        }
+        was_moving
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     active: HashMap<ConnectionId, Visor>,
     inspections: HashMap<u16, f64>,
+    movement: HashMap<(ConnectionId, ConnectionId), OrbMovement>,
 }
 
 fn packet(serial: u16, status: u8) -> Vec<u8> {
@@ -274,12 +304,17 @@ impl Session {
         if let Some(inv) = self.inventories.as_mut() {
             inv.set_scp1344_wearable(conn, false);
         }
+        self.scp1344.movement.retain(|&(owner, _), _| owner != conn);
         let visor = self.scp1344.active.remove(&conn)?;
         if let Some(inv) = self.inventories.as_mut() {
             inv.block_equip(visor.serial, false);
             inv.use_lock(visor.serial, None);
         }
         Some(visor.serial)
+    }
+
+    pub(super) fn forget_visor_target(&mut self, conn: ConnectionId) {
+        self.scp1344.movement.retain(|&(_, target), _| target != conn);
     }
 
     pub(super) fn reset_visor(&mut self, conn: ConnectionId, server: &mut MirrorServer, now: f64) {
@@ -401,37 +436,48 @@ impl Session {
             self.scp1344.active.insert(conn, visor);
             self.send_to_authenticated(server, &packet(visor.serial, next.status()), now);
         }
-        self.update_visor_detection(players, world);
+        self.update_visor_detection(players, world, now);
     }
 
-    /// `Scp1344HumanXrayProvider` tracks enemies within range even behind walls.
-    fn update_visor_detection(&mut self, players: &Players, world: &mut World) {
+    /// OrbInstance.TryUpdate checks range and movement. IsInVision's IsLooking/LOS result
+    /// only affects the client's orb alpha; it does not gate the server detection effect.
+    fn update_visor_detection(&mut self, players: &Players, world: &mut World, network_now: f64) {
         let now = self.simulation_now;
-        let observers = self.effects.owners(Effect::Scp1344, now);
-        let targets = self.order.clone();
-        for target in targets {
-            let detected = self.roles.get(&target).is_some_and(|role| {
-                if !crate::roles::is_fpc(role.role)
-                    || self.scp106.get(&target).is_some_and(|scp| scp.stalk_active)
-                {
-                    return false;
+        let owners = self.effects.owners(Effect::Scp1344, now);
+        let observers: Vec<_> = owners
+            .iter()
+            .filter_map(|&owner| {
+                let state = self.roles.get(&owner)?;
+                Some((owner, self.team_of(owner), self.camera(owner, state).position))
+            })
+            .collect();
+        self.scp1344.movement.retain(|&(owner, target), _| {
+            owners.contains(&owner) && self.roles.contains_key(&target)
+        });
+        for &target in &self.order {
+            let Some(role) = self.roles.get(&target) else {
+                continue;
+            };
+            let target_team = self.team_of(target);
+            let valid_target = crate::roles::is_fpc(role.role)
+                && !self.scp106.get(&target).is_some_and(|scp| scp.stalk_active);
+            let range = if self.rooms.last_known_zone(target) == crate::zones::zone::SURFACE {
+                48.0
+            } else {
+                26.0
+            };
+            let mut detected = false;
+            for &(owner, owner_team, position) in &observers {
+                if owner == target {
+                    continue;
                 }
-                let range = if self.rooms.last_known_zone(target) == crate::zones::zone::SURFACE {
-                    48.0
-                } else {
-                    26.0
-                };
-                observers.iter().any(|&owner| {
-                    owner != target
-                        && crate::roles::is_enemy(self.team_of(owner), self.team_of(target))
-                        && self.roles.get(&owner).is_some_and(|observer| {
-                            crate::geometry::sqr_distance(
-                                self.camera(owner, observer).position,
-                                role.position,
-                            ) < range * range
-                        })
-                })
-            });
+                let moving = self.scp1344.movement.entry((owner, target)).or_default()
+                    .sample(role.position, network_now);
+                detected |= moving
+                    && valid_target
+                    && crate::roles::is_enemy(owner_team, target_team)
+                    && crate::geometry::sqr_distance(position, role.position) < range * range;
+            }
             let active = self.effects.active(target, Effect::Scp1344Detected, now);
             if detected && !active {
                 self.effects.enable_until_disabled(
@@ -508,6 +554,52 @@ mod tests {
     use crate::inventory::{Inventories, ItemData, category};
     use crate::roles::role;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn visor_detection_tracks_movement_then_camping_per_observer() {
+        let mut session = super::super::view_yaw_tests::test_session();
+        let mut players = Players::test_roster(&[(1, 10), (2, 20), (3, 30)]);
+        players.factory = crate::player::PlayerFactory::test_stub_with_scp1344_effect();
+        let mut world = World::new();
+        for (conn, role, position) in [
+            (1, role::CLASS_D, [0.0, 0.0, 0.0]),
+            (2, role::SCIENTIST, [5.0, 0.0, 0.0]),
+            (3, role::CLASS_D, [4.0, 0.0, 0.0]),
+        ] {
+            session.on_player_added(conn);
+            let state = session.roles.get_mut(&conn).unwrap();
+            state.role = role;
+            state.position = position;
+        }
+        session.effects.enable_until_disabled(1, Effect::Scp1344, 0.0, &players, &mut world);
+        let tick = |session: &mut Session, world: &mut World, now, expected| {
+            session.simulation_now = now;
+            session.update_visor_detection(&players, world, now);
+            assert_eq!(session.effects.active(2, Effect::Scp1344Detected, now), expected);
+            assert!(!session.effects.active(1, Effect::Scp1344Detected, now));
+            assert!(!session.effects.active(3, Effect::Scp1344Detected, now));
+        };
+        tick(&mut session, &mut world, 0.0, false);
+        tick(&mut session, &mut world, 0.1, true);
+        tick(&mut session, &mut world, 2.01, true);
+        tick(&mut session, &mut world, 2.02, false);
+        session.roles.get_mut(&2).unwrap().position[0] += 1.0;
+        tick(&mut session, &mut world, 10.0, false);
+        tick(&mut session, &mut world, 30.01, false);
+        tick(&mut session, &mut world, 30.02, true);
+
+        // A newly enabled provider starts with its own empty orb history.
+        session.effects.disable(1, Effect::Scp1344, &players, &mut world);
+        session.effects.enable_until_disabled(3, Effect::Scp1344, 31.0, &players, &mut world);
+        tick(&mut session, &mut world, 31.0, false);
+        assert!(session.scp1344.movement.keys().all(|&(owner, _)| owner == 3));
+        tick(&mut session, &mut world, 31.01, true);
+        session.roles.get_mut(&2).unwrap().position[0] = 100.0;
+        tick(&mut session, &mut world, 31.02, false);
+        session.effects.disable(3, Effect::Scp1344, &players, &mut world);
+        tick(&mut session, &mut world, 31.03, false);
+        assert!(session.scp1344.movement.is_empty());
+    }
 
     #[test]
     fn visor_use_started_matches_first_accepted_use() {

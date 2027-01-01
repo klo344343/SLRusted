@@ -6264,6 +6264,7 @@ impl Session {
         self.reset_candy(conn);
         self.cold.remove(&conn);
         self.forget_visor(conn);
+        self.forget_visor_target(conn);
         if let Some(net_id) = net_id {
             self.scp1344_synced.remove(&net_id);
         }
