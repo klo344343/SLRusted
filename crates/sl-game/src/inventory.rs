@@ -2920,6 +2920,9 @@ impl Inventories {
         if category != category::ARMOR && !self.is_supported_slot_item(item_type, category) {
             return None;
         }
+        if drop_reason != item_event::DROP_SCP914 && item_type == item::PARTICLE_DISRUPTOR {
+            self.firearms.prepare_disruptor_drop(serial, now);
+        }
         let effects = self.holster_effects(conn, serial, item_type);
         self.push_effects(conn, serial, item_type, effects);
         if self.firearms.is_firearm(item_type) {

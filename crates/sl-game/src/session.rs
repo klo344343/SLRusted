@@ -10680,6 +10680,10 @@ impl Session {
         self.scp953_process_damage(victim, &mut handler, now);
         self.scp106_process_damage(victim, &mut handler);
         let grenade = matches!(handler.kind, Kind::Explosion { .. });
+        let footprint_team = grenade || (matches!(handler.kind, Kind::Disruptor { .. })
+            && handler.attacker_role().is_some_and(|captured| {
+                attacker.and_then(|conn| self.roles.get(&conn)).is_none_or(|r| r.role != captured)
+            }));
         // `StandardDamageHandler.ProcessDamage` runs after the firearm's hitbox choice and
         // armor, multiplying by every enabled `IDamageModifierEffect`.
         let hitbox = handler.hitbox(crate::roles::is_human(role));
@@ -10726,7 +10730,7 @@ impl Session {
         let mut cached_team: Option<i32> = None;
         let info = Victim {
             role,
-            is_attacker: if grenade {
+            is_attacker: if footprint_team {
                 players.get(victim).is_some_and(|p| {
                     handler
                         .attacker
@@ -10736,7 +10740,7 @@ impl Session {
             } else {
                 attacker == Some(victim)
             },
-            enemy: if grenade {
+            enemy: if footprint_team {
                 handler
                     .attacker_role()
                     .and_then(|r| self.spawnpoints.team(r as i32))

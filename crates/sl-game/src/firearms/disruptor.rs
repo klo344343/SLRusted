@@ -70,6 +70,32 @@ impl FiringModeAudio {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct GroundTemplate {
+    pub muzzle: [f32; 3],
+    pub direction: [f32; 3],
+    pub single_force: f32,
+    pub rapid_force: f32,
+    pub torque: f32,
+    pub break_duration: f64,
+    pub hitreg: u8,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GroundSequence {
+    firing: u8,
+    remaining: VecDeque<f64>,
+    broken_at: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GroundFrame {
+    pub shots: Vec<u8>,
+    pub broken: bool,
+    pub retired: bool,
+    pub unlock: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Template {
     pub action: u8,
@@ -101,6 +127,7 @@ pub struct Template {
     reload_finish: f32,
     battery_drop: Option<(f32, u8, bool)>,
     audio: Option<AudioTemplate>,
+    pub(crate) ground: Option<GroundTemplate>,
     single_audio: FiringModeAudio,
     rapid_audio: FiringModeAudio,
 }
@@ -250,6 +277,28 @@ impl Template {
             reload_finish,
             battery_drop,
             audio,
+            ground: (|| {
+                let wm = raw.worldmodel.as_ref()?;
+                let barrel = wm.barrel_tip.as_ref()?;
+                let ext = wm.action_extension.as_ref()?;
+                let speed = float(&ext["_breakingSpeed"])?;
+                let threshold = float(&ext["_breakingDestroyThreshold"])?;
+                if speed <= 0.0 || threshold < 0.0
+                    || !barrel.local_position.iter().chain(barrel.local_direction.iter()).all(|x| x.is_finite())
+                    || barrel.local_direction.iter().all(|x| *x == 0.0)
+                {
+                    return None;
+                }
+                Some(GroundTemplate {
+                    muzzle: barrel.local_position,
+                    direction: barrel.local_direction,
+                    single_force: float(&ext["_singleShotForce"])?,
+                    rapid_force: float(&ext["_rapidFireForce"])?,
+                    torque: float(&ext["_torqueMultiplier"])?,
+                    break_duration: f64::from(threshold / speed),
+                    hitreg: hitreg as u8,
+                })
+            })(),
             single_audio,
             rapid_audio,
         })
@@ -310,6 +359,7 @@ pub struct State {
     /// `_receivedShots`: client discharge confirmations.
     received: VecDeque<Backtrack>,
     destroy_pending: bool,
+    pub(crate) ground: Option<GroundSequence>,
     last_update: Option<f64>,
 }
 
@@ -446,10 +496,91 @@ impl State {
         out.push(tmpl.magazine_sync(serial, self.magazine));
     }
 
+    /// Capture the remaining animation events at native OnRemoved, before OnHolstered
+    /// clears the equipped action state. Pickup lock lasts through this sequence.
+    pub(crate) fn prepare_ground_drop(&mut self, tmpl: &Template, now: f64) {
+        if self.firing == firing_state::NONE || tmpl.ground.is_none() {
+            return;
+        }
+        let times = if self.firing == firing_state::FIRING_SINGLE {
+            &tmpl.single_shot_times
+        } else {
+            &tmpl.rapid_shot_times
+        };
+        let remaining = times.iter()
+            .filter(|&&t| t >= self.firing_elapsed)
+            .map(|&t| now + f64::from(t - self.firing_elapsed))
+            .collect();
+        self.ground = Some(GroundSequence {
+            firing: self.firing,
+            remaining,
+            broken_at: None,
+        });
+    }
+
+    pub(crate) fn advance_ground(&mut self, tmpl: &Template, now: f64) -> Option<GroundFrame> {
+        let data = tmpl.ground.as_ref()?;
+        let sequence = self.ground.as_mut()?;
+        let mut frame = GroundFrame { shots: Vec::new(), broken: false, retired: false, unlock: false };
+        while sequence.remaining.front().is_some_and(|&deadline| deadline <= now) {
+            sequence.remaining.pop_front();
+            frame.shots.push(sequence.firing);
+        }
+        if sequence.remaining.is_empty() {
+            if self.magazine <= 1 {
+                match sequence.broken_at {
+                    Some(at) if now > at + data.break_duration => frame.retired = true,
+                    Some(_) => {},
+                    None => {
+                        sequence.broken_at = Some(now);
+                        frame.broken = true;
+                    }
+                }
+            } else {
+                frame.unlock = true;
+            }
+        }
+        if frame.retired || frame.unlock {
+            self.ground = None;
+        }
+        Some(frame)
+    }
+
+    pub(crate) fn pickup_rpc(tmpl: &Template, serial: u16, state: u8) -> Vec<u8> {
+        let mut w = NetworkWriter::new();
+        w.write_u8(tmpl.ground.as_ref().expect("ground template").hitreg)
+            .write_u16(serial)
+            .write_u8(state);
+        w.into_bytes()
+    }
+
+    pub(crate) fn pickup_shot(tmpl: &Template, serial: u16, state: u8) -> Shot {
+        let single = state == firing_state::FIRING_SINGLE;
+        let (damage, falloff) = if single {(tmpl.single_damage, tmpl.single_falloff)} else {(tmpl.rapid_damage, tmpl.rapid_falloff)};
+        let origin = crate::waypoints::RelativePosition { waypoint: 0, x: 0, y: 0, z: 0, out_of_range: false };
+        Shot {
+            serial,
+            item_type: crate::inventory::item::PARTICLE_DISRUPTOR,
+            ammo_type: tmpl.ammo_type,
+            bullets: 1,
+            backtrack: Backtrack { owner_position: origin, owner_rotation: [0.0,0.0,0.0,1.0], target: 0, target_position: origin, created: 0.0 },
+            damage,
+            penetration: tmpl.penetration,
+            full_damage_distance: tmpl.full_damage_distance,
+            falloff_distance: falloff,
+            inaccuracy: 0.0,
+            kind: ShotKind::Disruptor {
+                firing_state: state,
+                radius: tmpl.single_thickness,
+                range: tmpl.full_damage_distance + falloff,
+                explosion: single.then(|| tmpl.explosion.clone()).flatten(),
+                division_per_target: tmpl.single_division,
+            },
+        }
+    }
+
     pub fn on_holstered(&mut self, tmpl: &Template, _serial: u16, out: &mut Vec<Effect>) {
-        // Dropping mid-fire: the worldmodel extension schedules the remaining shots
-        // (`OnRemoved`); the serial stays reload-required. The pickup-side simulation is
-        // not ported, so the remaining tickets are dropped and the state marked.
+        // Ground sequences are captured separately before this equipped-state cleanup.
         if self.firing != firing_state::NONE {
             self.reload_required = true;
             out.push(Effect::ReloadPhase {
@@ -813,6 +944,59 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_charge_keeps_native_single_event_and_sends_template_rpc_once() {
+        let template = Template {
+            single_shot_times: vec![2.5],
+            ground: Some(GroundTemplate {
+                muzzle: [0.0,0.0,-0.5], direction: [0.0,0.0,-1.0],
+                single_force: 90.0, rapid_force: 30.0, torque: 4.0,
+                break_duration: 0.65, hitreg: 3,
+            }),
+            ..Default::default()
+        };
+        let mut state = State { magazine: 3, firing: firing_state::FIRING_SINGLE, firing_elapsed: 1.0, ..Default::default() };
+        state.prepare_ground_drop(&template, 10.0);
+        let mut effects = Vec::new();
+        state.on_holstered(&template, 42, &mut effects);
+        assert!(effects.iter().all(|effect| !matches!(effect, Effect::Audio(_))));
+        assert_eq!(state.firing, firing_state::NONE);
+        assert!(state.ground.is_some());
+        assert!(state.advance_ground(&template, 11.49).unwrap().shots.is_empty());
+        let frame = state.advance_ground(&template, 11.5).unwrap();
+        assert_eq!(frame.shots, [firing_state::FIRING_SINGLE]);
+        assert!(frame.unlock);
+        assert!(!frame.broken);
+        assert_eq!(State::pickup_rpc(&template,42,frame.shots[0]), [3,42,0,firing_state::FIRING_SINGLE]);
+        assert!(state.advance_ground(&template, 12.0).is_none());
+    }
+
+    #[test]
+    fn dropped_last_charge_waits_for_dissolve_and_does_not_repeat_shot() {
+        let template = Template {
+            rapid_shot_times: vec![1.0,1.25,1.5],
+            ground: Some(GroundTemplate {
+                muzzle: [0.0;3], direction: [0.0,0.0,-1.0],
+                single_force: 90.0, rapid_force: 30.0, torque: 4.0,
+                break_duration: 0.65, hitreg: 3,
+            }),
+            ..Default::default()
+        };
+        let mut state = State { magazine: 1, firing: firing_state::FIRING_RAPID, firing_elapsed: 1.1, ..Default::default() };
+        state.prepare_ground_drop(&template, 10.0);
+        state.on_holstered(&template, 42, &mut Vec::new());
+        assert!(state.advance_ground(&template, 10.1).unwrap().shots.is_empty());
+        assert_eq!(state.advance_ground(&template,10.16).unwrap().shots.len(),1);
+        let last = state.advance_ground(&template,10.41).unwrap();
+        assert_eq!(last.shots.len(),1);
+        assert!(last.broken);
+        assert!(!last.unlock);
+        let midway = state.advance_ground(&template,11.0).unwrap();
+        assert!(!midway.retired && !midway.broken && midway.shots.is_empty());
+        assert!(state.advance_ground(&template,11.1).unwrap().retired);
+        assert!(state.advance_ground(&template,12.0).is_none());
+    }
 
     #[test]
     fn empty_disruptor_can_holster_but_is_destroyed_on_drop() {

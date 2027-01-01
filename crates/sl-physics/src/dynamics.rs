@@ -1793,6 +1793,17 @@ impl Dynamics {
         false
     }
 
+    /// Apply a linear impulse at a world-space point and an additional world-space angular impulse.
+    pub fn apply_point_and_angular_impulse(&mut self, net_id: u32, impulse: Vec3, point: Vec3, torque: Vec3) -> bool {
+        if let Some(body) = self.dynamic_body_mut(net_id) {
+            body.apply_impulse_at_point(impulse.into(), point.into(), true);
+            body.apply_torque_impulse(torque.into(), true);
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
     pub fn apply_velocity_change(&mut self, net_id: u32, change: Vec3) -> bool {
         if let Some(body) = self.dynamic_body_mut(net_id) {
             body.apply_impulse(r::Vector::from_array(change) * body.mass(), true);

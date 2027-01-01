@@ -401,3 +401,44 @@ fn buckshot_and_disruptor_hits_apply_the_original_damage_rules() {
         );
     }
 }
+
+
+#[test]
+fn dropped_disruptor_uses_pickup_origin_without_a_live_owner_camera() {
+    let mut session = super::super::view_yaw_tests::test_session();
+    let players = Players::test_roster(&[(1, 10), (2, 20), (3, 30)]);
+    let mut world = World::new();
+    let mut server = MirrorServer::new(Default::default());
+    session.config.friendly_fire = true;
+    session.config.friendly_fire_multiplier = 1.0;
+    session.order = vec![1, 2, 3];
+    for (conn, role, position) in [
+        (1, role::SPECTATOR, [100.0, 0.9, 0.0]),
+        (2, role::CLASS_D, [0.0, 0.9, 3.0]),
+        (3, role::CLASS_D, [100.0, 0.9, 3.0]),
+    ] {
+        session.roles.insert(conn, crate::roles::PlayerRole { role, position, ..Default::default() });
+        session.fpc.insert(conn, Default::default());
+        session.health.insert(conn, crate::damage::Health { health: 100.0, max_health: 100.0, ..Default::default() });
+    }
+    let footprint = crate::damage::Attacker {
+        net_id: 10, player_id: 1, nickname: "Former holder".into(), role: role::SCIENTIST, unit_name_id: 0,
+    };
+    let shot = Shot {
+        serial: 42, item_type: item::PARTICLE_DISRUPTOR, ammo_type: -1, bullets: 1,
+        backtrack: Backtrack {
+            owner_position: crate::waypoints::RelativePosition::NONE,
+            owner_rotation: [0.0,0.0,0.0,1.0], target: 0,
+            target_position: crate::waypoints::RelativePosition::NONE, created: 1.0,
+        },
+        damage: 20.0, penetration: 0.0, full_damage_distance: 10.0, falloff_distance: 10.0, inaccuracy: 0.0,
+        kind: ShotKind::Disruptor {
+            firing_state: crate::damage::disruptor_firing_state::FIRING_SINGLE,
+            radius: 0.2, range: 20.0, explosion: None, division_per_target: 2.0,
+        },
+    };
+    session.fire_ground_disruptor(1, &shot, [0.0,0.9,0.0], [0.0,0.0,1.0], [0.0,0.0,0.0,1.0], &footprint,
+        &players, &mut world, &mut server, 1.0);
+    assert_eq!(session.health(2).unwrap().health, 80.0);
+    assert_eq!(session.health(3).unwrap().health, 100.0);
+}
