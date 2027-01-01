@@ -6591,7 +6591,7 @@ impl Session {
             && self.summary.as_ref().is_none_or(|s| s.end.playing())
             && now - started <= self.config.late_join_time
         {
-            role::CLASS_D
+            self.assigner.next_human_role().unwrap_or(role::SPECTATOR)
         } else {
             role::SPECTATOR
         };
@@ -6666,10 +6666,10 @@ impl Session {
             && !self.role_started_at.contains_key(&conn);
         let reason = if duplicate_dummy {
             "late_join_duplicate_dummy"
-        } else if r == role::CLASS_D {
-            "late_join_class_d"
-        } else {
+        } else if r == role::SPECTATOR {
             "late_join_spectator"
+        } else {
+            "late_join_human_queue"
         };
         if !self.set_role_with_context(
             conn,

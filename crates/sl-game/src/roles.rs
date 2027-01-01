@@ -523,6 +523,8 @@ struct RoleHistory {
 pub struct RoleAssigner {
     history: HashMap<String, RoleHistory>,
     scps: ScpSpawner,
+    human_queue: Vec<i8>,
+    human_queue_cursor: usize,
 }
 
 /// The result of an assignment.
@@ -547,6 +549,13 @@ impl RoleAssigner {
         self.scps.set_scp953_available(available);
     }
 
+    /// `HumanSpawner.NextHumanRoleToSpawn`, shared by initial and late human assignments.
+    pub(crate) fn next_human_role(&mut self) -> Option<i8> {
+        let role = *self.human_queue.get(self.human_queue_cursor)?;
+        self.human_queue_cursor = (self.human_queue_cursor + 1) % self.human_queue.len();
+        Some(role)
+    }
+
     /// `RoleAssigner.OnRoundStarted` for the eligible players (`CheckPlayer`): user ids and SCP
     /// preferences in `AllHubs` order. Returns indices into `players`.
     pub fn assign(
@@ -562,7 +571,17 @@ impl RoleAssigner {
             .filter_map(|c| c.checked_sub(b'0'))
             .filter(|t| *t <= 7)
             .collect();
-        let humans: Vec<u8> = total.iter().copied().filter(|t| *t != team::SCPS).collect();
+        self.human_queue = total
+            .iter()
+            .copied()
+            .filter(|&t| t != team::SCPS)
+            .map(|t| match t {
+                team::FOUNDATION_FORCES => role::FACILITY_GUARD,
+                team::SCIENTISTS => role::SCIENTIST,
+                _ => role::CLASS_D,
+            })
+            .collect();
+        self.human_queue_cursor = 0;
         if total.is_empty() {
             return Assignment::default();
         }
@@ -597,21 +616,10 @@ impl RoleAssigner {
                 result.unserved_scps.push(scp);
             }
         }
-        if humans.is_empty() {
-            return result;
-        }
-        // HumanSpawner.SpawnHumans for everyone still without a role.
-        let mut clock = 0;
-        let mut next_role = || {
-            let t = humans[clock % humans.len()];
-            clock += 1;
-            match t {
-                team::FOUNDATION_FORCES => role::FACILITY_GUARD,
-                team::SCIENTISTS => role::SCIENTIST,
-                _ => role::CLASS_D,
-            }
-        };
-        let mut roles: Vec<i8> = (0..unassigned.len()).map(|_| next_role()).collect();
+        // HumanSpawner.SpawnHumans samples the queue before shuffling the roles.
+        let mut roles: Vec<i8> = (0..unassigned.len())
+            .map_while(|_| self.next_human_role())
+            .collect();
         roles.shuffle(rng);
         for r in roles {
             // AssignHumanRoleToRandomPlayer: among those who had this role least recently.
@@ -752,6 +760,34 @@ mod tests {
         let mut humans: Vec<i8> = three.roles[1..].iter().map(|(_, r)| *r).collect();
         humans.sort();
         assert_eq!(humans, vec![role::CLASS_D, role::SCIENTIST]);
+    }
+
+    #[test]
+    fn late_join_continues_the_round_start_human_queue() {
+        let mut assigner = RoleAssigner::default();
+        let mut rng = rand::thread_rng();
+        let players = [("one".into(), None), ("two".into(), None)];
+        let assigned = assigner.assign(
+            &players,
+            "4x013",
+            false,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(assigned.scp_slots, 1);
+        assert!(assigned.roles.iter().any(|&(_, r)| r == role::CLASS_D));
+        assert_eq!(assigner.next_human_role(), Some(role::FACILITY_GUARD));
+        assert_eq!(assigner.next_human_role(), Some(role::SCIENTIST));
+        assert_eq!(assigner.next_human_role(), Some(role::CLASS_D));
+
+        assigner.assign(
+            &players[..1],
+            "31",
+            false,
+            crate::seasonal::holiday::NONE,
+            &mut rng,
+        );
+        assert_eq!(assigner.next_human_role(), Some(role::FACILITY_GUARD));
     }
 
     #[test]
