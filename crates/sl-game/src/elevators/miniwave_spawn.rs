@@ -29,6 +29,52 @@ impl Ownership {
             self.invalidated = true;
         }
     }
+
+    /// The stock ElevatorSpawnSequenceHandler.Update selects exactly one branch.
+    /// Action acknowledgement changes the internal flags only once the owner-side
+    /// action has actually been committed.
+    pub fn action(self, phase: super::Sequence, contains_living: bool) -> Option<LifecycleAction> {
+        use super::Sequence::*;
+        match (self.faction.is_some(), phase) {
+            (true, DoorOpening) if !self.protected => Some(LifecycleAction::ProtectContained),
+            (true, Ready) if !contains_living => Some(LifecycleAction::ReturnToStaging),
+            (false, MovingAway) if !self.cleared => Some(LifecycleAction::ClearContained),
+            _ => None,
+        }
+    }
+
+    pub fn acknowledge(&mut self, action: LifecycleAction) {
+        match action {
+            LifecycleAction::ProtectContained => self.protected = true,
+            LifecycleAction::ReturnToStaging => self.reset(),
+            LifecycleAction::ClearContained => self.cleared = true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifecycleAction {
+    ProtectContained,
+    ReturnToStaging,
+    ClearContained,
+}
+
+/// A chamber owns one shuffled, cyclic grid shared by all admitted roles.
+pub struct GridCursor {
+    points: Vec<Vec3>,
+    next: usize,
+}
+
+impl GridCursor {
+    pub fn new(points: Vec<Vec3>) -> Option<Self> {
+        (!points.is_empty()).then_some(Self { points, next: 0 })
+    }
+
+    pub fn next_world(&mut self, origin: Vec3, rotation: [f32; 4]) -> Vec3 {
+        let local = self.points[self.next];
+        self.next = (self.next + 1) % self.points.len();
+        crate::geometry::add(origin, crate::geometry::rotate(rotation, local))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -210,6 +256,48 @@ mod tests {
         candidates[0].ownership.reset();
         assert_eq!(candidates[0].ownership.started, 2.0);
     }
+    #[test]
+    fn lifecycle_requires_acknowledged_owner_actions_and_resets_only_when_empty() {
+        use super::super::Sequence::*;
+        let mut state = Ownership::default();
+        state.start(1, 5.0);
+        assert_eq!(state.action(MovingAway, true), None);
+        let protect = state.action(DoorOpening, true).unwrap();
+        assert_eq!(protect, LifecycleAction::ProtectContained);
+        assert_eq!(state.action(DoorOpening, true), Some(protect));
+        state.acknowledge(protect);
+        assert_eq!(state.action(DoorOpening, true), None);
+        assert_eq!(state.action(Ready, true), None);
+        let reset = state.action(Ready, false).unwrap();
+        assert_eq!(reset, LifecycleAction::ReturnToStaging);
+        state.acknowledge(reset);
+        assert_eq!(state.faction, None);
+        assert_eq!(state.started, 5.0);
+        let clear = state.action(MovingAway, true).unwrap();
+        assert_eq!(clear, LifecycleAction::ClearContained);
+        state.acknowledge(clear);
+        assert_eq!(state.action(MovingAway, true), None);
+    }
+
+    #[test]
+    fn shared_grid_cursor_cycles_and_applies_current_bounds_transform() {
+        let mut cursor = GridCursor::new(vec![[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]).unwrap();
+        let identity = [0.0, 0.0, 0.0, 1.0];
+        let yaw180 = [0.0, 1.0, 0.0, 0.0];
+        assert_eq!(
+            cursor.next_world([10.0, 0.0, 0.0], identity),
+            [11.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            cursor.next_world([20.0, 0.0, 0.0], yaw180),
+            [21.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            cursor.next_world([10.0, 0.0, 0.0], identity),
+            [11.0, 0.0, 0.0]
+        );
+    }
+
     #[test]
     fn grid_uses_hex_spacing_and_centers_the_actual_rows() {
         let mut rng = rand::thread_rng();
